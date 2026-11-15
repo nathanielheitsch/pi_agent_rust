@@ -37202,7 +37202,15 @@ static __exception int js_parse_program(JSParseState *s)
 
         if (!s->is_module) {
             if (fd->func_kind == JS_FUNC_ASYNC) {
-                emit_op(s, OP_object);
+                /* bd-p3oab: the async-completion wrapper must not consult the
+                 * guest's Object.prototype. Promise resolution reads `then` off
+                 * the fulfilled value, so an ordinary-prototype wrapper lets a
+                 * guest `Object.prototype.then` hijack the eval cell's own
+                 * fulfillment. OP_SPECIAL_OBJECT_NULL_PROTO makes exactly the
+                 * same JS_CLASS_OBJECT with a null prototype, keeping the single
+                 * own `value` field that the kernel strips. */
+                emit_op(s, OP_special_object);
+                emit_u8(s, OP_SPECIAL_OBJECT_NULL_PROTO);
                 emit_op(s, OP_dup);
                 emit_op(s, OP_get_loc);
                 emit_u16(s, fd->eval_ret_idx);
@@ -37227,7 +37235,11 @@ static __exception int js_parse_program(JSParseState *s)
     } else {
         if (!s->is_module) {
             if (fd->func_kind == JS_FUNC_ASYNC) {
-                emit_op(s, OP_object);
+                /* bd-p3oab: null-prototype async-completion wrapper; see the
+                 * using-disposal path above for why an ordinary prototype lets a
+                 * guest Object.prototype.then hijack the cell's fulfillment. */
+                emit_op(s, OP_special_object);
+                emit_u8(s, OP_SPECIAL_OBJECT_NULL_PROTO);
                 emit_op(s, OP_dup);
                 emit_op(s, OP_get_loc);
                 emit_u16(s, fd->eval_ret_idx);

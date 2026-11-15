@@ -570,7 +570,11 @@ mod tests {
     #[test]
     fn pattern_expansion_does_not_bypass_canonical_package_containment() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("outside.mjs"), "globalThis.escape = true;").unwrap();
+        std::fs::write(
+            dir.path().join("outside.mjs"),
+            "globalThis.escaped_outside = true;",
+        )
+        .unwrap();
         let directory = write_package(
             dir.path(),
             "linked",
@@ -584,8 +588,21 @@ mod tests {
         )
         .unwrap();
         let tool = crate::eval::EvalTool::new(dir.path());
-        assert!(eval(&tool, "await import('linked/escape')").is_error);
-        assert_eq!(shown(eval(&tool, "display(typeof escape)")), "undefined");
+        let rejected = eval(
+            &tool,
+            "globalThis.containment_control = true; await import('linked/escape')",
+        );
+        assert!(rejected.is_error);
+        // The canary is paired with a positive control: a global set before the
+        // rejected import must still be observable, so "realm alive, symlink target
+        // never ran" is the claim rather than "nothing was observable".
+        assert_eq!(
+            shown(eval(
+                &tool,
+                "display([typeof escaped_outside, typeof containment_control])"
+            )),
+            serde_json::json!(["undefined", "boolean"])
+        );
     }
 
     #[test]

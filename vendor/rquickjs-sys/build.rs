@@ -142,6 +142,16 @@ fn main() {
 
     let source_files = ["libregexp.c", "libunicode.c", "quickjs.c", "dtoa.c"];
 
+    // Cargo reruns this script only for the env vars printed above unless it is
+    // told otherwise: the C sources are not Rust dep-info, so an in-place edit
+    // of the vendored `quickjs.c` (the bd-p0a pending-TLA repair, the bd-p3oab
+    // async-completion wrapper) would otherwise silently link a stale
+    // `libquickjs.a`. Name every input Cargo has to watch.
+    for file in source_files.iter().chain(header_files.iter()) {
+        println!("cargo:rerun-if-changed=quickjs/{file}");
+    }
+    println!("cargo:rerun-if-changed=quickjs.bind.h");
+
     let mut defines: Vec<(String, Option<&str>)> = vec![("_GNU_SOURCE".into(), None)];
 
     #[cfg(feature = "disable-assertions")]

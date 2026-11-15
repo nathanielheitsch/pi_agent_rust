@@ -693,6 +693,21 @@ suboptimal_flops = "allow"
 # alone leaves the use-after-free. Engine-only was measured at 20 declared modules still alive
 # after `JS_FreeRuntime`; the pair measures 0 with 0 ASan errors.
 #
+# A second fork-local engine patch lives in the same file (bd-p3oab): the async-grammar
+# completion wrapper that QuickJS emits for `JS_EVAL_FLAG_ASYNC` — the flag the EvalTool's
+# JavaScript cells use for top-level await — was an ordinary-prototype object, and promise
+# resolution reads `then` off the fulfilled value. A guest `Object.prototype.then` therefore
+# hijacked the cell's own fulfillment. `js_parse_program` now emits
+# `OP_special_object OP_SPECIAL_OBJECT_NULL_PROTO` at both completion sites instead of
+# `OP_object`: same `JS_CLASS_OBJECT`, same stack effect, null prototype, so the single own
+# `value` field the kernel strips is unchanged and guest code sees nothing. Upstream interest is
+# unknown, so treat it as permanent maintenance like the repair above.
+#
+# `vendor/rquickjs-sys/build.rs` also gained `cargo:rerun-if-changed` for every C source and
+# header it compiles. The upstream crate emitted only `rerun-if-env-changed` lines, so an
+# in-place edit of `quickjs.c` — either patch here — never reran the build script: cargo reported
+# the crate `Fresh` and linked a stale `libquickjs.a` built from the pre-patch copy in `OUT_DIR`.
+#
 # Trimming: registry bulk Cargo never reads (docs, tests, examples, gen, qjs/qjsc binaries,
 # build-system files, and test262/support scripts) is simply not copied into `vendor/`. Everything
 # `build.rs` reads is kept, including the generated Unicode table, every pre-generated target

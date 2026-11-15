@@ -259,15 +259,31 @@ fn guest_prototype_hooks_do_not_run_during_binding_transfer() {
     let kernel = JsKernel::spawn_in(dir.path()).unwrap();
     succeeds(
         &kernel,
-        "Object.prototype.then=function(){globalThis.hookRan=true; throw 'unexpected thenable'}; 1",
+        "Object.prototype.then=function(resolve,reject){globalThis.hookCalls=(globalThis.hookCalls||0)+1; globalThis.nullProto=(Object.getPrototypeOf(this)===null); resolve(7)}; 1",
+    );
+    // Positive control: thenable adoption is spec-mandated, so awaiting a
+    // guest-owned object really does consult `Object.prototype.then` and reports
+    // the adopted completion. Without it the assertions below would also pass on
+    // a realm where the hook is simply never consulted.
+    succeeds(&kernel, "globalThis.own = { value: 1 }");
+    assert_eq!(succeeds(&kernel, "await own").result.as_deref(), Some("7"));
+    assert_eq!(
+        succeeds(&kernel, "[hookCalls,nullProto]").result.as_deref(),
+        Some("[1,false]")
     );
     let imported = cell(&kernel, "import {value} from './value.mjs'; value");
     // Restore before reporting any failure so a prototype hook cannot mask it.
     succeeds(&kernel, "delete Object.prototype.then; 1");
     assert!(imported.ok, "{:?}", imported.error);
     assert_eq!(imported.result.as_deref(), Some("42"));
+    // A cell's own completion goes through the async grammar, whose `{ value }`
+    // wrapper is kernel-owned and null-prototyped (bd-p3oab), so promise
+    // resolution never reaches the guest's `then` and the positive control's
+    // count is unchanged. Unpatched, adopting the wrapper makes this [2,false]
+    // and `await 9` reports the hook's 7 instead of 9.
+    assert_eq!(succeeds(&kernel, "await 9").result.as_deref(), Some("9"));
     assert_eq!(
-        succeeds(&kernel, "typeof hookRan").result.as_deref(),
-        Some("\"undefined\"")
+        succeeds(&kernel, "[hookCalls,nullProto]").result.as_deref(),
+        Some("[1,false]")
     );
 }

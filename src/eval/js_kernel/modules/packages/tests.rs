@@ -453,8 +453,12 @@ fn reloaded_package_exports_keep_older_importers_on_their_snapshot() {
     assert_eq!(files.resolve_path(&old, "pkg").unwrap(), old);
     assert_eq!(files.resolve_path(&fresh, "pkg").unwrap(), fresh);
     let state = files.0.borrow();
-    assert_eq!(state.packages.lookups, 2);
-    assert_eq!(state.packages.manifests.len(), 2);
+    // Four lookups: two per cell (the absent workspace-root manifest plus the
+    // package's own manifest) across two generations; reload() bumps the
+    // generation, which versions the (generation, path) cache key. `bytes` is the
+    // single-read proof — each distinct manifest is read exactly once.
+    assert_eq!(state.packages.lookups, 4);
+    assert_eq!(state.packages.manifests.len(), 4);
     assert_eq!(state.packages.bytes, original.len() + replacement.len());
 }
 

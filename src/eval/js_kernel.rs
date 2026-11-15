@@ -562,9 +562,20 @@ fn extract_result<'js>(
 
 fn error_response(ctx: &rquickjs::Ctx<'_>, err: &rquickjs::Error) -> JsCellResponse {
     let detail = if err.is_exception() {
-        ctx.catch()
+        // QuickJS reports any thrown value as `Error::Exception`, and a guest
+        // `throw 'code'` is a plain string, not an Error object. Reporting the
+        // caught value itself keeps a thrown primitive readable instead of
+        // replacing it with the generic `Error::Exception` display.
+        let caught = ctx.catch();
+        caught
             .as_exception()
-            .map_or_else(|| err.to_string(), |exception| format!("{exception}"))
+            .map(|exception| format!("{exception}"))
+            .or_else(|| {
+                rquickjs::Coerced::<String>::from_js(ctx, caught.clone())
+                    .ok()
+                    .map(|coerced| coerced.0)
+            })
+            .unwrap_or_else(|| err.to_string())
     } else {
         err.to_string()
     };
