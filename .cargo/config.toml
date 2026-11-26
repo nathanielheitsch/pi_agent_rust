@@ -1,6 +1,5 @@
-# Bound compiler fanout on every host. Whole-build disk supervision lives in
-# scripts/verify_local.sh and scripts/cargo_disk_guard.py (not a Unix-only
-# executable installed as a global Cargo wrapper on Windows).
+# Bound compiler fanout on every host. This mainly bounds peak RAM from parallel
+# rustc; it is not a disk budget.
 [build]
 jobs = 2
 

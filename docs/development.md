@@ -2,36 +2,46 @@
 
 ## Building
 
-Pi release builds use the exact `nightly-2026-07-05` toolchain pinned in
-`rust-toolchain.toml`. The locked dependency graph requires Rust 1.95 or newer;
-use the repository pin so compiler and Clippy results remain reproducible.
-
-The one authoritative quality entry point is the registered DSR recipe; it
-owns formatting, compiler checks, Clippy, tests, the installer regression, and
-module reachability, and it routes Cargo through `rch` so a shared host never
-compiles locally:
+Pi builds use the exact toolchain pinned in `rust-toolchain.toml`
+(`nightly-2026-08-31`); the locked dependency graph requires Rust 1.95 or newer, so
+compiler and Clippy results only stay reproducible on the repository pin.
+Homebrew's `cargo`/`rustc` shadow rustup's toolchain selection on macOS and are
+stable, which rejects the `-Z threads=4` rustflags in `.cargo/config.toml`. The gate
+script puts the pinned toolchain first on `PATH` itself. For focused commands, put it
+on `PATH` the same way (verified on this host; `rustup run <toolchain> cargo …` does
+**not** select the pinned nightly when a Homebrew cargo shadows rustup's proxies):
 
 ```bash
-# Authoritative gate (registry entry in ~/.config/dsr/repos.yaml, or the
-# checked-in copy in .dsr/repos.yaml on a host that has not registered it)
-dsr quality --tool pi_agent_rust
-DSR_REPOS_FILE=.dsr/repos.yaml dsr quality --tool pi_agent_rust
-
-# Cross-platform release artifacts (release operator's machine only)
-dsr build pi_agent_rust
+CH=$(grep -m1 '^channel' rust-toolchain.toml | cut -d'"' -f2)
+export PATH="$(dirname "$(rustup which --toolchain "$CH" cargo)"):$PATH"
+cargo --version   # must report the pinned nightly
 ```
 
-The `rch exec -- cargo ...` commands below are the same invocations the recipe
-runs; use them for a tight inner development loop, never as a substitute for
-the DSR result when closing a Bead or making a quality claim.
+The one authoritative quality entry point is the local gate; it owns formatting,
+compiler checks, Clippy, tests, the installer regression, and module reachability:
+
+```bash
+scripts/verify_local.sh              # all lanes, fail-closed
+scripts/verify_local.sh --fast       # skip the two slow lanes (full test, installer)
+scripts/verify_local.sh --json       # machine-readable per-lane result
+```
+
+DSR and RCH are the upstream author's private release infrastructure and are retired
+in this fork: `dsr` lives outside the repository, points at the upstream GitHub repo,
+and its Cargo lanes are `rch exec` offloads to a remote worker fleet that does not
+exist here. No gate, bead, or quality claim may cite a DSR or RCH result. Focused
+commands below are an inner loop only, never a substitute for the gate when closing
+a Bead or making a quality claim.
 
 ```bash
 # Build dev binary
-rch exec -- cargo build
+cargo build
 
 # Build release binary (optimized)
-rch exec -- cargo build --release
+cargo build --release
 ```
+
+See [Build cache and disk hygiene](#build-cache-and-disk-hygiene) below.
 
 ## Sibling Crates (Published vs Local Dev)
 
@@ -61,86 +71,32 @@ We enforce a strict "no mocks" policy for core logic. Tests use real filesystem 
 ### Unit & Integration Tests
 
 ```bash
-# Authoritative: the DSR recipe runs `cargo test --locked --all-targets --no-fail-fast`
-# through rch together with fmt/check/clippy/installer/reachability
-dsr quality --tool pi_agent_rust
+# Authoritative: the local gate runs `cargo test --locked --all-targets --no-fail-fast`
+# together with fmt/check/clippy/installer/reachability
+scripts/verify_local.sh
 
-# Inner loop only (not a quality claim)
-rch exec -- cargo test
-
-# Run specific module
-rch exec -- cargo test config
-rch exec -- cargo test session
+# Inner loop only (not a quality claim), pinned toolchain on PATH as above
+cargo test --locked
+cargo test --locked config
+cargo test --locked session
 ```
 
-For multi-agent sessions, treat `rch exec --` as mandatory for compilation commands. Use
-`./scripts/smoke.sh --require-rch` and `./scripts/ext_quality_pipeline.sh --require-rch`
-to avoid accidental local compile storms. For ad hoc Cargo gates, prefer the
-headroom wrapper because it emits a JSON admission decision before running:
+In multi-agent sessions there is one shared checkout and one shared Cargo cache, so
+heavyweight all-target validation must be serialized by coordinating who owns the
+checkout. Cargo's own build lock serializes compilation inside that cache only: it
+does not serialize test processes, fixture-writing lanes, or a second full gate
+started by another agent. Do not start a gate while another agent is editing or
+testing, and do not create a per-agent `CARGO_TARGET_DIR` to work around the
+conflict. `./scripts/smoke.sh --require-rch`,
+`./scripts/ext_quality_pipeline.sh --require-rch`, `scripts/agent_verify.sh`,
+`scripts/check_rch_artifact_sync.py`, and `scripts/cargo_headroom.sh` belong to the
+retired RCH transport: they are not admission checks or local authority here.
 
-```bash
-# Probe whether a heavy gate is safe to start without running it
-./scripts/cargo_headroom.sh --runner auto --admit-only clippy --all-targets -- -D warnings
-
-# Run through rch with target/tmp directories outside the repo
-PI_CARGO_AGENT_SUFFIX="$USER" ./scripts/cargo_headroom.sh --runner rch clippy --all-targets -- -D warnings
-```
-
-In `--runner auto` mode, the wrapper falls back locally only for safe local
-commands such as `cargo fmt` or when the operator passes
-`--allow-local-fallback` / `PI_CARGO_ALLOW_LOCAL_FALLBACK=1`. If `rch` is
-missing, saturated, or unhealthy for a heavy command, the wrapper returns a
-machine-readable `backoff` decision instead of silently starting a broad local
-Cargo run.
-
-Before starting a swarm or a heavyweight all-target gate, inspect the host
-resource budget:
-
-```bash
-pi doctor --only swarm --format json
-```
-
-The `pi.doctor.swarm_resource_preflight.v1` finding reports cgroup CPU quota,
-cpuset size, NUMA nodes, cgroup memory limits, and scratch headroom for
-`CARGO_TARGET_DIR` and `TMPDIR`. Treat any `status = fail` or non-empty
-`critical_failures` list as a hard stop until both directories point under
-`/data/tmp/pi_agent_rust_cargo/<agent>/` with enough free space. When the check
-passes, use `recommended_budgets` as the operator ceiling for agent fanout, tool
-concurrency, extension hostcall lanes, RCH verification fanout, queue depth, and
-RSS budget.
-
-Before an RCH-backed gate consumes checked-in test artifacts or emits report
-bundles, run the artifact sync preflight:
-
-```bash
-python3 scripts/check_rch_artifact_sync.py --json
-```
-
-The preflight is a dry run over `.rchignore`. It fails when required artifact
-paths such as `tests/ext_conformance/artifacts/` would be excluded from the
-worker mirror, and the JSON output reports each required path, matched rule, and
-the exact ignore line that caused a failure. Root artifact excludes must stay
-anchored as `/artifacts/` and `/artifacts/**` so they do not hide nested
-test-owned artifact directories.
-
-For RCH gates that generate checked-in evidence, also bracket the remote command
-with a generated-artifact postcondition:
-
-```bash
-before_manifest="/data/tmp/pi_agent_rust_cargo/${USER:-agent}/must-pass-before.json"
-python3 scripts/check_rch_artifact_sync.py --mode postcondition \
-  --generated-artifact tests/ext_conformance/reports/gate/must_pass_gate_verdict.json \
-  --write-before-manifest "$before_manifest" --json
-rch exec -- cargo test --test ext_conformance_generated --features ext-conformance -- conformance_must_pass_gate --nocapture --exact
-python3 scripts/check_rch_artifact_sync.py --mode postcondition \
-  --generated-artifact tests/ext_conformance/reports/gate/must_pass_gate_verdict.json \
-  --before-manifest "$before_manifest" --json
-```
-
-The postcondition compares pre/post mtimes and checksums. It fails closed when a
-remote generator completed but the local evidence file did not change, naming
-the stale artifact and recommending a local rerun or RCH retrieval/writeback
-fix.
+Before a swarm or a heavyweight gate, confirm the host has room for the plan (CPU,
+memory, scratch headroom) with your orchestration layer. `pi doctor --only swarm
+--format json` reports cgroup CPU, cpuset, NUMA and memory posture plus local
+cargo/rustc pressure; its RCH queue and lane-placement lanes are inert on this host,
+so treat them as informational rather than as admission.
 
 ### Conformance Tests
 
@@ -183,11 +139,11 @@ cargo test --test ext_conformance_scenarios --features ext-conformance -- --noca
 # Auto-generated per-extension tests
 cargo test --test ext_conformance_generated --features ext-conformance -- --nocapture
 
-# Community + npm + third-party (weekly in CI, use --ignored)
+# Community + npm + third-party (opt-in, slow; use --ignored)
 cargo test --test ext_conformance_diff --features ext-conformance -- --ignored --nocapture
 
 # Npm-registry differential lane (ignored opt-in, bounded to 5 by default)
-rch exec -- env PI_NPM_FILTER=aliou-pi-extension-dev PI_NPM_MAX=1 \
+env PI_NPM_FILTER=aliou-pi-extension-dev PI_NPM_MAX=1 \
   cargo test --test ext_conformance_diff --features ext-conformance diff_npm_manifest -- \
   --include-ignored --nocapture
 ```
@@ -218,16 +174,15 @@ This produces three output files in `tests/ext_conformance/reports/`:
 - `conformance_summary.json` - machine-readable summary with per-tier breakdowns
 - `conformance_events.jsonl` - one line per extension with full metrics
 
-#### CI Integration
+#### Where these tiers actually run
 
-| Trigger | Suite | Command |
-|---------|-------|---------|
-| Every PR | Fast (5 official + negative + generated) | `conformance.yml` / `conformance-fast` |
-| Nightly | Full official + scenarios + schema + artifacts | `conformance.yml` / `conformance-full` + `conformance-full-scenario` |
-| Weekly | Community + npm + third-party | `conformance.yml` / `conformance-weekly` |
-| Every push | All non-feature-gated tests | `ci.yml` / `cargo test --all-targets` |
-
-CI uploads conformance logs and reports as downloadable artifacts.
+There is no hosted CI for this repository: GitHub Actions workflows are retired and
+non-authoritative, so the tier list above is a schedule for the *local* gate, not a
+promise of a hosted pipeline or downloadable artifacts. `scripts/verify_local.sh` is
+the gate. Run the fast tiers as part of the ordinary `cargo test --locked
+--all-targets` lane, and the opt-in ignored lanes deliberately and one at a time.
+Historical workflow files may remain in the tree as reference; do not dispatch, cite,
+or recommend them as evidence.
 
 ### Performance Report Smoke Tests
 
@@ -237,7 +192,7 @@ intentional evidence refreshes must pass an explicit output root:
 
 ```bash
 PERF_EVIDENCE_DIR=tests/perf/reports \
-  rch exec -- cargo test --test perf_comparison generate_perf_comparison -- --nocapture
+  cargo test --test perf_comparison generate_perf_comparison -- --nocapture
 ```
 
 ### VCR Mode
@@ -248,7 +203,7 @@ Provider tests use recorded "cassettes" to avoid network calls and ensure determ
 - **Record**: Makes real API calls and saves cassettes.
 
 ```bash
-# Run in playback mode (CI default)
+# Run in playback mode (default)
 VCR_MODE=playback cargo test
 
 # Record new cassettes (requires API keys)
@@ -256,20 +211,72 @@ export ANTHROPIC_API_KEY=...
 VCR_MODE=record cargo test --test provider_streaming
 ```
 
-## Quality Gates
-
-Before submitting a PR, ensure all gates pass:
+`scripts/verify_local.sh` is the gate; run it before submitting a PR. For a fast
+pre-flight of a single lane, with the pinned toolchain on `PATH` as above:
 
 ```bash
 # Format check
 cargo fmt --check
 
 # Lint check (deny warnings)
-rch exec -- cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets --keep-going -- -D warnings
 
 # Tests
-rch exec -- cargo test --all-targets
+cargo test --locked --all-targets --no-fail-fast
 ```
+
+`--keep-going` enumerates whole-tree breakage in one pass instead of one error at a
+time. A subset of these commands is not the authoritative quality result.
+
+## Build cache and disk hygiene
+
+**What consumes space.** Cargo trades disk for speed and keeps *distinct cache
+entries per fingerprint*, so switching toolchains, feature sets, `RUSTFLAGS`,
+profiles, or targets multiplies the same compilation into separate copies. Final
+artifacts live in the target-dir and intermediates in the build-dir; each profile
+gets its own subdirectory (`debug/`, `release/`, or a named profile), and `--target`
+adds a per-target triple directory. This repository sets `debug =
+"line-tables-only"` and `incremental = false` for the dev and test profiles, which
+drops the largest historical contributors — full DWARF and `debug/incremental/` —
+at the cost of richer debugger state and fast incremental rebuilds; that tradeoff is
+deliberate and lives in `Cargo.toml`, not in ad hoc flags. `.cargo/config.toml` sets
+`build.jobs = 2`, which mainly bounds peak RAM from parallel rustc; it is not a disk
+budget, and fewer jobs do not make the cache smaller. Many integration test and
+example targets each link their own binary, so a large *inventory* of targets can
+multiply link output — target counts are not a measured footprint. Keep the
+toolchain, feature set, and flags fixed.
+
+**One shared cache, serialized validation.** There is one `CARGO_TARGET_DIR` per
+checkout (default `target/`) shared by every agent and lane. Cargo's build lock
+serializes compilation inside that cache only; it does not serialize test processes,
+fixture writers, or a second full gate, so coordinate the owner before heavyweight
+validation. Do not relocate the cache or create per-agent caches: another directory
+on the same disk adds copies, not capacity, and no cleanup automation or extra lock
+is provided here.
+
+**Cargo's automatic cleanup does not bound `target/`.** Since Cargo 1.88 the
+garbage collector prunes downloaded registry and git dependencies under
+`CARGO_HOME` (network files unused ~3 months, local-path files unused ~1 month,
+skipped when running `--offline`/`--frozen`, tunable with
+`cache.auto-clean-frequency`). It does not prune build artifacts: nothing removes
+stale fingerprint variants in the target-dir or build-dir automatically, so
+repeated feature/toolchain switching grows the cache until something is deleted.
+
+**Maintenance is manual, review-first, and needs exact-command approval.** Only when
+no build or test is running and the user supplies the exact command, review before
+deleting with Cargo's dry run — for example
+`cargo clean --dry-run --verbose --profile debug` (see the `cargo clean` page for
+`--dry-run`/`--profile`) — and never clean to get past a failing gate or to disturb
+another agent's in-flight work. A clean cache forces everyone to rebuild.
+
+**No measured clean full-gate footprint exists yet.** Source inventory or historical
+figures (an earlier `~10 GB` cache, a `>100 GiB` runaway) are not a budget; a
+measured peak on this host would be published when it exists.
+
+References: Cargo FAQ ["Why does my build take up so much space?"]
+(<https://doc.rust-lang.org/cargo/faq.html>), Build Cache layout
+(<https://doc.rust-lang.org/cargo/reference/build-cache.html>), and `cargo clean`
+options (<https://doc.rust-lang.org/cargo/commands/cargo-clean.html>).
 
 ## Project Structure
 

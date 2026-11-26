@@ -799,8 +799,8 @@ pins the toolchain, scrubs inherited `PI_*` session variables, and sets
 scripts/verify_local.sh
 ```
 
-Builds are large enough to matter for disk space: `target/` has reached ~10 GB
-here, so check `df -h` before a full gate on a tight volume.
+Builds are large enough to matter for disk space, and heavyweight validation must
+stay serialized on the one shared checkout cache.
 
 ### Historical run snapshot (extension gate refresh 2026-05-15)
 
@@ -3069,7 +3069,7 @@ A: Yes. Point any provider at a custom base URL via `models.json`. Pi normalizes
 
 ```bash
 scripts/verify_local.sh     # fmt, check, clippy, full tests, repo gates
-cargo build --release       # local build
+cargo build --release       # local build (pinned nightly on PATH; see docs/development.md)
 ```
 
 The local gate owns formatting, compilation, linting, tests, and the repository
@@ -3080,61 +3080,49 @@ remote offload lane and no parallel build authority.
 #### Local build disk safety
 
 Dev and test profiles use line-table debug info (backtraces retain file/line
-locations) and disable incremental compilation; Cargo defaults to two compiler
-jobs. This avoids the full-DWARF and incremental-cache duplication that once
-grew `target/debug` beyond 100 GiB. Changing features, flags or toolchains can
-still leave old artifacts; Cargo does not bound the build cache automatically.
+locations) and disable incremental compilation, and Cargo runs two compiler jobs
+(`.cargo/config.toml` sets `build.jobs = 2`, which chiefly bounds peak RAM from
+parallel rustc, not disk). That avoids the full-DWARF and incremental-cache
+duplication that once grew `target/debug` beyond 100 GiB.
 
-`scripts/cargo_disk_guard.py` supervises the entire local gate, including build
-scripts and tests. It refuses/stops its owned process family below **32 GiB free**
-on build/temp volumes or at **64 GiB of build-cache allocation**. Free space is
-sampled every two seconds; cache size every ten seconds, so these are stop
-thresholds, not filesystem quotas. It never deletes files or moves the cache.
-A refusal exits 75: inspect cache usage and obtain approval before cleanup;
-do not raise limits or bypass the guard just to complete a gate.
+Cargo keeps a separate cache entry per fingerprint, so changing features,
+`RUSTFLAGS`, profiles, targets or toolchains multiplies the same compilation into
+extra copies and leaves old artifacts behind. Cargo's garbage collector prunes
+downloaded registry and git dependencies under `CARGO_HOME`; nothing prunes stale
+build artifacts, so `target/` is not bounded automatically. Prefer a fixed
+toolchain, feature set, and flag set. `--locked` constrains dependency resolution;
+it does not fix feature selection or inherited compiler flags.
 
-The guarded command installs an additional rustc wrapper on Unix hosts only;
-Cargo configuration remains portable to native Windows. All focused build/test
-commands must use the supervisor too (bare Cargo does not start the monitor):
+There is one shared checkout cache. Coordinate heavyweight validation with the
+owner of the checkout and serialize it: Cargo's own build lock serializes
+compilation inside that cache only, and does not serialize test processes,
+fixture-writing lanes, or a second full gate started elsewhere. Do not create a
+per-agent cache; moving `CARGO_TARGET_DIR` to another directory on the same disk
+does not create capacity.
 
-```bash
-python3 scripts/cargo_disk_guard.py -- cargo test --locked --test <target>
-python3 scripts/test_cargo_disk_guard.py  # lightweight safety regression tests
-```
+Nothing in this repository deletes build artifacts for you. Maintenance is
+occasional, exclusive, and approval-gated: only when no build or test is running
+and the user supplies the exact command, and always reviewed first with Cargo's
+dry run before any deletion, for example
+`cargo clean --dry-run --verbose --profile debug`. Never clean to get past a
+failing gate, and never delete another agent's artifacts.
 
-Set any redirected `CARGO_TARGET_DIR` / `CARGO_BUILD_BUILD_DIR` before starting
-the supervisor. A compiler output outside its registered roots is refused rather
-than allowed onto an unmonitored volume. No separate per-agent caches are needed.
+Build-cache references: Cargo FAQ ["Why does my build take up so much space?"]
+(<https://doc.rust-lang.org/cargo/faq.html>), build-cache layout
+(<https://doc.rust-lang.org/cargo/reference/build-cache.html>), and `cargo clean`
+options (<https://doc.rust-lang.org/cargo/commands/cargo-clean.html>).
 
-The supervisor uses Python 3's standard library. Keep builds on the pinned
-toolchain; moving `CARGO_TARGET_DIR` to another directory on the same disk does
-not create capacity. Other applications or deliberately unguarded commands are
-outside this supervisor's control.
-
-Before launching swarms or heavyweight all-target gates, run
-`pi doctor --only swarm --format json`. The
-`pi.doctor.swarm_resource_preflight.v1` result fails closed when
-`CARGO_TARGET_DIR` or `TMPDIR` cannot prove enough scratch headroom, and its
-`recommended_budgets` object gives conservative agent, tool, extension hostcall,
-RCH fanout, queue-depth, and RSS budgets derived from the effective cgroup CPU,
-cpuset, NUMA, and memory limits. The same object includes budget explanations,
-local cargo/rustc pressure, and replayable RCH queue posture. For deterministic
-replays, provide `PI_DOCTOR_LOCAL_BUILD_PROCESS_COUNT`,
-`PI_DOCTOR_RCH_QUEUE_JSON`, or `PI_DOCTOR_RCH_QUEUE_JSON_PATH`; these inputs are
-advisory budget controls, not release-facing performance claims. The same
-finding also includes `lane_placement` (`pi.doctor.swarm_lane_placement.v1`),
-which groups the current cpuset/NUMA topology into read-only operator lanes with
-CPU affinity hints, per-lane `CARGO_TARGET_DIR`/`TMPDIR` roots under
-`/data/tmp/pi_agent_rust_cargo/<agent>/`, and max agent/tool/hostcall/RCH fanout
-recommendations. Doctor reports caveats such as unknown NUMA data, partial
-cpusets, tight memory limits, or RCH queue pressure, but it never pins processes
-or mutates OS/RCH state.
-
-When `PI_VALIDATION_BROKER_STORE` points at a validation-broker slot JSONL
-store, Doctor also emits `pi.doctor.validation_broker_posture.v1` with advisory
-slot posture for runpacks and operator handoff. Missing broker configuration is
-reported as optional and non-blocking; stale or degraded broker stores remain
-visible instead of being promoted to green validation evidence.
+Before launching swarms or heavyweight all-target gates, confirm the host has room
+for the plan (CPU, memory, scratch headroom) with your orchestration layer.
+`pi doctor --only swarm --format json` reports cgroup CPU, cpuset, NUMA and memory
+posture plus local cargo/rustc pressure; its RCH queue and lane-placement lanes are
+inert on this host because no RCH fleet exists, so treat them as informational
+rather than as admission. Doctor never pins processes or mutates OS state. When
+`PI_VALIDATION_BROKER_STORE` points at a validation-broker slot JSONL store, Doctor
+also emits `pi.doctor.validation_broker_posture.v1` with advisory slot posture for
+runpacks and operator handoff; missing broker configuration is optional and
+non-blocking, and stale or degraded stores stay visible instead of being promoted
+to green validation evidence.
 
 ### Feature defaults
 

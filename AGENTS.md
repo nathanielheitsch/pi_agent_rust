@@ -207,22 +207,31 @@ quality result.
 Static review is not a compile, test, or quality claim. If the gate cannot run,
 record the exact hold and leave the relevant Bead open.
 
-### Local disk budget (mandatory)
+### Build-cache hygiene
 
 - Dev/test builds use line-table debug info, no incremental compilation, and
-  two Cargo jobs by default. Do not override these to run unattended builds.
-- `scripts/verify_local.sh` supervises the entire gate with
-  `scripts/cargo_disk_guard.py`: stop below 32 GiB free or at 64 GiB cache use.
-  Its exit 75 is a resource hold, never a passing gate or permission to retry
-  unguarded, raise budgets, or relocate duplicate caches.
-- Run focused commands through `python3 scripts/cargo_disk_guard.py -- cargo …`
-  as well. Bare Cargo does not start the disk monitor. The supervisor installs
-  an additional Unix rustc wrapper only within guarded commands. Set redirected
-  build roots in the environment before launch; unknown output roots fail closed.
-- No automatic deletion. Inspect usage and request explicit cleanup approval.
-  Never launch more builds into disk pressure; never clear artifacts while a
-  build is active. Do not export the supervisor's private
-  `PI_CARGO_DISK_GUARD_PID` marker or override `RUSTC_WRAPPER` to bypass safety.
+  two Cargo jobs by default (`Cargo.toml` profiles plus `.cargo/config.toml`
+  `build.jobs = 2`). Do not override these to run unattended builds; they are the
+  current policy, not a tunable starting point. `build.jobs` mainly bounds peak
+  RAM from parallel rustc, not disk.
+- Cargo keeps a separate cache entry per fingerprint, so switching features,
+  `RUSTFLAGS`, profiles, targets or toolchains multiplies the same compilation
+  into extra copies and leaves old artifacts behind. Prefer a fixed toolchain,
+  feature set, and flag set. `--locked` constrains dependency resolution; it does
+  not fix feature selection or inherited compiler flags.
+- There is one shared checkout cache. Coordinate heavyweight validation with the
+  owner of the checkout and serialize it. Cargo's own build lock serializes
+  compilation inside that cache only; it does **not** serialize test processes,
+  fixture-writing lanes, or a second full gate started elsewhere.
+- No automatic deletion. Cargo's garbage collection prunes downloaded registry and
+  git dependencies under `CARGO_HOME`; nothing prunes stale build artifacts, so
+  `target/` is not bounded automatically. Never clear artifacts while a build is
+  active, and never launch more builds into disk pressure.
+- Cache maintenance is occasional, exclusive, and approval-gated: only when no
+  build or test is running and the user supplies the exact command. Review before
+  deleting with Cargo's dry run, e.g.
+  `cargo clean --dry-run --verbose --profile debug`, and never run cleanup to get
+  past a failing gate or to disturb another agent's in-flight work.
 
 If you see errors, **carefully understand and resolve each issue**. Read sufficient context to fix them the RIGHT way.
 
