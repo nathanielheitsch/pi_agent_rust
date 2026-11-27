@@ -93,10 +93,14 @@ selected-item resolution; staging checks the remaining budget before commit.
 Synchronous filesystem operations cannot be preempted while blocked.
 
 No completion operation grants `workspace/applyEdit` callback permission or
-executes `workspace/executeCommand`. Indentation-adjusting insertion and
-command-backed items are visible but **cannot be applied**. They are not
-silently flattened, partially inserted, or executed. The existing explicit
-code-action command workflow remains separate.
+executes `workspace/executeCommand`. Negotiated `insertTextMode` 1 inserts
+as-is; mode 2 adjusts the primary edit's multiline indentation using leading
+spaces/tabs before the replacement start, preserving relative indentation and
+line endings within a bounded expansion. This pass also applies after literal
+snippet substitution, without changing auto-import edits, cached items, or
+source text. Unknown modes and command-backed items cannot be applied: no
+command is run or partially inserted. The existing explicit code-action
+command workflow remains separate.
 
 A successful application consumes all completion handles and invalidates the
 server's document caches for subsequent synchronization. An application failure

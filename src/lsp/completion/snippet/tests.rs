@@ -267,34 +267,95 @@ fn nesting_nodes_choices_and_expansion_are_all_bounded() {
 }
 
 #[test]
-fn substitutions_cannot_bypass_command_or_indentation_rejection() {
+fn substitutions_preserve_command_rejection_and_validated_indentation() {
     use crate::lsp::text::{Position, Range};
     let cursor = Position {
         line: 0,
         character: 0,
     };
-    for extra in [
-        json!({"command":{"command":"unsafe.run"}}),
-        json!({"insertTextMode":2}),
-    ] {
-        let mut raw = item("${1:value}");
-        raw.as_object_mut()
+    let mut raw = item("${1:value}");
+    raw.as_object_mut().unwrap().extend(
+        json!({"command":{"command":"unsafe.run"}})
+            .as_object()
             .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        let expanded = prepare(&raw, None).unwrap();
-        assert!(
-            crate::lsp::completion::item::edits(
-                &expanded.item,
-                "",
-                cursor,
-                Some(Range {
-                    start: cursor,
-                    end: cursor
-                })
-            )
-            .is_err()
-        );
-    }
+            .clone(),
+    );
+    let expanded = prepare(&raw, None).unwrap();
+    assert!(
+        crate::lsp::completion::item::edits(
+            &expanded.item,
+            "",
+            cursor,
+            Some(Range {
+                start: cursor,
+                end: cursor
+            })
+        )
+        .is_err()
+    );
+
+    // Mode 2 is supported, but only through the validated indentation pass.
+    let source = "\t x";
+    let cursor = Position {
+        line: 0,
+        character: 2,
+    };
+    let range = Range {
+        start: cursor,
+        end: cursor,
+    };
+    let mut raw = item("${1:value}\nnext");
+    raw["insertTextMode"] = json!(2);
+    raw["filterText"] = json!("original identity");
+    raw["data"] = json!({"opaque":"original"});
+    let expanded = prepare(&raw, Some(&values(&[("1", "chosen")]))).unwrap();
+    expanded.require_values().unwrap();
+    assert_eq!(expanded.item["insertText"], "chosen\nnext");
+    assert_eq!(expanded.item["filterText"], raw["filterText"]);
+    assert_eq!(expanded.item["data"], raw["data"]);
+    assert!(expanded.item.get("command").is_none());
+    let edits =
+        crate::lsp::completion::item::edits(&expanded.item, source, cursor, Some(range)).unwrap();
+    assert_eq!(
+        edits,
+        vec![json!({"range":range,"newText":"chosen\n\t next"})]
+    );
+    assert_eq!(raw["insertText"], "${1:value}\nnext");
+}
+
+#[test]
+fn hostile_literal_substitution_obeys_indentation_and_unknown_mode_rejection() {
+    use crate::lsp::text::{Position, Range};
+    let cursor = Position {
+        line: 0,
+        character: 2,
+    };
+    let range = Range {
+        start: cursor,
+        end: cursor,
+    };
+    let source = "\t x";
+    let literal = "first\n  $(unsafe.run)\n${2:still literal}";
+    let mut raw = item("${1:default}");
+    raw["insertTextMode"] = json!(2);
+    raw["filterText"] = json!("original identity");
+    let supplied = values(&[("1", literal)]);
+    let expanded = prepare(&raw, Some(&supplied)).unwrap();
+    expanded.require_values().unwrap();
+    assert_eq!(expanded.item["insertText"], literal);
+    assert_eq!(expanded.item["filterText"], raw["filterText"]);
+    assert!(expanded.item.get("command").is_none());
+    let edits =
+        crate::lsp::completion::item::edits(&expanded.item, source, cursor, Some(range)).unwrap();
+    assert_eq!(
+        edits,
+        vec![json!({"range":range,"newText":"first\n\t   $(unsafe.run)\n\t ${2:still literal}"})]
+    );
+    raw["insertTextMode"] = json!(3);
+    let expanded = prepare(&raw, Some(&supplied)).unwrap();
+    assert!(
+        crate::lsp::completion::item::edits(&expanded.item, source, cursor, Some(range)).is_err()
+    );
 }
 
 #[test]
