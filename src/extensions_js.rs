@@ -26659,11 +26659,16 @@ mod tests {
     /// and provider/model compatibility and thinking metadata are preserved.
     /// URL resolution, route ownership, and native provider regressions cover
     /// these changes; every virtual-module receipt remains unchanged.
+    /// Re-pinned after `2e07dc8f2` forwarded `promptSnippet` and
+    /// `promptGuidelines` from `pi.registerTool` into the tool spec: only
+    /// `<bridge>` moved, 235_066 -> 235_354 (+288 bytes), no module receipt
+    /// changed. `compressed_javascript_sources_preserve_exact_bytes` reports the
+    /// full regenerated table; this entry was taken from that output.
     const JS_SOURCE_RECEIPTS: &[(&str, usize, &str)] = &[
         (
             BRIDGE_RECEIPT,
-            235_066,
-            "c97b4c4e52986f21a09c1a6aeda6e3f0364430328b0c74bf75e75e284cd1f8f6",
+            235_354,
+            "14f6e3d36c1f6ac1cad7fcec89252357fb80ce4e9774f94e9d8b76a1e69371f5",
         ),
         (
             "node:fs",
@@ -35084,17 +35089,31 @@ export const bundled = globalThis.__doomWadFinderProbe.bundled;
                             '/v1/test',
                         ].every(url => rejected('bound', url));
 
+                        const threw = (fn) => {
+                            try {
+                                fn();
+                                return false;
+                            } catch (_) {
+                                return true;
+                            }
+                        };
                         const originalURL = globalThis.URL;
-                        const originalParser = globalThis.__pi_url_parse_native;
                         const originalJSONParse = JSON.parse;
                         try {
+                            // URL and JSON.parse are ordinary globals, so a caller can
+                            // spoof them. The native WHATWG parser is a hardened bridge
+                            // export (every __pi_* global is non-writable at bridge load)
+                            // and the route check uses the parser the bridge captured, so
+                            // a spoofed URL plus a spoofed JSON.parse must still be
+                            // rejected, and the parser itself must be unassignable.
                             globalThis.URL = function() { return { protocol: 'http:', hostname: '127.0.0.1', port: '28180' }; };
-                            globalThis.__pi_url_parse_native = () => '{"protocol":"http:","hostname":"127.0.0.1","port":"28180"}';
+                            results.nativeParserReadonly = threw(() => {
+                                globalThis.__pi_url_parse_native = () => '{"protocol":"http:","hostname":"127.0.0.1","port":"28180"}';
+                            });
                             JSON.parse = () => ({ protocol: 'http:', hostname: '127.0.0.1', port: '28180' });
                             results.replacedParsersRejected = rejected('bound', 'https://example.com/v1/test');
                         } finally {
                             globalThis.URL = originalURL;
-                            globalThis.__pi_url_parse_native = originalParser;
                             JSON.parse = originalJSONParse;
                         }
                         const stream = __pi_virtual_http_start(__pi_test_secret, 'bound', { url: 'http://127.0.0.1:28180/v1/test' });
@@ -35115,12 +35134,22 @@ export const bundled = globalThis.__doomWadFinderProbe.bundled;
                         results.requests = counts.virtualHttpRequests;
                         results.streams = counts.providerStreams;
                         globalThis.virtualRestartResult = results;
-                    })();
+                    })().catch((e) => {
+                        // Surface an unexpected throw instead of leaving the result
+                        // null; the Rust side asserts this stays null.
+                        globalThis.virtualRestartError = String((e && (e.stack || e.message)) || e);
+                    });
                     "#,
                 ))
                 .await
                 .expect("eval route restart isolation");
             runtime.drain_microtasks().await.expect("drain");
+            let thrown = get_global_json(&runtime, "virtualRestartError").await;
+            assert_eq!(
+                thrown,
+                serde_json::Value::Null,
+                "unexpected throw: {thrown}"
+            );
             assert_eq!(
                 get_global_json(&runtime, "virtualRestartResult").await,
                 json!({
@@ -35130,6 +35159,7 @@ export const bundled = globalThis.__doomWadFinderProbe.bundled;
                     "lateBindingRejected": true,
                     "invalidOriginsRejected": true,
                     "replacedParsersRejected": true,
+                    "nativeParserReadonly": true,
                     "replacementStatus": 201,
                     "completed": true,
                     "staleHandleCancelledReplacement": false,
