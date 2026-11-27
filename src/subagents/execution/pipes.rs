@@ -257,12 +257,24 @@ mod tests {
     }
 
     fn assert_peer_closed(mut peer: UnixStream) {
-        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        assert_eq!(
-            peer.read(&mut [0_u8; 1]).unwrap(),
-            0,
-            "reader descriptor survived drop"
-        );
+        // macOS rejects SO_RCVTIMEO (EINVAL) once the socket's peer has closed,
+        // so a read timeout cannot guard this check. A nonblocking loop instead
+        // distinguishes EOF from a descriptor that survived the drop: a live
+        // write end would report WouldBlock here, never Ok(0).
+        peer.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut buf = [0_u8; 1];
+        loop {
+            match peer.read(&mut buf) {
+                Ok(0) => return,
+                Ok(_) => panic!("reader descriptor survived drop: peer still receives data"),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "peer never reached EOF");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("peer read failed: {error}"),
+            }
+        }
     }
 
     #[test]
