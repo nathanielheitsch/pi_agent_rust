@@ -1167,16 +1167,29 @@ fn invalid_isolation_settings_do_not_launch() {
         emit(&[ended("answer", "stop")]),
     ));
     for (isolation, apply) in [("worktre", "apply"), ("worktree", "aply")] {
-        let output = run(
-            &tool,
-            json!({"tasks":[{
-                "agent":"worker","task":"must not launch","isolation":isolation,"isoApply":apply
-            }]}),
+        // Fail-closed workspace validation rejects the whole request before any
+        // child launches (PI_SUBAGENT_INVALID_WORKSPACE), rather than returning
+        // a per-task failed result. The contract's guarantee is unchanged: no
+        // child process may start and no assignment may reach disk.
+        let error = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(tool.execute(
+                "protocol-test",
+                json!({"tasks":[{
+                    "agent":"worker","task":"must not launch","isolation":isolation,"isoApply":apply
+                }]}),
+                None,
+            ))
+            .expect_err("invalid isolation must be refused");
+        assert!(
+            error.to_string().contains("PI_SUBAGENT_INVALID_WORKSPACE"),
+            "{error}"
         );
-        assert!(output.is_error, "{output:?}");
-        assert_eq!(result(&output)["status"], "failed");
-        assert!(result(&output)["pid"].is_null());
-        assert!(!tool.cwd.join("launched").exists());
+        assert!(
+            !tool.cwd.join("launched").exists(),
+            "child must never launch"
+        );
     }
 }
 
@@ -1366,9 +1379,12 @@ fn hub_revival_executes_retained_policy_and_full_assignment_without_phantom_chil
         std::fs::read_to_string(tool.global_dir.join(format!("{replacement_id}.depth")))?,
         original_depth
     );
+    // Production canonicalizes the child cwd so revival inherits the real
+    // workspace path; macOS reports tempfile roots through the /var symlink,
+    // so compare canonical forms rather than raw bytes differing only there.
     assert_eq!(
         std::fs::read_to_string(tool.global_dir.join(format!("{replacement_id}.cwd")))?.trim(),
-        tool.cwd.to_string_lossy()
+        tool.cwd.canonicalize()?.to_string_lossy()
     );
     let replacement = {
         let registry = crate::agent_hub::registry().lock().expect("hub registry"); // ubs:ignore: ownership regression oracle

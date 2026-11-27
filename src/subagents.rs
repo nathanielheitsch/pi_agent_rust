@@ -1332,7 +1332,9 @@ struct SubagentResult {
     preserved_worktrees: Vec<crate::worktree_iso::IsoOutcome>,
     session_isolation: &'static str,
     /// Agent-hub run id (bd-cv653.5.3) when the registry tracked this run.
-    #[serde(skip)]
+    /// Serialized when present so the parent can inspect/revive the child from
+    /// the details payload; omitted when the run was never registered.
+    #[serde(skip_serializing_if = "Option::is_none")]
     hub_id: Option<String>,
     #[serde(skip)]
     is_error: bool,
