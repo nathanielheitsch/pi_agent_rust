@@ -243,7 +243,13 @@ impl LspClient {
                     .get(&uri)
                     .cloned()
                     .unwrap_or_default();
-                let settled = !diags.is_empty()
+                let authoritative_empty = !diags.is_empty() || {
+                    let reports = Self::lock(&self.pull_reports);
+                    reports.reports.get(&uri).is_some_and(|report| {
+                        report.revision == revision && report.result_id.is_some()
+                    })
+                };
+                let settled = authoritative_empty
                     || self.quiescent.load(Ordering::SeqCst)
                     || self.connected_at.elapsed() >= WARMUP_EMPTY_RESULT_WINDOW;
                 if settled {
