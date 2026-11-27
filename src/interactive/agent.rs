@@ -3736,7 +3736,15 @@ mod stream_delta_batcher_tests {
     }
 
     fn build_test_app_with_provider(provider: Arc<dyn Provider>) -> (PiApp, mpsc::Receiver<PiMsg>) {
-        let mut config = retry_config(0, 1);
+        build_test_app_with_provider_config(provider, retry_config(0, 1), |_| {})
+    }
+
+    fn build_test_app_with_provider_config(
+        provider: Arc<dyn Provider>,
+        mut config: Config,
+        configure: impl FnOnce(&mut Config),
+    ) -> (PiApp, mpsc::Receiver<PiMsg>) {
+        configure(&mut config);
         config.retry.as_mut().expect("retry settings").enabled = Some(false);
         build_test_app_with_recovery(provider, config, None)
     }
@@ -6028,7 +6036,11 @@ mod stream_delta_batcher_tests {
     /// this, the guard above could be satisfied by never starting anything.
     #[test]
     fn submit_continue_in_a_live_region_enters_processing() {
-        let (mut app, _event_rx) = build_test_app_with_provider(Arc::new(DummyProvider));
+        let (mut app, _event_rx) = build_test_app_with_provider_config(
+            Arc::new(DummyProvider),
+            retry_config(0, 1),
+            |config| config.check_for_updates = Some(false),
+        );
 
         runtime().block_on(async {
             let ambient_cx = Cx::for_testing();
