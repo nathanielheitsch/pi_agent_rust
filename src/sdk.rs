@@ -5014,6 +5014,62 @@ mod tests {
         );
     }
 
+    /// Read a request head plus its declared body.
+    ///
+    /// A single fixed-size `read` can return a partial head, and answering then
+    /// dropping the socket while the client is still writing surfaces to the
+    /// client as `ECONNRESET`. The failover policy classifies that as retryable,
+    /// so a stub that races the client adds a whole extra retry cycle to the
+    /// event vector and makes the ordering assertions host-dependent.
+    fn drain_request(stream: &mut std::net::TcpStream) -> std::io::Result<()> {
+        use std::io::Read as _;
+        const MAX_REQUEST_BYTES: usize = 64 * 1024;
+        // Bound every wait: a client that pauses mid-request must not be able to
+        // park this thread while it waits for the response.
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut chunk = [0_u8; 4096];
+        let mut head = Vec::new();
+        let mut head_end = None;
+        while head.len() < MAX_REQUEST_BYTES {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    head.extend_from_slice(&chunk[..read]);
+                    if let Some(position) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                        head_end = Some(position + 4);
+                        break;
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let Some(head_end) = head_end else {
+            return Ok(());
+        };
+        let lowered = String::from_utf8_lossy(&head[..head_end]).to_ascii_lowercase();
+        let declared = lowered
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body_bytes = head.len() - head_end;
+        while body_bytes < declared && body_bytes < MAX_REQUEST_BYTES {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => body_bytes += read,
+            }
+        }
+        Ok(())
+    }
+
     /// A loopback HTTP endpoint that answers every request with a 401, the
     /// non-retryable response a real provider gives the tests' fake key.
     fn spawn_unauthorized_stub() -> String {
@@ -5024,14 +5080,28 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let mut request = [0_u8; 8192];
-                let _ = stream.read(&mut request);
                 let body = r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}"#;
-                let _ = write!(
-                    stream,
+                if drain_request(&mut stream).is_err() {
+                    continue;
+                }
+                let response = format!(
                     "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
+                // A short write would truncate the response the same way a partial
+                // read truncates the request.
+                if stream
+                    .write_all(response.as_bytes())
+                    .and_then(|()| stream.flush())
+                    .is_err()
+                {
+                    continue;
+                }
+                // Half-close so the client sees a clean end of response, then drain
+                // to EOF so its own close cannot arrive as a reset.
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let mut sink = [0_u8; 4096];
+                while stream.read(&mut sink).is_ok_and(|read| read > 0) {}
             }
         });
         format!("http://{address}/v1")
