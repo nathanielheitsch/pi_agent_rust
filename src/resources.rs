@@ -3399,7 +3399,8 @@ mod tests {
                 no_skills: true,
                 no_prompt_templates: true,
                 no_extensions: true,
-                no_themes: false,
+                // Explicit CLI theme paths still load when configured theme discovery is disabled.
+                no_themes: true,
                 skill_paths: Vec::new(),
                 prompt_paths: Vec::new(),
                 extension_paths: Vec::new(),

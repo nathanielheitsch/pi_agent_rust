@@ -6520,6 +6520,14 @@ mod stream_delta_batcher_tests {
         let mut next = model_entry("openai", "gpt-4o");
         next.model.reasoning = false;
         app.available_models.push(next.clone());
+        app.agent
+            .try_lock()
+            .expect("agent")
+            .handle
+            .session_mut()
+            .set_model_registry(crate::models::ModelRegistry::from_entries_for_tests(
+                app.available_models.clone(),
+            ));
 
         let session_id = runtime().block_on(async {
             let cx = Cx::for_request();
@@ -6568,6 +6576,14 @@ mod stream_delta_batcher_tests {
         let mut next = model_entry("openai", "gpt-4o");
         next.model.reasoning = false;
         app.available_models.push(next.clone());
+        app.agent
+            .try_lock()
+            .expect("agent")
+            .handle
+            .session_mut()
+            .set_model_registry(crate::models::ModelRegistry::from_entries_for_tests(
+                app.available_models.clone(),
+            ));
 
         let (session_id, current_leaf_id, target_leaf_id) = runtime().block_on(async {
             let cx = Cx::for_request();

@@ -3547,6 +3547,14 @@ pub async fn create_agent_session(options: SessionOptions) -> Result<AgentSessio
 pub(crate) async fn create_agent_session_deferred_mcp(
     options: SessionOptions,
 ) -> Result<AgentSessionHandle> {
+    create_agent_session_deferred_mcp_with_global_dir(options, None).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn create_agent_session_deferred_mcp_with_global_dir(
+    options: SessionOptions,
+    global_dir_override: Option<PathBuf>,
+) -> Result<AgentSessionHandle> {
     let process_cwd =
         std::env::current_dir().map_err(|e| Error::config(format!("cwd lookup failed: {e}")))?;
     let requested_cwd = options.working_directory.as_deref().map_or_else(
@@ -3618,8 +3626,13 @@ pub(crate) async fn create_agent_session_deferred_mcp(
         }
     }
 
-    let global_dir = Config::global_dir();
-    let config_override = Config::config_path_override_from_env(&cwd);
+    let isolated_global_dir = global_dir_override.is_some();
+    let global_dir = global_dir_override.unwrap_or_else(Config::global_dir);
+    let config_override = if isolated_global_dir {
+        Some(global_dir.join("settings.json"))
+    } else {
+        Config::config_path_override_from_env(&cwd)
+    };
     let config = load_session_config(
         &cwd,
         &global_dir,
@@ -3670,7 +3683,11 @@ pub(crate) async fn create_agent_session_deferred_mcp(
         // next save, including CLI --add-dir handed through the FTUI SDK.
         session.set_additional_roots(&workspace.additional_roots());
     }
-    let auth_path = Config::auth_path();
+    let auth_path = if isolated_global_dir {
+        global_dir.join("auth.json")
+    } else {
+        Config::auth_path()
+    };
     let auth_result = AuthStorage::load_async(auth_path.clone()).await;
     let mut auth = match auth_result {
         Ok(auth) => auth,
@@ -3698,10 +3715,13 @@ pub(crate) async fn create_agent_session_deferred_mcp(
         );
     }
 
-    let raw_package_dir = options
-        .package_dir
-        .clone()
-        .unwrap_or_else(crate::config::Config::package_dir);
+    let raw_package_dir = options.package_dir.clone().unwrap_or_else(|| {
+        if isolated_global_dir {
+            global_dir.join("packages")
+        } else {
+            crate::config::Config::package_dir()
+        }
+    });
     // bd-jtehj: interpret relative package roots against the session cwd —
     // never the ambient process cwd — before prompt discovery sees them.
     let package_dir = crate::app::stable_package_dir(&raw_package_dir, Some(&cwd));
@@ -7043,6 +7063,9 @@ mod tests {
         let _lock = current_dir_lock();
         let process_cwd = tempdir().expect("process cwd");
         let sdk_cwd = tempdir().expect("sdk cwd");
+        let global_dir = sdk_cwd.path().join("agent");
+        std::fs::create_dir_all(&global_dir).expect("create isolated agent dir");
+        std::fs::write(global_dir.join("settings.json"), "{}\n").expect("write isolated settings");
         let _guard = CurrentDirGuard::new(process_cwd.path());
 
         let session_path = sdk_cwd.path().join("relative").join("existing.jsonl");
@@ -7053,15 +7076,18 @@ mod tests {
         let header_json = serde_json::to_string(&header).expect("serialize session header");
         std::fs::write(&session_path, format!("{header_json}\n")).expect("write session");
 
-        let handle = run_async(create_agent_session(SessionOptions {
-            provider: Some("openai".to_string()),
-            model: Some("gpt-4o".to_string()),
-            api_key: Some("dummy-key".to_string()),
-            working_directory: Some(sdk_cwd.path().to_path_buf()),
-            no_session: false,
-            session_path: Some(PathBuf::from("relative/existing.jsonl")),
-            ..SessionOptions::default()
-        }))
+        let handle = run_async(create_agent_session_deferred_mcp_with_global_dir(
+            SessionOptions {
+                provider: Some("openai".to_string()),
+                model: Some("gpt-4o".to_string()),
+                api_key: Some("dummy-key".to_string()),
+                working_directory: Some(sdk_cwd.path().to_path_buf()),
+                no_session: false,
+                session_path: Some(PathBuf::from("relative/existing.jsonl")),
+                ..SessionOptions::default()
+            },
+            Some(global_dir),
+        ))
         .expect("create session");
 
         let opened_path = run_async(async {
@@ -7075,7 +7101,10 @@ mod tests {
             guard.path.clone().expect("opened session path")
         });
 
-        assert_eq!(opened_path, session_path);
+        assert_eq!(
+            std::fs::canonicalize(&opened_path).expect("canonicalize opened session path"),
+            std::fs::canonicalize(&session_path).expect("canonicalize expected session path")
+        );
     }
 
     #[test]

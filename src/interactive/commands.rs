@@ -5864,6 +5864,14 @@ mod tests {
         vision.model.input.push(InputType::Image);
         let text = test_model_entry("dummy", "text-model");
         app.available_models = vec![vision.clone(), text.clone()];
+        app.agent
+            .try_lock()
+            .expect("agent")
+            .handle
+            .session_mut()
+            .set_model_registry(crate::models::ModelRegistry::from_entries_for_tests(
+                app.available_models.clone(),
+            ));
 
         for entry in [&vision, &text, &vision] {
             {
@@ -6039,6 +6047,14 @@ mod tests {
         let mut native = test_model_entry("openrouter", "vendor/shared");
         native.model.api = "openai-completions".to_string();
         app.available_models = vec![native];
+        app.agent
+            .try_lock()
+            .expect("agent")
+            .handle
+            .session_mut()
+            .set_model_registry(crate::models::ModelRegistry::from_entries_for_tests(
+                app.available_models.clone(),
+            ));
         let _ = app.handle_slash_model("openrouter/vendor/shared");
         let before = session.try_lock().expect("session").entries.len();
         let running = app.agent.try_lock().expect("agent").provider();
