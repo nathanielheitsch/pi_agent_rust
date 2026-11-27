@@ -20,28 +20,52 @@ use super::{MAX_FRAME_BYTES, PendingMap, TransportError, lock};
 // enlarged, including for the frame currently blocked in the pipe.
 const MAX_QUEUED_FRAMES: usize = 2 * super::MAX_PENDING_REQUESTS + 256;
 // Includes the frame being written, not just frames still in the queue.
-const MAX_OUTBOUND_BYTES: usize = MAX_FRAME_BYTES + 64 * 1024;
+const QUEUED_BACKLOG_BYTES: usize = 64 * 1024;
+const MAX_OUTBOUND_BYTES: usize = MAX_FRAME_BYTES + QUEUED_BACKLOG_BYTES;
 
 struct ByteBudget {
     used: AtomicUsize,
+    ordinary_used: AtomicUsize,
+    large_used: AtomicUsize,
     limit: usize,
+    ordinary_limit: usize,
 }
 
-struct Reservation {
-    budget: Arc<ByteBudget>,
-    bytes: usize,
+enum Reservation {
+    Ordinary {
+        budget: Arc<ByteBudget>,
+        bytes: usize,
+    },
+    Large {
+        budget: Arc<ByteBudget>,
+        bytes: usize,
+    },
+}
+
+enum Admission {
+    Ordinary,
+    Large(Arc<Reservation>),
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        match self {
+            Self::Ordinary { budget, bytes } => {
+                budget.ordinary_used.fetch_sub(*bytes, Ordering::AcqRel);
+                budget.used.fetch_sub(*bytes, Ordering::AcqRel);
+            }
+            Self::Large { budget, bytes } => {
+                budget.large_used.fetch_sub(*bytes, Ordering::AcqRel);
+                budget.used.fetch_sub(*bytes, Ordering::AcqRel);
+            }
+        }
     }
 }
 
 struct Frame {
     bytes: Vec<u8>,
     request_id: Option<u64>,
-    _reservation: Option<Reservation>,
+    _reservation: Option<Arc<Reservation>>,
 }
 
 struct QueueState {
@@ -147,6 +171,13 @@ fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "server writer is closed")
 }
 
+fn would_block() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "server writer byte budget exhausted",
+    )
+}
+
 /// Publish terminal state before draining, sharing the pending-map lock with
 /// request admission. Completions are sent outside the lock and never block.
 pub(super) fn close_pending(pending: &PendingMap, alive: &AtomicBool, error: &TransportError) {
@@ -178,7 +209,10 @@ impl QueuedWriter {
                 queue: Arc::clone(&queue),
                 budget: Arc::new(ByteBudget {
                     used: AtomicUsize::new(0),
+                    ordinary_used: AtomicUsize::new(0),
+                    large_used: AtomicUsize::new(0),
                     limit: byte_limit,
+                    ordinary_limit: byte_limit.min(QUEUED_BACKLOG_BYTES),
                 }),
                 alive,
             },
@@ -234,7 +268,9 @@ impl QueuedWriter {
 
     #[cfg(test)]
     pub(super) fn has_in_flight_frame(&self) -> bool {
-        lock(&self.queue.state).frames.is_empty() && self.budget.used.load(Ordering::Acquire) != 0
+        lock(&self.queue.state).frames.is_empty()
+            && (self.budget.ordinary_used.load(Ordering::Acquire) != 0
+                || self.budget.large_used.load(Ordering::Acquire) != 0)
     }
 
     pub(super) fn write_request(&self, bytes: &[u8], id: u64) -> io::Result<()> {
@@ -275,30 +311,32 @@ impl QueuedWriter {
                 "server writer frame queue full",
             ));
         }
-        self.budget
-            .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes)
-                    .filter(|total| *total <= self.budget.limit)
-            })
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "server writer byte budget exhausted",
-                )
-            })?;
+        let admission = self.reserve(bytes)?;
         // No fallible admission remains. The pump cannot claim a prefix
         // until the complete transaction is present in the queue.
-        for bytes in frames.drain(..) {
-            let reservation = Reservation {
-                budget: Arc::clone(&self.budget),
-                bytes: bytes.len(),
-            };
-            state.frames.push_back(Frame {
-                bytes,
-                request_id: None,
-                _reservation: Some(reservation),
-            });
+        match admission {
+            Admission::Ordinary => {
+                for bytes in frames.drain(..) {
+                    let reservation = Arc::new(Reservation::Ordinary {
+                        budget: Arc::clone(&self.budget),
+                        bytes: bytes.len(),
+                    });
+                    state.frames.push_back(Frame {
+                        bytes,
+                        request_id: None,
+                        _reservation: Some(reservation),
+                    });
+                }
+            }
+            Admission::Large(reservation) => {
+                for bytes in frames.drain(..) {
+                    state.frames.push_back(Frame {
+                        bytes,
+                        request_id: None,
+                        _reservation: Some(Arc::clone(&reservation)),
+                    });
+                }
+            }
         }
         drop(state);
         self.queue.ready.notify_one();
@@ -313,6 +351,68 @@ impl QueuedWriter {
             ));
         }
         Ok(())
+    }
+
+    /// Admit `bytes` against the hard wire cap, then classify the reservation.
+    ///
+    /// The cap is enforced by one atomic update of `used`, the single source of
+    /// truth for total admitted bytes, which the pump only ever lowers. So no
+    /// concurrent admission can push the total past `limit`, whether or not the
+    /// caller holds the client writer lock.
+    ///
+    /// Lane classification (a bounded ordinary backlog versus at most one
+    /// reserved large transaction) reads the lane counters. Every production
+    /// admission path holds the client writer lock, so lane accounting is exact
+    /// there; a stale lane read can never breach the cap, because the cap was
+    /// already committed atomically by `admit_total`.
+    fn reserve(&self, bytes: usize) -> io::Result<Admission> {
+        self.admit_total(bytes)?;
+        let large_used = self.budget.large_used.load(Ordering::Acquire);
+        let ordinary_used = self.budget.ordinary_used.load(Ordering::Acquire);
+        if ordinary_used
+            .checked_add(bytes)
+            .is_some_and(|total| total <= self.budget.ordinary_limit)
+        {
+            self.budget.ordinary_used.fetch_add(bytes, Ordering::AcqRel);
+            return Ok(Admission::Ordinary);
+        }
+        if large_used == 0
+            && self
+                .budget
+                .large_used
+                .compare_exchange(0, bytes, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return Ok(Admission::Large(Arc::new(Reservation::Large {
+                budget: Arc::clone(&self.budget),
+                bytes,
+            })));
+        }
+        self.budget.used.fetch_sub(bytes, Ordering::AcqRel);
+        Err(would_block())
+    }
+
+    fn reserve_queue_frame(&self, bytes: usize) -> io::Result<Arc<Reservation>> {
+        self.admit_total(bytes)?;
+        self.budget.ordinary_used.fetch_add(bytes, Ordering::AcqRel);
+        Ok(Arc::new(Reservation::Ordinary {
+            budget: Arc::clone(&self.budget),
+            bytes,
+        }))
+    }
+
+    /// Commit `bytes` to the total wire budget, or report temporary pressure.
+    /// `used` only rises through here (bounded by `limit`) and falls when a
+    /// reservation drops, so the cap holds independently of any caller lock.
+    fn admit_total(&self, bytes: usize) -> io::Result<()> {
+        self.budget
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes)
+                    .filter(|total| *total <= self.budget.limit)
+            })
+            .map(|_| ())
+            .map_err(|_| would_block())
     }
 
     /// Withdraw an unclaimed request, or cancel it immediately after the
@@ -364,22 +464,7 @@ impl QueuedWriter {
         // Reject count pressure before reserving or copying a potentially
         // large frame on every admission retry. The pump never holds this
         // lock while writing the pipe.
-        self.budget
-            .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes.len())
-                    .filter(|total| *total <= self.budget.limit)
-            })
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "server writer byte budget exhausted",
-                )
-            })?;
-        let reservation = Reservation {
-            budget: Arc::clone(&self.budget),
-            bytes: bytes.len(),
-        };
+        let reservation = self.reserve_queue_frame(bytes.len())?;
         let frame = Frame {
             bytes: bytes.to_vec(),
             request_id,
@@ -445,6 +530,10 @@ impl<'a> PausedOutbound<'a> {
         }
         frames
     }
+
+    pub(in crate::lsp) fn fail_writes(&self) {
+        lock(&self.receiver.queue.state).receiver_closed = true;
+    }
 }
 
 #[cfg(test)]
@@ -485,7 +574,7 @@ mod tests {
                 io::ErrorKind::WouldBlock
             );
             assert_eq!(frames, [b"first".to_vec(), b"second".to_vec()]);
-            assert_eq!(writer.budget.used.load(Ordering::Acquire), 4);
+            assert_eq!(writer.budget.ordinary_used.load(Ordering::Acquire), 4);
             let held = receiver.try_recv().unwrap();
             assert_eq!(held.request_id, Some(7));
             assert!(receiver.try_recv().is_err(), "no batch prefix was accepted");
@@ -493,11 +582,11 @@ mod tests {
 
             writer.write_notification_batch(&mut frames).unwrap();
             assert!(frames.is_empty());
-            assert_eq!(writer.budget.used.load(Ordering::Acquire), 11);
+            assert_eq!(writer.budget.ordinary_used.load(Ordering::Acquire), 11);
             assert_eq!(receiver.try_recv().unwrap().bytes, b"first");
-            assert_eq!(writer.budget.used.load(Ordering::Acquire), 6);
+            assert_eq!(writer.budget.ordinary_used.load(Ordering::Acquire), 6);
             assert_eq!(receiver.try_recv().unwrap().bytes, b"second");
-            assert_eq!(writer.budget.used.load(Ordering::Acquire), 0);
+            assert_eq!(writer.budget.ordinary_used.load(Ordering::Acquire), 0);
         }
     }
 

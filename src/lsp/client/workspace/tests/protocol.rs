@@ -205,6 +205,10 @@ fn configured_settings_are_available_during_initialize_then_pushed_before_docume
         inspected["notificationQueued"], false,
         "inspection must not push twice"
     );
+    peer.entry()
+        .client
+        .ensure_synced(&peer.root.path().join("source.cfgfixture"), "plaintext")
+        .unwrap();
     peer.wire("test/success", json!({}));
     let frames = peer.frames();
     let init = frames
@@ -634,16 +638,29 @@ fn refused_notification_does_not_publish_new_settings_or_a_revision() {
     peer.configure(json!({"kept":true}), true);
     let entry = peer.entry();
     let previous = entry.client.workspace_settings();
-    // Exercise the actual outbound admission path, not an injected success.
-    // The settings notification cannot fit in this deliberately tiny queue.
-    let paused = entry.client.rpc.pause_outbound_for_test(1, 1);
+    // Exercise temporary queue pressure through the actual outbound admission
+    // path. Backpressure must leave both connection and published state intact.
+    let paused = entry.client.rpc.pause_outbound_for_test(0, 4096);
     let proposed = Settings::parse(&json!({"rejected":true})).unwrap();
     assert!(entry.client.set_workspace_settings(&proposed).is_err());
     assert_eq!(entry.client.workspace_settings(), previous);
     assert!(paused.drain().is_empty());
     assert!(
+        entry.client.is_alive(),
+        "backpressure is not an indeterminate transport failure"
+    );
+    drop(paused);
+
+    // A permanent, non-backpressure admission failure still leaves delivery
+    // indeterminate and therefore retires the connection.
+    let failed = entry.client.rpc.pause_outbound_for_test(1, 4096);
+    failed.fail_writes();
+    assert!(entry.client.set_workspace_settings(&proposed).is_err());
+    assert_eq!(entry.client.workspace_settings(), previous);
+    assert!(failed.drain().is_empty());
+    assert!(
         !entry.client.is_alive(),
-        "failed notification retires an indeterminate connection"
+        "a genuine writer failure retires an indeterminate connection"
     );
 }
 
