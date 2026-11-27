@@ -221,7 +221,10 @@ impl PreparedCopy {
         let mut header = report.header.clone();
         header["id"] = json!(session_id);
         header["timestamp"] = json!(timestamp);
-        header["currentLeaf"] = json!(notice_id);
+        // SessionHeader serializes current_leaf as the native `leafId` field.
+        // Writing an unrecognized `currentLeaf` field leaves recovery to fall
+        // back to the last global record and loses the selected parent linkage.
+        header["leafId"] = json!(notice_id);
         // A copied grandparent path would misidentify this fork's origin.
         // Use immutable source identity/digest provenance, not a borrowed path.
         header
