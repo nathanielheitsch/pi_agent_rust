@@ -33,7 +33,7 @@ const QA_RUNBOOK_PATH: &str = "docs/qa-runbook.md";
 const FLAKE_TRIAGE_POLICY_PATH: &str = "docs/flake-triage-policy.md";
 const SUITE_CLASSIFICATION_PATH: &str = "tests/suite_classification.toml";
 const SCENARIO_MATRIX_PATH: &str = "docs/e2e_scenario_matrix.json";
-const FULL_SUITE_GATE_PATH: &str = "tests/ci_full_suite_gate.rs";
+const FULL_SUITE_GATE_PATH: &str = "tests/historical/ci_full_suite_gate.rs";
 const NON_MOCK_RUBRIC_PATH: &str = "docs/non-mock-rubric.json";
 const RUN_ALL_SCRIPT_PATH: &str = "scripts/e2e/run_all.sh";
 
