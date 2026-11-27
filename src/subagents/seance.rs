@@ -737,18 +737,28 @@ mod tests {
         let (root, tool) = fixture();
         let path = root.path().join("saved.jsonl");
         let secret = "hunter2hunter2hunter2";
+        let mut vault = crate::secrets::SecretVault::default();
+        let _ = crate::secrets::obfuscate(&format!("API_KEY={secret}"), &mut vault, &[]);
+        assert!(vault.len() > 0);
+        let known_placeholder = vault.mask(secret);
+        let placeholder_pattern =
+            regex::Regex::new(r"<pi-secret:[0-9a-f]{6,16}>").expect("vault placeholder grammar");
+        assert!(placeholder_pattern.is_match(&known_placeholder));
         let bytes = write_session(
             &path,
             &header(Some("chosen")),
             &[
                 user("root", None, json!(format!("bare echo: {secret}"))),
-                user("chosen", Some("root"), json!("selected evidence")),
+                user(
+                    "chosen",
+                    Some("root"),
+                    json!(format!(
+                        "selected evidence; raw echo: {secret}; prior owner placeholder: {known_placeholder}"
+                    )),
+                ),
                 user("sibling", Some("root"), json!("sibling-only evidence")),
             ],
         );
-        let mut vault = crate::secrets::SecretVault::default();
-        let _ = crate::secrets::obfuscate(&format!("API_KEY={secret}"), &mut vault, &[]);
-        assert!(vault.len() > 0);
         let privacy = crate::text_completion::AuxiliaryPrivacy::from_settings(None);
         let calls = AtomicUsize::new(0);
         let protect = |parts: &[&str]| {
@@ -816,17 +826,36 @@ mod tests {
         }
         assert!(value("--system-prompt").contains("read-only consultant"));
         assert!(!args.iter().any(|arg| arg == "--append-system-prompt"));
+        let check_child_privacy = |args: &[String]| {
+            // The evidence is in the positional Task argument, not the
+            // consultant's system instructions. Parse the JSON to undo its
+            // delimiter escaping before checking for reversible IDs.
+            let encoded_evidence = args
+                .iter()
+                .find_map(|arg| {
+                    arg.strip_prefix("Task: Consultation question:\n")?
+                        .split_once("\n<saved-session-evidence>\n")?
+                        .1
+                        .split_once("\n</saved-session-evidence>")
+                        .map(|(evidence, _)| evidence)
+                })
+                .expect("saved-session evidence in positional child prompt");
+            let decoded: Value =
+                serde_json::from_str(encoded_evidence).expect("serialized saved-session evidence");
+            let decoded = decoded.to_string();
+            assert!(decoded.contains("bare echo: <pi-secret:redacted>"));
+            assert!(decoded.contains(
+                "selected evidence; raw echo: <pi-secret:redacted>; prior owner placeholder: <pi-secret:redacted>"
+            ));
+            assert!(!decoded.contains("sibling-only evidence"));
+            assert!(!decoded.contains(secret));
+            assert!(!placeholder_pattern.is_match(&decoded));
+            let all_args = args.join("\n");
+            assert!(!all_args.contains(secret));
+            assert!(!placeholder_pattern.is_match(&all_args));
+        };
+        check_child_privacy(&args);
         let all_args = args.join("\n");
-        assert!(all_args.contains("selected evidence"));
-        assert!(!all_args.contains("sibling-only evidence"));
-        assert!(
-            !all_args.contains(secret),
-            "the live session's bare secret must be protected"
-        );
-        assert!(
-            !all_args.contains("pi-secret:"),
-            "no reversible vault IDs may leave the owner"
-        );
         assert!(!all_args.contains("CUSTOM_DEFINITION_MUST_NOT_LOAD"));
         assert!(!all_args.contains("task-role-must-not-win"));
         assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -860,14 +889,9 @@ mod tests {
             .get(replacement_id)
             .unwrap();
         assert_eq!(replacement.task, "Why was it chosen?");
-        let revived_args = argv(&root).join("\n");
-        assert!(
-            revived_args.contains("selected evidence"),
-            "revival must retain private launch history"
-        );
-        assert!(!revived_args.contains("sibling-only evidence"));
-        assert!(!revived_args.contains(secret));
-        assert!(revived_args.contains("--no-mcp"));
+        let revived_args = argv(&root);
+        check_child_privacy(&revived_args);
+        assert!(revived_args.iter().any(|arg| arg == "--no-mcp"));
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
