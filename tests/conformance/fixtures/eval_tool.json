@@ -40,14 +40,14 @@
     },
     {
       "name": "eval_rejects_unknown_kernel",
-      "description": "an unsupported kernel selector fails loudly with the documented allowed values",
+      "description": "an unsupported kernel selector fails loudly with the typed taxonomy of accepted kernel values",
       "requirement_ids": ["EVAL-ERR-1"],
       "input": {
         "code": "1 + 1",
         "kernel": "ruby"
       },
       "expect_error": true,
-      "error_contains": "unknown kernel: ruby (python|js)",
+      "error_contains": "EVAL_INPUT: unknown variant `ruby`, expected one of `py`, `python`, `javascript`, `js`",
       "expected": {}
     }
   ]

@@ -59,7 +59,10 @@ fn retained_json_modules_follow_conversation_ownership_and_explicit_reset() {
             .await
             .unwrap();
         assert!(!b.is_error, "{}", text(&b));
-        assert_eq!(text(&b).trim(), "1");
+        // A new conversation starts a fresh JS kernel and reports the startup notice.
+        assert_eq!(text(&b).trim(), "(js kernel started)\n1");
+        assert_eq!(b.details.as_ref().unwrap()["cell"], 1);
+        assert_eq!(b.details.as_ref().unwrap()["restarted"], true);
         select("data-owner-a");
         let restored = tool
             .execute("restore", json!({"kernel":"js","code":"data.answer"}), None)
@@ -79,7 +82,15 @@ fn retained_json_modules_follow_conversation_ownership_and_explicit_reset() {
             .await
             .unwrap();
         assert!(!reset.is_error, "{}", text(&reset));
-        assert_eq!(text(&reset).trim(), "99");
+        // Explicit reset discards state and restarts the kernel, so the reset notice
+        // and the startup line both precede the recomputed value.
+        assert_eq!(
+            text(&reset).trim(),
+            "EVAL_STATE_RESET: js state explicitly discarded before this cell.\n(js kernel started)\n99"
+        );
+        assert_eq!(reset.details.as_ref().unwrap()["cell"], 1);
+        assert_eq!(reset.details.as_ref().unwrap()["restarted"], true);
+        assert_eq!(reset.details.as_ref().unwrap()["reset"], true);
     });
 }
 

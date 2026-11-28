@@ -178,8 +178,12 @@ fn ignoring_soft_interruption_does_not_extend_the_hard_deadline() {
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         let fresh = cell(&tool, "'keep' in globals()").await;
         assert!(!fresh.is_error, "{}", text(&fresh));
-        assert_eq!(text(&fresh).trim(), "False");
+        // The hard-deadline retirement discarded state, so this cell starts a fresh
+        // kernel and reports the startup notice before its result.
+        assert_eq!(text(&fresh).trim(), "(kernel started)\nFalse");
         assert_eq!(fresh.details.as_ref().unwrap()["cell"], 1);
+        assert_eq!(fresh.details.as_ref().unwrap()["restarted"], true);
+        assert_eq!(fresh.details.as_ref().unwrap()["kernel"], "python");
     });
 }
 
@@ -203,8 +207,12 @@ fn unsettled_root_retires_instead_of_resuming_in_another_cell() {
         assert!(error.to_string().contains("EVAL_STATE_RESET"), "{error}");
         let fresh = cell(&tool, "'keep' in globals()").await;
         assert!(!fresh.is_error, "{}", text(&fresh));
-        assert_eq!(text(&fresh).trim(), "False");
+        // The unsettled root retired the kernel, so this cell starts a fresh one
+        // and reports the startup notice before its result.
+        assert_eq!(text(&fresh).trim(), "(kernel started)\nFalse");
         assert_eq!(fresh.details.as_ref().unwrap()["cell"], 1);
+        assert_eq!(fresh.details.as_ref().unwrap()["restarted"], true);
+        assert_eq!(fresh.details.as_ref().unwrap()["kernel"], "python");
     });
 }
 

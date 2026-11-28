@@ -87,7 +87,10 @@ fn imported_bindings_follow_conversation_state_and_explicit_reset() {
             .await
             .unwrap();
         assert!(!b.is_error, "{}", text(&b));
-        assert_eq!(text(&b).trim(), "1");
+        // A conversation that starts a fresh kernel reports the startup notice first.
+        assert_eq!(text(&b).trim(), "(js kernel started)\n1");
+        assert_eq!(b.details.as_ref().unwrap()["cell"], 1);
+        assert_eq!(b.details.as_ref().unwrap()["restarted"], true);
         select("import-owner-a");
         let a = tool
             .execute(
@@ -98,9 +101,19 @@ fn imported_bindings_follow_conversation_state_and_explicit_reset() {
             .await
             .unwrap();
         assert_eq!(text(&a).trim(), "2");
+        assert_eq!(a.details.as_ref().unwrap()["cell"], 2);
+        assert_eq!(a.details.as_ref().unwrap()["restarted"], false);
         let reset = tool.execute("reset", json!({"kernel":"js","reset":true,"code":"import * as values from './value.mjs'; values.value"}), None).await.unwrap();
         assert!(!reset.is_error, "{}", text(&reset));
-        assert_eq!(text(&reset).trim(), "1");
+        // Explicit reset discards state and re-starts the kernel, so both the
+        // reset notice and the startup line precede the recomputed value.
+        assert_eq!(
+            text(&reset).trim(),
+            "EVAL_STATE_RESET: js state explicitly discarded before this cell.\n(js kernel started)\n1"
+        );
+        assert_eq!(reset.details.as_ref().unwrap()["cell"], 1);
+        assert_eq!(reset.details.as_ref().unwrap()["restarted"], true);
+        assert_eq!(reset.details.as_ref().unwrap()["reset"], true);
     });
 }
 
@@ -129,12 +142,16 @@ fn percent_load_javascript_imports_keep_the_real_importer_directory() {
             .await
             .unwrap();
         assert!(!loaded.is_error, "{}", text(&loaded));
-        assert_eq!(text(&loaded).trim(), "42");
+        assert_eq!(text(&loaded).trim(), "(js kernel started)\n42");
+        assert_eq!(loaded.details.as_ref().unwrap()["cell"], 1);
+        assert_eq!(loaded.details.as_ref().unwrap()["restarted"], true);
         let reused = tool
             .execute("reuse", json!({"kernel":"js","code":"report()"}), None)
             .await
             .unwrap();
         assert_eq!(text(&reused).trim(), "42");
+        assert_eq!(reused.details.as_ref().unwrap()["cell"], 2);
+        assert_eq!(reused.details.as_ref().unwrap()["restarted"], false);
     });
 }
 
@@ -176,6 +193,8 @@ fn typed_setup_files_compose_static_code_and_data_imports_in_the_retained_realm(
             .await
             .unwrap();
         assert!(!loaded.is_error, "{}", text(&loaded));
+        assert_eq!(loaded.details.as_ref().unwrap()["cell"], 1);
+        assert_eq!(loaded.details.as_ref().unwrap()["restarted"], true);
         assert_eq!(
             loaded.details.as_ref().unwrap()["jsonOutputs"],
             json!([{"total":42,"text":"# Result\n42\n"}])
@@ -190,6 +209,8 @@ fn typed_setup_files_compose_static_code_and_data_imports_in_the_retained_realm(
             .unwrap();
         assert!(!reused.is_error, "{}", text(&reused));
         assert_eq!(text(&reused).trim(), "[42,42,1]");
+        assert_eq!(reused.details.as_ref().unwrap()["cell"], 2);
+        assert_eq!(reused.details.as_ref().unwrap()["restarted"], false);
     });
 }
 
@@ -228,6 +249,12 @@ fn malformed_loaded_typescript_executes_neither_prefix_nor_imports() {
             .await
             .unwrap();
         assert!(!probe.is_error, "{}", text(&probe));
-        assert_eq!(text(&probe).trim(), "[\"undefined\",\"undefined\"]");
+        // The rejected load left no kernel behind, so this probe starts a fresh one.
+        assert_eq!(
+            text(&probe).trim(),
+            "(js kernel started)\n[\"undefined\",\"undefined\"]"
+        );
+        assert_eq!(probe.details.as_ref().unwrap()["cell"], 1);
+        assert_eq!(probe.details.as_ref().unwrap()["restarted"], true);
     });
 }

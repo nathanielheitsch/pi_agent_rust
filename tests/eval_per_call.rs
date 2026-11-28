@@ -94,7 +94,7 @@ fn private_python_process_and_descendants_retire_without_touching_retained_state
         let retained_pid = seed.details.unwrap()["jsonOutputs"][0]["pid"].clone();
         let private = tool.execute("private", json!({
             "kernel_mode":"per_call", "reset":true,
-            "code":"import os, sys, subprocess\nassert 'keep' not in globals()\nkeep = 99\nchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\ndisplay({'pid': os.getpid(), 'child': child.pid, 'packages': os.environ['_PI_EVAL_PACKAGE_ROOT']})"
+            "code":"import os, sys, subprocess\nfrom pathlib import Path\nassert 'keep' not in globals()\nkeep = 99\nchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\ndisplay({'pid': os.getpid(), 'child': child.pid, 'storage': str(Path(sys.argv[1]).parent)})"
         }), None).await.unwrap();
         assert!(!private.is_error, "{}", text(&private));
         let details = private.details.unwrap();
@@ -111,7 +111,14 @@ fn private_python_process_and_descendants_retire_without_touching_retained_state
             u32::try_from(value["child"].as_u64().unwrap()).unwrap(),
             true,
         );
-        assert!(!Path::new(value["packages"].as_str().unwrap()).exists());
+        // The kernel bootstrap lives inside the host-owned package storage, which the
+        // private executor retires when the call ends. The guest environment never
+        // exposes that path as an environment value, so observe the storage through
+        // the host-supplied bootstrap argv instead.
+        let storage = Path::new(value["storage"].as_str().unwrap());
+        let storage_name = storage.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(storage_name.starts_with("pi-eval-python-"));
+        assert!(!storage.exists());
         let kept = tool
             .execute(
                 "kept",
