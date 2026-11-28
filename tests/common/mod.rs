@@ -92,10 +92,21 @@ pub fn apply_prompt_cache_wire_shape(body: &mut serde_json::Value) {
 /// Startup changelog bootstrapping persists `lastChangelogVersion` on first run. Tests that use
 /// `Config::default()` do not want to mutate the real user config, so we mark the current version
 /// as already seen unless a test intentionally overrides it.
+///
+/// `check_for_updates` is turned off the same way. `PiApp::new` reads the operator's on-disk
+/// version-check cache whenever checking is enabled (`src/interactive.rs:3473-3482`) and writes
+/// the result over `status_message`, so an operator cache reporting a newer release leaked
+/// "New version X available (current: Y)" into TUI snapshots and into `status_message()`
+/// assertions: the fixture passed or failed on the machine, not on the code. Same class as the
+/// `submit_continue` fix in 0e0a1c8f8. A test that genuinely wants the update notice sets
+/// `check_for_updates: Some(true)` itself and keeps that intent.
 #[allow(dead_code)]
 pub fn hermetic_interactive_config(mut config: pi::config::Config) -> pi::config::Config {
     if config.last_changelog_version.is_none() {
         config.last_changelog_version = Some(pi::platform::VERSION.to_string());
+    }
+    if config.check_for_updates.is_none() {
+        config.check_for_updates = Some(false);
     }
     config
 }

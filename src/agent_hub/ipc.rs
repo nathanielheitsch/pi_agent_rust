@@ -877,12 +877,33 @@ mod tests {
     fn channel_cancellation_revokes_every_connection_and_the_listener() {
         let (owner, mut channel) = channel();
         let mut clients = Vec::new();
-        for _ in 0..MAX_CONNECTIONS {
-            clients.push(
-                TcpStream::connect_timeout(&channel.address, Duration::from_secs(1))
-                    .expect("connect"),
-            );
+        // Admission is not synchronous: `poll` accepts at most
+        // `MAX_ACCEPTS_PER_POLL` sockets per pass and stops early when the
+        // nonblocking listener returns `WouldBlock`, so one poll per connect
+        // leaves fewer than `MAX_CONNECTIONS` admitted and the assertion below
+        // raced the setup rather than the revocation. Drive the explicit
+        // precondition to completion under ONE bounded deadline before
+        // cancelling. The bound stays well inside `EXCHANGE_TIMEOUT`, so an
+        // admitted connection cannot expire during setup.
+        let admit_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if clients.len() < MAX_CONNECTIONS {
+                clients.push(
+                    TcpStream::connect_timeout(&channel.address, Duration::from_secs(1))
+                        .expect("connect"),
+                );
+            }
             channel.poll();
+            if channel.connections.len() == MAX_CONNECTIONS {
+                break;
+            }
+            assert!(
+                Instant::now() < admit_deadline,
+                "admission precondition did not settle: {} of {} connections admitted",
+                channel.connections.len(),
+                MAX_CONNECTIONS
+            );
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(channel.connections.len(), MAX_CONNECTIONS);
         owner.set_cancel_requested(true);
