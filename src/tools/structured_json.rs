@@ -214,6 +214,13 @@ impl Drop for WorkerPermit {
 
 /// Never search PATH or honor an arbitrary helper environment variable. Cargo
 /// test executables live in `target/<profile>/deps`, beside the built Pi binary.
+///
+/// Cargo's own build layout is trusted structurally: the nesting is
+/// `<target>/<profile>/build/<package>/<fingerprint>/out`, where `<package>` is
+/// this package's name at compile time. No candidate is ever chosen from the
+/// filesystem contents of a directory the process does not already occupy.
+const CARGO_PACKAGE_DIRECTORY: &str = env!("CARGO_PKG_NAME");
+
 fn worker_candidate(executable: &Path) -> Result<PathBuf> {
     let name = format!("pi{}", std::env::consts::EXE_SUFFIX);
     let parent = executable
@@ -225,19 +232,44 @@ fn worker_candidate(executable: &Path) -> Result<PathBuf> {
     {
         return parent
             .parent()
-            .map(|profile| profile.join(name))
+            .map(|profile| profile.join(&name))
             .ok_or_else(|| invalid("Cannot locate the Pi binary beside the test executable"));
     }
     if executable
         .file_name()
         .is_some_and(|file| file == name.as_str())
     {
-        Ok(executable.to_path_buf())
-    } else {
-        // Embedders can install Pi beside their application without introducing
-        // a shell, PATH lookup, or an untrusted environment override.
-        Ok(parent.join(name))
+        return Ok(executable.to_path_buf());
     }
+    // Cargo integration-test executables run from
+    // <target>/<profile>/build/<package>/<fingerprint>/out. Match that exact
+    // nesting instead of any ancestor named `build`, so a coincidental or
+    // planted `build` directory higher up the path cannot redirect the worker,
+    // and accept only a real, non-symlink regular file as the worker.
+    if parent
+        .file_name()
+        .is_some_and(|directory| directory == "out")
+        && let Some(fingerprint) = parent.parent()
+        && let Some(unit) = fingerprint.parent()
+        && let Some(build) = unit.parent()
+        && build
+            .file_name()
+            .is_some_and(|directory| directory == "build")
+        && unit
+            .file_name()
+            .is_some_and(|directory| directory == CARGO_PACKAGE_DIRECTORY)
+        && let Some(profile) = build.parent()
+    {
+        let candidate = profile.join(&name);
+        if let Ok(metadata) = std::fs::symlink_metadata(&candidate)
+            && metadata.file_type().is_file()
+        {
+            return Ok(candidate);
+        }
+    }
+    // Embedders can install Pi beside their application without introducing
+    // a shell, PATH lookup, or an untrusted environment override.
+    Ok(parent.join(name))
 }
 
 struct WorkerGuard {
@@ -1369,6 +1401,67 @@ mod tests {
         );
     }
 
+    /// The Cargo build layout is resolved structurally: only the exact
+    /// `<profile>/build/<package>/<fingerprint>/out` nesting yields the profile
+    /// worker, and only when that worker is a real, non-symlink regular file.
+    #[cfg(unix)]
+    #[test]
+    fn worker_resolution_matches_only_the_exact_cargo_build_nesting() {
+        let root = tempfile::tempdir().expect("tempdir for cargo build layout");
+        let profile = root.path().join("debug");
+        let out = profile
+            .join("build")
+            .join(CARGO_PACKAGE_DIRECTORY)
+            .join("fingerprint123")
+            .join("out");
+        std::fs::create_dir_all(&out).expect("create cargo build layout");
+        let harness = out.join("tools_conformance-abcdef");
+        std::fs::write(&harness, b"harness").expect("write harness executable");
+        let profile_worker = profile.join(format!("pi{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&profile_worker, b"worker").expect("write profile worker");
+        assert_eq!(worker_candidate(&harness).unwrap(), profile_worker);
+
+        // A symlinked worker is not a trusted regular file, so resolution falls
+        // back to the embedder sibling instead of executing a planted target.
+        std::fs::remove_file(&profile_worker).expect("remove profile worker");
+        std::os::unix::fs::symlink("../../real-target", &profile_worker).expect("symlink worker");
+        assert_eq!(
+            worker_candidate(&harness).unwrap(),
+            out.join(format!("pi{}", std::env::consts::EXE_SUFFIX))
+        );
+    }
+
+    /// A `build` directory that merely appears somewhere in the path must not
+    /// redirect the worker: only the nesting directly above the executable is
+    /// trusted, and a package directory that is not this package is rejected.
+    #[cfg(unix)]
+    #[test]
+    fn worker_resolution_ignores_planted_build_directories() {
+        let root = tempfile::tempdir().expect("tempdir for planted build layout");
+        let planted_build = root.path().join("build");
+        std::fs::create_dir_all(&planted_build).expect("create planted build");
+        std::fs::write(
+            planted_build.join(format!("pi{}", std::env::consts::EXE_SUFFIX)),
+            b"planted",
+        )
+        .expect("write planted worker");
+
+        // Wrong package directory at the unit level: not Cargo's layout for this
+        // package, so the profile worker above the planted `build` is ignored.
+        let out = planted_build
+            .join("other_package")
+            .join("fingerprint123")
+            .join("out");
+        std::fs::create_dir_all(&out).expect("create nested out layout");
+        let harness = out.join("tools_conformance-abcdef");
+        std::fs::write(&harness, b"harness").expect("write harness executable");
+        assert_eq!(
+            worker_candidate(&harness).unwrap(),
+            out.join(format!("pi{}", std::env::consts::EXE_SUFFIX))
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn worker_requires_the_captured_capabilities_before_process_lookup() {
         let restricted = asupersync::Cx::for_request().restrict::<asupersync::cx::cap::None>();
