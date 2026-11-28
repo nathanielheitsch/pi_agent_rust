@@ -3768,6 +3768,27 @@ fn split_ascii_chunks(chunks: &[String], fragment_sizes: &[usize]) -> Vec<String
     fragments
 }
 
+/// Write a generated cassette through the production redactor so the recorded
+/// request body carries the same representation playback computes for the
+/// incoming request.
+///
+/// `pi::vcr::redact_cassette` is what `VcrRecorder::record` applies before saving,
+/// and `request_matches` redacts the incoming body before comparing. Building a
+/// cassette by hand without that pass leaves the two sides asymmetric: any
+/// sensitive key (e.g. the `token` property of the `write` tool's conflict
+/// schema) stays literal in the recorded template while the incoming body is
+/// `[REDACTED]`, and strict template matching then rejects an identical request.
+fn write_normalized_cassette(path: &Path, cassette: serde_json::Value) {
+    let mut cassette: pi::vcr::Cassette =
+        serde_json::from_value(cassette).expect("generated cassette parses as pi::vcr::Cassette");
+    pi::vcr::redact_cassette(&mut cassette);
+    fs::write(
+        path,
+        serde_json::to_string_pretty(&cassette).expect("serialize cassette"),
+    )
+    .expect("write cassette");
+}
+
 /// Create a VCR cassette file and configure the harness for VCR playback.
 ///
 /// Writes a cassette JSON to a temp directory, then sets the `VCR_MODE`,
@@ -3844,12 +3865,17 @@ fn setup_vcr_anthropic_response(
         }]
     });
 
+    // Playback redacts the INCOMING request body before template matching
+    // (src/vcr.rs `request_matches`), while the recorded side is compared raw.
+    // A cassette written raw therefore cannot match its own request whenever a
+    // schema carries a sensitive key — `write` exposes a property named `token`
+    // (src/tools.rs `WriteTool::parameters`), which production redacts to
+    // `[REDACTED]` on the incoming side only. Route the generated cassette
+    // through the same production redactor recording uses (src/vcr.rs
+    // `redact_cassette`) so both sides share one representation. Matching stays
+    // strict: nothing here loosens the matcher or disables redaction.
     let cassette_path = cassette_dir.join(format!("{cassette_name}.json"));
-    fs::write(
-        &cassette_path,
-        serde_json::to_string_pretty(&cassette).expect("serialize cassette"),
-    )
-    .expect("write cassette");
+    write_normalized_cassette(&cassette_path, cassette);
 
     harness
         .env
@@ -5060,6 +5086,9 @@ fn e2e_cli_default_tools_when_no_flag() {
             ctx.push(("stdout".into(), result.stdout.clone()));
         });
 
+    // Contract 1 - CLI defaults. This run passes no --tools, so strict cassette
+    // matching only succeeds if the request the binary built carries the default
+    // enabled set: exit 0 is the wire-level equality check.
     assert!(
         result.exit_code == 0,
         "expected exit 0 with default tools, got {}.\nstderr:\n{}\nstdout:\n{}",
@@ -5068,6 +5097,82 @@ fn e2e_cli_default_tools_when_no_flag() {
         result.stdout,
     );
     assert_contains(&harness.harness, &result.stdout, "default");
+
+    // Contract 2 - registration. `--tools` drops names the registry does not know
+    // without failing the run, so exit 0 alone cannot prove every default name
+    // registered; the warning is the only signal, and it must be absent.
+    assert!(
+        !result.stderr.contains("is not a tool pi provides"),
+        "the default --tools set names something pi drops.\nstderr:\n{}",
+        result.stderr,
+    );
+
+    // Contract 3 - live schema shape, read off the cassette the builder wrote.
+    // The inventory is the non-discoverable registry subset plus the host-coupled
+    // tools main.rs appends, and the body must be normalized the way playback
+    // normalizes the incoming request (bd-g0vl7: `token` stayed literal on the
+    // recorded side, so the incoming `[REDACTED]` could never match).
+    let cassette_dir = harness
+        .env
+        .get("VCR_CASSETTE_DIR")
+        .expect("setup_vcr_anthropic sets VCR_CASSETTE_DIR");
+    let cassette = read_json_value(&Path::new(cassette_dir).join("e2e_default_tools.json"));
+    let recorded_tools = cassette["interactions"][0]["request"]["body"]["tools"]
+        .as_array()
+        .expect("recorded cassette carries a tools array");
+    let recorded_names: Vec<&str> = recorded_tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name is a string"))
+        .collect();
+
+    let registry = ToolRegistry::new(&expected_tools, Path::new("."), Some(&Config::default()));
+    let mut live_names: Vec<&str> = registry
+        .tools()
+        .iter()
+        .filter(|tool| !registry.is_discoverable(tool.name()))
+        .map(|tool| tool.name())
+        .collect();
+    live_names.extend(["todo", "submit_plan", "ask"]);
+    assert_eq!(
+        recorded_names, live_names,
+        "recorded live-schema inventory differs from the registry-derived live schema"
+    );
+    for hidden in ["ast_grep", "ast_edit", "lsp", "debug", "jobs", "hub"] {
+        assert!(
+            !recorded_names.contains(&hidden),
+            "discoverable-tier tool {hidden} leaked into the live schema"
+        );
+    }
+    assert_eq!(
+        recorded_tools
+            .iter()
+            .find(|tool| tool["name"] == "write")
+            .expect("write is part of the live schema")
+            .pointer("/input_schema/properties/conflicts/items/properties/token")
+            .expect("write conflict schema declares a token property"),
+        &json!("[REDACTED]"),
+        "recorded request body is not normalized the way playback normalizes the incoming body"
+    );
+}
+
+/// The compiled binary advertises the canonical default tool list, so a default
+/// that drifts from `xdev::default_enabled_tools` is visible on the user-facing
+/// surface and not only in unit tests over the parser.
+#[test]
+fn e2e_cli_help_advertises_the_default_tool_list() {
+    let harness = CliTestHarness::new("e2e_cli_help_advertises_the_default_tool_list");
+    let result = harness.run(&["--help"]);
+
+    assert_exit_code(&harness.harness, &result, 0);
+    // clap can wrap the default list at narrow widths, so compare with all
+    // whitespace removed rather than matching a single formatted line.
+    let flattened: String = result
+        .stdout
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let default_marker = format!("[default:{}]", pi::xdev::default_enabled_tools().join(","));
+    assert_contains(&harness.harness, &flattened, &default_marker);
 }
 
 // ============================================================================
@@ -5511,11 +5616,7 @@ fn setup_vcr_anthropic_sequence(
         "interactions": recorded
     });
     let cassette_path = cassette_dir.join(format!("{cassette_name}.json"));
-    fs::write(
-        &cassette_path,
-        serde_json::to_string_pretty(&cassette).expect("serialize cassette"),
-    )
-    .expect("write cassette");
+    write_normalized_cassette(&cassette_path, cassette);
 
     harness
         .env
