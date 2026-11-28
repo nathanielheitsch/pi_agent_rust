@@ -1,3 +1,62 @@
+# IMPLEMENTATION PLAN — superseded scope header, then the historical port-all-15 plan
+
+> **Scope reset (2026-11-28).** The owner's direction of record is in
+> `docs/fork/README.md` "Fork scope of record" and is the specification: a Rust rewrite of Pi,
+> **without plugin support**, with the used behaviors built in. The port-all-15 mandate below is
+> historical reconnaissance and is NOT a work order. Read the reset first; where it conflicts with
+> anything below, it wins.
+
+## Scope reset — what this plan now does
+
+### Priority order
+
+1. **Lossless context folding** — the one substantive missing capability the owner named. Land
+   it as a fold policy over `compaction_snap`/`compaction_worker` (`src/lib.rs:125`, `:127`),
+   byte-lossless and oldest-context-only, with a replayable session representation. Acceptance:
+   a fold round-trip preserves every original byte and only the oldest context changes; unfolded
+   replay reproduces the original context exactly.
+2. **Hash-anchored editing** — native already; validate against the real anchored read→edit→
+   chained-anchor workflow rather than adding new machinery.
+3. **Retire plugin hosting** — a scope declaration plus beads, not deletion. Rule 1 requires
+   written permission for any file removal, so this lane starts by freezing new work in
+   `src/extensions*`, `src/extension_*`, `src/hostcall_*`, `src/pi_wasm.rs`, extension discovery
+   in `src/resources.rs`/`src/package_manager.rs`, and the marketplace subcommands in `src/cli.rs`.
+   `src/mcp*`, skill/prompt/theme roots, and `src/eval` are explicitly **not** part of this lane.
+4. **Decide embedded jq/SQLite reads** (see below) before touching `tools_conformance` again.
+5. **Record accepted losses** one line each, so "not implemented" is a decision rather than an
+   unnoticed gap.
+
+### Embedded jq/SQLite reads — owner decision, three options
+
+Lineage: authored upstream by another author (`8d385764c` bounded native jq queries, `184b01548`
+SQLite snapshots), no feature bead, no user-facing docs, unrelated to hashline-edit/fold/ast-grep/
+MCP/subagents. It self-execs `pi --internal-json-query`/`--internal-sqlite-query`
+(`src/tools.rs:45-57`, `src/tools/structured_json.rs:181-182`) and applies `RLIMIT_AS` inside the
+already-large worker (`src/tools/structured_json.rs:459-497`), which fails closed on Darwin 27.
+
+- **(a) Retire the capability (recommended).** Remove the query paths, the self-exec worker, its
+  limits, and its dedicated tests together. `jaq-*` stays only if something else uses it; `fsqlite`
+  stays because session SQLite uses it (`src/session_sqlite.rs`, `src/error_hints.rs`). Plain reads
+  remain intact. Do not chase `tools_conformance` worker failures afterwards.
+- **(b) Keep it, execute in-process** against the existing `MAX_INPUT_BYTES`/`MAX_*` caps and
+  remove the self-exec + `set_worker_limits` surface. This trades the hard address-space ceiling
+  for input/output caps — a real weakening of the isolation guarantee, so it needs measurement
+  before adoption, not after.
+- **(c) Keep it with a pre-exec launcher.** Requires a second shipped binary plus an external
+  Homebrew formula change. Withdrawn as machinery for an unrequested feature.
+
+**Never** relax `set_worker_limits` or its fail-closed behavior to make tests pass while the
+capability remains executable.
+
+### Deferred from this plan (no work order)
+
+`bd-50f9n` (worker discovery) is fixed and landed; `bd-ryy6r` (macOS `RLIMIT_AS`) is blocked on the
+jq/SQLite decision above and must not be worked independently. `bd-p52gx` (`e2e_cli` harness leaks
+inherited `PI_*`) and `bd-c1d37` (VCR mismatch diagnostics cannot show an asymmetric-redaction
+diff) stay open as real, scoped defects.
+
+---
+
 # IMPLEMENTATION PLAN — port all 15 TS pi extensions to native Rust
 
 Scope: every extension in `docs/fork/extension-inventory.md:14-29` (15 packages) plus the

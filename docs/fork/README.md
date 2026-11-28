@@ -1,3 +1,55 @@
+# Fork scope of record (2026-11-28) - supersedes everything below
+>
+> The owner's direction is the specification, not the inherited feature set: a Rust rewrite
+> of Pi, **without plugin support**, with the behaviors the owner actually used built in
+> (hash-anchored editing, lossless context folding, and the other named capabilities).
+>
+> Two things follow from that, and they override the port-all-15 mandate recorded below:
+> 1. **A capability is not kept because it exists.** Existing code, tests, beads, or upstream
+>    commits are evidence of inheritance, not evidence of requirement. A feature with no
+>    owner-facing acceptance criteria is a retire candidate, not a fix candidate.
+> 2. **A failing test does not license new architecture.** If a test fails because an
+>    unrequested feature is broken, the honest outcome is to retire the feature and its
+>    tests together - never to weaken a safety mechanism or add shipped machinery to keep
+>    an inherited design alive.
+
+## In scope (native, first-class)
+
+| Capability | Status | Anchor / note |
+|---|---|---|
+| Hash-anchored read + edit | native, validate against the real workflow | `hashline_edit` essential tool (`src/xdev.rs`), settings (`src/config.rs`); owner-named |
+| Lossless context folding | **not implemented - top build priority** | `src/compaction.rs` models compaction only; `fold_bash_detail` is UI card collapse. Fold must be a policy over `compaction_snap`/`compaction_worker`, byte-lossless, oldest-context-only, replayable |
+| AST structural search/edit | native; carries no prompt guidance yet | `src/ast_tools.rs`; small gap |
+| MCP servers | native, independent of plugin hosting | `src/mcp.rs`, `src/mcp/`; owner runs MCP (`~/.pi/agent/mcp.json`) |
+| Skills, prompts, themes | native loaders, distinct from plugin hosting | `src/resources.rs`, `src/skills_managed.rs` |
+| Providers, sessions, persistence, TUI, RPC/JSON/ACP | core product | unchanged |
+
+## Out of scope
+
+- **Generic plugin/extension hosting.** QuickJS extension realm, extension marketplace/index/
+  license/scoring pipeline, `--extension`/`--extension-policy` plumbing, extension auto-discovery,
+  and hostcall capability surface. These are the product the owner explicitly does not want.
+- **Bundled TypeScript extensions.** Verdict "C" below (keep as bundled TS) is retired: there is
+  no plugin support to bundle into.
+- **pi-crew and pi-cross-session.** Orchestration is Paseo, outside this repository; no peer
+  channel is wanted. Recorded as accepted losses.
+- **Advisor council, i18n catalogs, tool-display protocol, distill renderer, model-request
+  wrapper, web-search provider breadth, browser doctor.** Accepted losses unless the owner later
+  names them.
+- **Embedded jq/SQLite query execution in `read`.** Upstream-authored (`8d385764c`, `184b01548`),
+  undocumented for users, no feature bead, unrelated to any selected plugin. Retire candidate -
+  see `IMPLEMENTATION_PLAN.md` scope-reset section. Do **not** fix its macOS `RLIMIT_AS` failure
+  with a new shipped launcher binary: the launcher would be machinery for an unrequested feature.
+
+## Method for everything below this line
+
+The sections below are the original 2026 reconnaissance and remain useful as a description of
+*what exists*, not of *what is wanted*. Where they conflict with this section, this section wins.
+Registry/tier coupling, module-reachability, and `scripts/verify_local.sh` remain the quality
+authority; `dsr`/`rch` references below are historical and non-authoritative.
+
+---
+
 # Fork plan: hardbake the user's TS pi extensions into the Rust port
 
 > **Current status (2026-11-11):** Phase 0A is partially landed and not quality-approved.
