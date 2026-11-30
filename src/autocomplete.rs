@@ -905,6 +905,10 @@ const fn builtin_slash_commands() -> &'static [BuiltinSlashCommand] {
             description: "Compact older context",
         },
         BuiltinSlashCommand {
+            name: "unfold",
+            description: "Restore the newest lossless context fold",
+        },
+        BuiltinSlashCommand {
             name: "reload",
             description: "Reload resources from disk",
         },

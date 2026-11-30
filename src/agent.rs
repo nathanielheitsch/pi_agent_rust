@@ -17401,13 +17401,109 @@ impl AgentSession {
         Ok((matches, current))
     }
 
+    /// Gate for every reduction path. Fold capability means the policy is
+    /// selected AND the durable header is v4, so a resumed v3 session under
+    /// `compaction.policy=lossless-fold` falls through to ordinary compaction
+    /// exactly as it does today instead of failing every later turn.
+    pub(crate) async fn fold_capability(&self) -> Result<bool> {
+        let cx = crate::agent_cx::AgentCx::for_current_or_request();
+        let session = self
+            .session
+            .lock(cx.cx())
+            .await
+            .map_err(|error| Error::session(error.to_string()))?;
+        Ok(session.fold_capability())
+    }
+
+    /// The reduction policy selected lossless folding, whether or not this
+    /// session can honor it. Explicit reduction entry points use this to give
+    /// an honest refusal on a session that selected the policy but cannot fold,
+    /// instead of falling through to the lossy summarizer.
+    pub(crate) async fn lossless_policy_selected(&self) -> Result<bool> {
+        let cx = crate::agent_cx::AgentCx::for_current_or_request();
+        let session = self
+            .session
+            .lock(cx.cx())
+            .await
+            .map_err(|error| Error::session(error.to_string()))?;
+        Ok(session.uses_lossless_folding())
+    }
+
+    /// Shared fold/unfold persistence-install transaction. Public results and
+    /// lifecycle events contain only status and boundaries, never archives.
+    pub(crate) async fn reduce_lossless_context(
+        &mut self,
+        unfold_id: Option<&str>,
+        keep_recent_tokens: Option<u32>,
+        require_reduction: bool,
+    ) -> Result<Value> {
+        self.ensure_provider_reentry_allowed()?;
+        self.invalidate_background_compaction();
+        let cx = crate::agent_cx::AgentCx::for_current_or_request();
+        let admission = self.provider_admission.acquire(cx.cx()).await?;
+        self.provider_admission.ensure_allowed()?;
+        let mut session = OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
+            .await
+            .map_err(|error| Error::session(error.to_string()))?;
+        let mut candidate = session.clone();
+        let status = if let Some(fold_id) = unfold_id {
+            candidate.unfold_latest(fold_id)
+        } else {
+            candidate.fold_oldest(
+                keep_recent_tokens.unwrap_or(self.compaction_settings.keep_recent_tokens),
+                &self.agent.compaction_privacy(),
+            )
+        };
+        // A refusal leaves the candidate (and therefore the live session and
+        // the durable file) untouched and the provider admission unblocked: the
+        // block below is only ever taken once a reduction actually exists.
+        let status = status?;
+        let messages = candidate.try_to_messages_for_current_path()?;
+        if require_reduction
+            && compaction::estimate_model_context_tokens(&messages)
+                >= compaction::estimate_model_context_tokens(
+                    &session.to_messages_for_current_path(),
+                )
+        {
+            return Err(Error::session(
+                "PI_FOLD_NO_REDUCTION: overflow recovery did not shrink context",
+            ));
+        }
+        if self.save_enabled {
+            self.provider_admission
+                .block("fold persistence interrupted before installation".to_string());
+            if let Err(first_error) = candidate.save().await
+                && let Err(retry_error) = candidate.save().await
+            {
+                let reason = format!(
+                    "fold persistence indeterminate after retry: {first_error}; {retry_error}"
+                );
+                self.provider_admission.block(reason.clone());
+                return Err(Error::session_persistence(reason));
+            }
+        }
+        *session = candidate;
+        self.agent.replace_messages(messages);
+        if self.save_enabled {
+            self.provider_admission.clear();
+        }
+        drop(session);
+        drop(admission);
+        Ok(status)
+    }
+
+    pub async fn unfold_now(&mut self, fold_id: &str) -> Result<Value> {
+        self.reduce_lossless_context(Some(fold_id), None, false)
+            .await
+    }
+
     /// Force-run compaction synchronously (used by `/compact` slash command).
     pub async fn compact_now(
         &mut self,
         on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> Result<()> {
         self.ensure_provider_reentry_allowed()?;
-        self.compact_synchronous(Arc::new(on_event), false, None)
+        self.compact_synchronous(Arc::new(on_event), false, None, false)
             .await
             .map(|_| ())
     }
@@ -17419,7 +17515,7 @@ impl AgentSession {
         &mut self,
         on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> Result<()> {
-        self.compact_synchronous(Arc::new(on_event), true, None)
+        self.compact_synchronous(Arc::new(on_event), true, None, false)
             .await
             .map(|_| ())
     }
@@ -17435,7 +17531,7 @@ impl AgentSession {
         on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> Result<bool> {
         self.ensure_provider_reentry_allowed()?;
-        self.compact_synchronous(Arc::new(on_event), false, Some(abort))
+        self.compact_synchronous(Arc::new(on_event), false, Some(abort), true)
             .await
     }
 
@@ -17507,6 +17603,29 @@ impl AgentSession {
     #[allow(clippy::too_many_lines)]
     async fn maybe_compact(&mut self, on_event: AgentEventHandler) -> Result<()> {
         if !self.compaction_settings.enabled {
+            return Ok(());
+        }
+        // Only a session that can actually fold takes the lossless reduction
+        // path. A resumed v3 session under the policy falls through to the
+        // ordinary compaction machinery below, exactly as before.
+        if self.fold_capability().await? {
+            let cx = crate::agent_cx::AgentCx::for_current_or_request();
+            let tokens = {
+                let session = self
+                    .session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|error| Error::session(error.to_string()))?;
+                compaction::estimate_model_context_tokens(&session.to_messages_for_current_path())
+            };
+            if compaction::should_compact(
+                tokens,
+                self.compaction_settings.context_window_tokens,
+                &self.compaction_settings,
+            ) {
+                self.compact_synchronous(on_event, false, None, true)
+                    .await?;
+            }
             return Ok(());
         }
 
@@ -18098,6 +18217,7 @@ impl AgentSession {
         on_event: AgentEventHandler,
         shake: bool,
         overflow_abort: Option<&AbortSignal>,
+        automatic: bool,
     ) -> Result<bool> {
         if !self.compaction_settings.enabled {
             return Ok(false);
@@ -18106,6 +18226,68 @@ impl AgentSession {
             return Err(Error::Aborted);
         }
         let overflow = overflow_abort.is_some();
+        // A session that selected the lossless policy but cannot honor it (a
+        // resumed v3 file is never upgraded) refuses an EXPLICIT reduction with
+        // the reason instead of quietly running the lossy summarizer the user
+        // did not ask for. The automatic path below keeps ordinary compaction,
+        // exactly as it behaved before the fold policy existed.
+        if !self.fold_capability().await? && !automatic && self.lossless_policy_selected().await? {
+            let reason = Error::session(
+                "PI_FOLD_VERSION: v3 sessions cannot fold; create a new lossless-fold session",
+            );
+            on_event(AgentEvent::AutoCompactionEnd {
+                result: None,
+                aborted: false,
+                will_retry: false,
+                error_message: Some(reason.to_string()),
+            });
+            return Err(reason);
+        }
+        if self.fold_capability().await? {
+            if shake {
+                return Err(Error::session(
+                    "PI_FOLD_POLICY: /shake is lossy and unavailable under lossless-fold",
+                ));
+            }
+            on_event(AgentEvent::AutoCompactionStart {
+                reason: "lossless-fold".to_string(),
+            });
+            let result = self.reduce_lossless_context(None, None, overflow).await;
+            match result {
+                Ok(status) => {
+                    on_event(AgentEvent::AutoCompactionEnd {
+                        result: Some(status),
+                        aborted: false,
+                        will_retry: overflow,
+                        error_message: None,
+                    });
+                    return Ok(true);
+                }
+                Err(error) => {
+                    let reason = error.to_string();
+                    if automatic {
+                        // The user opted into lossless reduction, so a fold
+                        // refusal is a recorded no-op and never a silent
+                        // fallback to lossy compaction. The turn stays usable.
+                        on_event(AgentEvent::AutoCompactionEnd {
+                            result: None,
+                            aborted: false,
+                            will_retry: false,
+                            error_message: Some(format!("{reason}; no reduction applied")),
+                        });
+                        return Ok(false);
+                    }
+                    // Explicit /compact and RPC compact report the refusal.
+                    on_event(AgentEvent::AutoCompactionEnd {
+                        result: None,
+                        aborted: false,
+                        will_retry: false,
+                        error_message: Some(reason),
+                    });
+                    return Err(error);
+                }
+            }
+        }
 
         let (entries, preparation) = {
             let cx = crate::agent_cx::AgentCx::for_request();
@@ -19188,8 +19370,14 @@ impl AgentSession {
         };
 
         let prep_value = compaction::compaction_preparation_to_value(preparation);
-        let branch_entries_value =
-            serde_json::to_value(branch_entries).unwrap_or(Value::Array(Vec::new()));
+        // Private fold archive material never leaves the process through an
+        // extension hook payload; entries are exported with the archive omitted.
+        let branch_entries_value = Value::Array(
+            branch_entries
+                .iter()
+                .map(crate::session::shared_entry_value)
+                .collect(),
+        );
         let mut payload = serde_json::Map::new();
         payload.insert("preparation".to_string(), prep_value);
         payload.insert("branchEntries".to_string(), branch_entries_value);
@@ -20715,5 +20903,416 @@ fn extract_tool_calls(content: &[ContentBlock]) -> Vec<ToolCall> {
 // Tests
 // ============================================================================
 
+#[cfg(test)]
+mod fold_gate_tests {
+    use super::*;
+    use crate::model::UserContent;
+    use crate::session::SESSION_VERSION;
+    use crate::session::SessionEntry;
+    use crate::session::SessionMessage;
+    use crate::session::context_fold::FOLD_SESSION_VERSION;
+    use asupersync::runtime::RuntimeBuilder;
+    use async_trait::async_trait;
+    use futures::Stream;
+    use std::path::Path;
+    use std::pin::Pin;
+
+    type TestStream = Pin<Box<dyn Stream<Item = crate::error::Result<StreamEvent>> + Send>>;
+
+    struct EmptyProvider;
+
+    #[async_trait]
+    impl Provider for EmptyProvider {
+        fn name(&self) -> &str {
+            "fold-gate-provider"
+        }
+
+        fn api(&self) -> &str {
+            "test-api"
+        }
+
+        fn model_id(&self) -> &str {
+            "test-model"
+        }
+
+        async fn stream(
+            &self,
+            _context: &Context<'_>,
+            _options: &StreamOptions,
+        ) -> crate::error::Result<TestStream> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+    }
+
+    /// Ends a turn immediately, so a reduction refusal can be shown to leave
+    /// later turns working.
+    struct DoneProvider;
+
+    #[async_trait]
+    impl Provider for DoneProvider {
+        fn name(&self) -> &str {
+            "fold-gate-done-provider"
+        }
+
+        fn api(&self) -> &str {
+            "test-api"
+        }
+
+        fn model_id(&self) -> &str {
+            "test-model"
+        }
+
+        async fn stream(
+            &self,
+            _context: &Context<'_>,
+            _options: &StreamOptions,
+        ) -> crate::error::Result<TestStream> {
+            Ok(Box::pin(futures::stream::iter([Ok(StreamEvent::Done {
+                reason: StopReason::Stop,
+                message: AssistantMessage {
+                    content: vec![ContentBlock::Text(crate::model::TextContent::new("done"))],
+                    api: "test-api".to_string(),
+                    provider: "fold-gate".to_string(),
+                    model: "test-model".to_string(),
+                    usage: Usage::default(),
+                    stop_reason: StopReason::Stop,
+                    stop_details: None,
+                    error_message: None,
+                    timestamp: 0,
+                },
+            })])))
+        }
+    }
+
+    fn done_agent_session(session: Session) -> AgentSession {
+        let provider: Arc<dyn Provider> = Arc::new(DoneProvider);
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(&[], Path::new("."), None),
+            AgentConfig::default(),
+        );
+        AgentSession::new(agent, Arc::new(Mutex::new(session)), false, settings(200))
+    }
+
+    fn settings(context_window_tokens: u32) -> ResolvedCompactionSettings {
+        ResolvedCompactionSettings {
+            enabled: true,
+            context_window_tokens,
+            reserve_tokens: 0,
+            keep_recent_tokens: 1,
+            mode: compaction::AutoCompactionMode::default(),
+            render_mode: compaction::CompactionRenderMode::default(),
+        }
+    }
+
+    fn agent_session(session: Session, settings: ResolvedCompactionSettings) -> AgentSession {
+        let provider: Arc<dyn Provider> = Arc::new(EmptyProvider);
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(&[], Path::new("."), None),
+            AgentConfig::default(),
+        );
+        AgentSession::new(agent, Arc::new(Mutex::new(session)), false, settings)
+    }
+
+    /// A session carrying the lossless policy. `version` decides whether the
+    /// durable header can actually honor it.
+    fn policy_session(version: Option<u8>, messages: usize) -> Session {
+        let mut session = Session::in_memory();
+        session.configure_fold_policy(
+            &crate::config::Config {
+                compaction: Some(crate::config::CompactionSettings {
+                    enabled: Some(true),
+                    policy: Some(compaction::ReductionPolicy::LosslessFold),
+                    reserve_tokens: None,
+                    keep_recent_tokens: None,
+                    mode: None,
+                }),
+                ..crate::config::Config::default()
+            },
+            version == Some(FOLD_SESSION_VERSION),
+        );
+        session.header.version = version;
+        for index in 0..messages {
+            session.append_message(SessionMessage::User {
+                content: UserContent::Text(format!(
+                    "turn {index} {}",
+                    "context filler ".repeat(60)
+                )),
+                timestamp: Some(0),
+            });
+        }
+        session
+    }
+
+    fn capture() -> (AgentEventHandler, Arc<StdMutex<Vec<AgentEvent>>>) {
+        let sink = Arc::new(StdMutex::new(Vec::new()));
+        let held = Arc::clone(&sink);
+        (
+            Arc::new(move |event: AgentEvent| {
+                held.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(event);
+            }),
+            sink,
+        )
+    }
+
+    fn end_message(events: &Arc<StdMutex<Vec<AgentEvent>>>) -> Option<String> {
+        let captured = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        captured.iter().rev().find_map(|event| match event {
+            AgentEvent::AutoCompactionEnd { error_message, .. } => error_message.clone(),
+            _ => None,
+        })
+    }
+
+    async fn fold_state(session: &Arc<Mutex<Session>>) -> (usize, usize) {
+        let cx = crate::agent_cx::AgentCx::for_request();
+        let guard = session.lock(cx.cx()).await.expect("lock session");
+        (
+            guard
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry, SessionEntry::ContextFold(_)))
+                .count(),
+            guard
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry, SessionEntry::Compaction(_)))
+                .count(),
+        )
+    }
+
+    /// B1: a resumed v3 session under `compaction.policy=lossless-fold` must
+    /// behave exactly as it does today. Gating the reduction path on the bare
+    /// policy flag made every later turn fail with `PI_FOLD_VERSION` and left
+    /// ordinary compaction unreachable.
+    #[test]
+    fn policy_on_a_v3_session_takes_ordinary_compaction_and_never_errors() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let session = policy_session(Some(SESSION_VERSION), 3);
+            assert!(session.uses_lossless_folding());
+            assert!(!session.fold_capability());
+            let mut agent_session = agent_session(session, settings(200));
+            assert!(
+                !agent_session.fold_capability().await.expect("gate check"),
+                "policy alone must not open the fold path"
+            );
+            let session_ref = Arc::clone(&agent_session.session);
+
+            let (on_event, events) = capture();
+            agent_session
+                .maybe_compact(on_event)
+                .await
+                .expect("a v3 session must not fail every turn on the fold gate");
+
+            if let Some(message) = end_message(&events) {
+                assert!(
+                    !message.contains("PI_FOLD_VERSION"),
+                    "a fold refusal leaked into a v3 turn: {message}"
+                );
+            }
+            let (folds, _) = fold_state(&session_ref).await;
+            assert_eq!(folds, 0, "a v3 session never gains a fold row");
+        });
+    }
+
+    /// B5: on the automatic reduction path a fold refusal is a recorded no-op
+    /// carrying an honest reason, never a turn failure.
+    #[test]
+    fn automatic_fold_refusal_is_a_recorded_no_op_and_stays_usable() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            // One authored turn: no older complete turn exists, so the planner
+            // refuses with PI_FOLD_NO_PREFIX.
+            let session = policy_session(Some(FOLD_SESSION_VERSION), 1);
+            let mut agent_session = agent_session(session, settings(200));
+            let session_ref = Arc::clone(&agent_session.session);
+
+            let (on_event, events) = capture();
+            let reduced = agent_session
+                .compact_synchronous(on_event, false, None, true)
+                .await
+                .expect("an automatic fold refusal must not fail the turn");
+            assert!(!reduced, "a refusal reports no reduction");
+
+            let message = end_message(&events).expect("a terminal event carries an honest reason");
+            assert!(message.contains("PI_FOLD_NO_PREFIX"), "got: {message}");
+            assert!(
+                message.contains("no reduction applied"),
+                "the reason must say nothing was applied: {message}"
+            );
+            let captured = events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                captured.iter().any(|event| matches!(
+                    event,
+                    AgentEvent::AutoCompactionEnd {
+                        result: None,
+                        aborted: false,
+                        will_retry: false,
+                        ..
+                    }
+                )),
+                "the no-op is reported through AutoCompactionEnd"
+            );
+            drop(captured);
+            let (folds, compactions) = fold_state(&session_ref).await;
+            assert_eq!(folds, 0, "a refusal appends no fold row");
+            assert_eq!(
+                compactions, 0,
+                "a fold refusal never falls back to lossy compaction"
+            );
+        });
+    }
+
+    /// An over-limit session is over `MAX_MESSAGES`, so the planner must take
+    /// the largest admissible prefix instead of refusing.
+    fn over_limit_policy_session() -> Session {
+        let mut session = Session::in_memory();
+        session.configure_fold_policy(
+            &crate::config::Config {
+                compaction: Some(crate::config::CompactionSettings {
+                    enabled: Some(true),
+                    policy: Some(compaction::ReductionPolicy::LosslessFold),
+                    reserve_tokens: None,
+                    keep_recent_tokens: None,
+                    mode: None,
+                }),
+                ..crate::config::Config::default()
+            },
+            true,
+        );
+        session.header.version = Some(FOLD_SESSION_VERSION);
+        // A prefix longer than the fold ceiling, plus a recent turn to keep.
+        for index in 0..(crate::session::context_fold::MAX_MESSAGES + 2) {
+            session.append_message(SessionMessage::User {
+                content: UserContent::Text(format!("seed turn {index} filler filler")),
+                timestamp: Some(0),
+            });
+        }
+        session
+    }
+
+    /// B5 end-to-end: an automatic reduction whose prefix exceeds the fold
+    /// ceiling still reduces the context, and later turns keep working instead
+    /// of failing with `PI_FOLD_LIMIT` on every turn.
+    #[test]
+    fn over_limit_automatic_reduction_keeps_later_turns_working() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let mut agent_session = done_agent_session(over_limit_policy_session());
+            for turn in 0..2 {
+                let result = agent_session
+                    .run_text(format!("turn {turn}"), |_| {})
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "an over-limit automatic reduction must not fail turn {turn}: {error}"
+                        )
+                    });
+                assert_eq!(result.stop_reason, StopReason::Stop);
+            }
+            let (folds, compactions) = fold_state(&agent_session.session).await;
+            assert_eq!(folds, 1, "the largest admissible prefix was folded");
+            assert_eq!(
+                compactions, 0,
+                "a fold never falls back to lossy compaction"
+            );
+        });
+    }
+
+    /// A refusal of an automatic reduction is a recorded no-op: the turn still
+    /// succeeds and nothing is applied.
+    #[test]
+    fn refused_automatic_reduction_keeps_later_turns_working() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let mut agent_session =
+                done_agent_session(policy_session(Some(FOLD_SESSION_VERSION), 1));
+            for turn in 0..3 {
+                let result = agent_session
+                    .run_text(format!("turn {turn}"), |_| {})
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("a fold refusal must not fail turn {turn}: {error}")
+                    });
+                assert_eq!(result.stop_reason, StopReason::Stop);
+            }
+            let (folds, compactions) = fold_state(&agent_session.session).await;
+            assert_eq!(folds, 0);
+            assert_eq!(compactions, 0, "no lossy fallback on the automatic path");
+        });
+    }
+
+    /// The same refusal on an explicit `/compact` is reported as an error so the
+    /// user learns why nothing happened.
+    #[test]
+    fn explicit_compact_reports_the_fold_refusal_as_an_error() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let session = policy_session(Some(FOLD_SESSION_VERSION), 1);
+            let mut agent_session = agent_session(session, settings(200));
+            let session_ref = Arc::clone(&agent_session.session);
+            let error = agent_session
+                .compact_now(|_| {})
+                .await
+                .expect_err("an explicit compact must surface the refusal");
+            assert!(
+                error.to_string().contains("PI_FOLD_NO_PREFIX"),
+                "got: {error}"
+            );
+            let (folds, compactions) = fold_state(&session_ref).await;
+            assert_eq!(folds, 0);
+            assert_eq!(compactions, 0, "no lossy fallback on the explicit path");
+        });
+    }
+
+    /// A v3 session that selected the policy still refuses an explicit compact
+    /// with the version reason instead of silently running the lossy
+    /// summarizer, while its automatic path keeps ordinary compaction.
+    #[test]
+    fn explicit_compact_on_a_policy_v3_session_refuses_without_summarizing() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let session = policy_session(Some(SESSION_VERSION), 4);
+            let mut agent_session = agent_session(session, settings(200));
+            let session_ref = Arc::clone(&agent_session.session);
+            let error = agent_session
+                .compact_now(|_| {})
+                .await
+                .expect_err("the lossy summarizer must not run under the fold policy");
+            assert!(
+                error.to_string().contains("PI_FOLD_VERSION"),
+                "got: {error}"
+            );
+            let (folds, compactions) = fold_state(&session_ref).await;
+            assert_eq!(folds, 0);
+            assert_eq!(compactions, 0);
+
+            let (on_event, _events) = capture();
+            agent_session
+                .maybe_compact(on_event)
+                .await
+                .expect("the automatic path stays usable on a v3 session");
+        });
+    }
+}
 #[cfg(test)]
 include!("agent_tests.rs");

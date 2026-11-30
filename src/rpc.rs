@@ -320,6 +320,7 @@ fn command_can_advance_rpc_session(command_type: &str) -> bool {
             | "set_session_name"
             | "bash"
             | "compact"
+            | "unfold"
             | "checkpoint"
             | "rewind"
             | "fresh"
@@ -4019,6 +4020,43 @@ pub async fn run(
                 let _ = out_tx.send(response_ok(id, "abort_bash", None));
             }
 
+            "unfold" => {
+                if rpc_turn_phase(&is_streaming, &is_compacting) != RpcTurnPhase::Idle {
+                    let _ = out_tx.send(response_error(
+                        id,
+                        "unfold",
+                        "Agent is currently busy".to_string(),
+                    ));
+                    continue;
+                }
+                let Some(fold_id) = parsed
+                    .get("foldId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                else {
+                    let _ = out_tx.send(response_error(
+                        id,
+                        "unfold",
+                        "foldId is required".to_string(),
+                    ));
+                    continue;
+                };
+                let _compacting_guard = ClearFlagOnDrop(Arc::clone(&is_compacting));
+                is_compacting.store(true, Ordering::SeqCst);
+                let result = async {
+                    let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &cx)
+                        .await
+                        .map_err(|error| Error::session(error.to_string()))?;
+                    guard.unfold_now(fold_id).await
+                }
+                .await;
+                let response = match result {
+                    Ok(status) => response_ok(id, "unfold", Some(status)),
+                    Err(error) => response_error_with_hints(id, "unfold", &error),
+                };
+                let _ = out_tx.send(response);
+            }
+
             "compact" => {
                 if rpc_turn_phase(&is_streaming, &is_compacting) != RpcTurnPhase::Idle {
                     let _ = out_tx.send(response_error(
@@ -4057,6 +4095,21 @@ pub async fn run(
                     let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &cx)
                         .await
                         .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+                    if guard.fold_capability().await? {
+                        return guard
+                            .reduce_lossless_context(None, keep_recent_tokens_override, false)
+                            .await;
+                    }
+                    // An explicit compact on a session that selected the lossless
+                    // policy but cannot fold (a resumed v3 file is never upgraded)
+                    // refuses with the reason rather than quietly running the lossy
+                    // summarizer the user did not ask for. The automatic path keeps
+                    // ordinary compaction.
+                    if guard.lossless_policy_selected().await? {
+                        return Err(Error::session(
+                            "PI_FOLD_VERSION: v3 sessions cannot fold; create a new lossless-fold session",
+                        ));
+                    }
                     let provider_admission = guard.provider_admission_gate();
                     guard.invalidate_background_compaction();
                     let _provider_call = provider_admission.acquire(&cx).await?;
@@ -14445,6 +14498,55 @@ async fn maybe_auto_compact(
         return;
     }
     drop(state);
+    // The automatic reduction path folds only when the session can actually
+    // fold. A policy-selected v3 session falls through to ordinary automatic
+    // compaction below, exactly as it did before the fold policy existed.
+    let fold_capable = async {
+        let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), cx.cx())
+            .await
+            .ok()?;
+        guard.fold_capability().await.ok()
+    }
+    .await
+    .unwrap_or(false);
+    if fold_capable {
+        let Ok(mut guard) = OwnedMutexGuard::lock(Arc::clone(&session), cx.cx()).await else {
+            return;
+        };
+        if guard.ensure_provider_reentry_allowed().is_err() {
+            return;
+        }
+        let tokens = {
+            let Ok(store) = guard.session.lock(cx.cx()).await else {
+                return;
+            };
+            crate::compaction::estimate_model_context_tokens(&store.to_messages_for_current_path())
+        };
+        let settings = guard.compaction_settings();
+        if !settings.enabled
+            || !should_auto_compact(
+                tokens,
+                settings.context_window_tokens,
+                settings.reserve_tokens,
+            )
+        {
+            return;
+        }
+        is_compacting.store(true, Ordering::SeqCst);
+        let _ = out_tx.send(agent_event(AgentEvent::AutoCompactionStart {
+            reason: "lossless-fold".to_string(),
+        }));
+        let result = guard.reduce_lossless_context(None, None, false).await;
+        let _ = out_tx.send(agent_event(AgentEvent::AutoCompactionEnd {
+            result: result.as_ref().ok().cloned(),
+            aborted: false,
+            will_retry: false,
+            error_message: result
+                .err()
+                .map(|error| format!("{error}; no reduction applied")),
+        }));
+        return;
+    }
     let (origin_session_id, path_entries, context_window, reserve_tokens, settings) = {
         let Ok(guard) = OwnedMutexGuard::lock(Arc::clone(&session), cx.cx()).await else {
             return;
@@ -16620,6 +16722,7 @@ mod tests {
             reserve_tokens: Some(2),
             keep_recent_tokens: Some(1),
             mode: None,
+            policy: None,
         });
         let auth_dir = tempfile::tempdir().expect("tempdir");
         let auth = AuthStorage::load(auth_dir.path().join("auth.json")).expect("auth load");
@@ -20244,6 +20347,7 @@ export default function init(pi) {
                     reserve_tokens: Some(63),
                     keep_recent_tokens: Some(1),
                     mode: None,
+                    policy: None,
                 });
                 let cx = AgentCx::for_request();
                 let admission = session // ubs:ignore[rust.ownership.unwrap-expect] -- Match production RPC admission ownership.
@@ -24058,6 +24162,7 @@ export default function init(pi) {
                 reserve_tokens: Some(2),
                 keep_recent_tokens: Some(1),
                 mode: None,
+                policy: None,
             });
 
             let auth_dir = tempfile::tempdir().expect("tempdir");
@@ -24346,6 +24451,7 @@ export default function init(pi) {
                 reserve_tokens: Some(2),
                 keep_recent_tokens: Some(1),
                 mode: None,
+                policy: None,
             });
 
             let (in_tx, in_rx) = asupersync::channel::mpsc::channel::<String>(16);
@@ -24539,6 +24645,7 @@ export default function init(pi) {
                     reserve_tokens: Some(2),
                     keep_recent_tokens: Some(1),
                     mode: None,
+                    policy: None,
                 });
 
                 let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(16);

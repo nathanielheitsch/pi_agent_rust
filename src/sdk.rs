@@ -1740,6 +1740,15 @@ impl RpcTransportClient {
         self.request_typed("compact", payload).await
     }
 
+    /// Restore the newest active lossless fold (`unfold`, bd-wbg2d). The
+    /// response carries fold identity, boundaries and counts only — never the
+    /// archived prefix bytes.
+    pub async fn unfold(&mut self, fold_id: &str) -> Result<Value> {
+        let mut payload = Map::new();
+        payload.insert("foldId".to_string(), Value::String(fold_id.to_string()));
+        self.request_typed("unfold", payload).await
+    }
+
     pub async fn switch_session(&mut self, session_path: &Path) -> Result<RpcCancelledResult> {
         let mut payload = Map::new();
         payload.insert(
@@ -3235,6 +3244,13 @@ impl AgentSessionHandle {
         on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> Result<()> {
         self.session.shake_now(on_event).await
+    }
+
+    /// Restore the newest active lossless fold (`/unfold`, bd-wbg2d). Returns
+    /// the fold status projection — identity, boundaries and counts only, never
+    /// the archived prefix bytes.
+    pub async fn unfold(&mut self, fold_id: &str) -> Result<Value> {
+        self.session.unfold_now(fold_id).await
     }
 
     /// Access the underlying `AgentSession`.

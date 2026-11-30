@@ -370,6 +370,10 @@ fn describe_entry(entry: &SessionEntry) -> String {
         SessionEntry::Label(label) => format!("Entry(Label): {}", label.target_id),
         SessionEntry::SessionInfo(_) => "Entry(SessionInfo)".to_string(),
         SessionEntry::Custom(custom) => format!("Entry(Custom): {}", custom.custom_type),
+        SessionEntry::ContextFold(fold) => format!(
+            "Entry(ContextFold): {} depth={} op={:?}",
+            fold.fold_id, fold.depth, fold.operation
+        ),
     }
 }
 

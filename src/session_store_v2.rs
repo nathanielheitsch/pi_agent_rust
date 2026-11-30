@@ -2283,6 +2283,7 @@ fn decode_indexed_frame_record(
             | "model_change"
             | "thinking_level_change"
             | "compaction"
+            | "context_fold"
             | "branch_summary"
             | "label"
             | "session_info"
@@ -2293,6 +2294,7 @@ fn decode_indexed_frame_record(
             row.entry_seq, frame.entry_type
         )));
     }
+    crate::session::context_fold::preflight(Some(4), frame.payload.get())?;
     validate_rfc3339_timestamp(&frame.timestamp, "segment-frame timestamp")?;
 
     let (payload_hash, payload_bytes) = payload_hash_and_size(&frame.payload)?;
@@ -4662,6 +4664,7 @@ pub(crate) fn frame_to_session_entry_with_source(
 ) -> Result<SessionEntry> {
     // Deserialize directly from the RawValue to avoid extra allocation/copying.
     // Inline frames take the ordinary typed path; references hydrate on demand.
+    crate::session::context_fold::preflight(Some(4), frame.payload.get())?;
     let entry = crate::session::attachments::decode_entry(jsonl_source, frame.payload.get())
         .map_err(|error| frame_payload_error(frame, error))?;
     validate_frame_entry_metadata(frame, entry.base(), session_entry_type(&entry))?;
@@ -4715,6 +4718,7 @@ pub(crate) const fn session_entry_type(entry: &SessionEntry) -> &'static str {
         SessionEntry::ModelChange(_) => "model_change",
         SessionEntry::ThinkingLevelChange(_) => "thinking_level_change",
         SessionEntry::Compaction(_) => "compaction",
+        SessionEntry::ContextFold(_) => "context_fold",
         SessionEntry::BranchSummary(_) => "branch_summary",
         SessionEntry::Label(_) => "label",
         SessionEntry::SessionInfo(_) => "session_info",

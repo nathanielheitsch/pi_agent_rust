@@ -215,6 +215,8 @@ pub enum SlashCommand {
     Tree,
     Fork,
     Compact,
+    /// Restore the newest active lossless context fold (`/unfold`, bd-wbg2d).
+    Unfold,
     Reload,
     Template,
     Share,
@@ -279,6 +281,7 @@ impl SlashCommand {
             Self::Tree => "/tree",
             Self::Fork => "/fork",
             Self::Compact => "/compact",
+            Self::Unfold => "/unfold",
             Self::Reload => "/reload",
             Self::Template => "/template",
             Self::Share => "/share",
@@ -338,6 +341,7 @@ impl SlashCommand {
         Self::Tree,
         Self::Fork,
         Self::Compact,
+        Self::Unfold,
         Self::Reload,
         Self::Template,
         Self::Share,
@@ -397,6 +401,7 @@ impl SlashCommand {
             "/tree" => Self::Tree,
             "/fork" => Self::Fork,
             "/compact" => Self::Compact,
+            "/unfold" => Self::Unfold,
             "/reload" => Self::Reload,
             "/template" => Self::Template,
             "/share" => Self::Share,
@@ -452,6 +457,7 @@ impl SlashCommand {
   /tree              - Show session branch tree summary
   /fork [id|index]   - Fork from a user message (default: last on current path)
   /compact [shake|aggressive] [notes] - Compact older context (shake: instant no-LLM tool-result dropping)
+  /unfold [foldId]   - Restore the newest lossless context fold (compaction.policy=lossless-fold)
   /reload            - Reload skills/prompts from disk
   /template <name> [args] - Expand a prompt template by name
   /share             - Upload current branch to an unlisted gist (not private; inspect sensitive context)
@@ -2704,6 +2710,7 @@ impl PiApp {
             }
             SlashCommand::Fork => self.handle_slash_fork(args),
             SlashCommand::Compact => self.handle_slash_compact(args),
+            SlashCommand::Unfold => self.handle_slash_unfold(args),
             SlashCommand::Reload => self.handle_slash_reload(),
             SlashCommand::Template => self.handle_slash_template(args),
             SlashCommand::Share => self.handle_slash_share(args),

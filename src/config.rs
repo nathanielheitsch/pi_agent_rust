@@ -388,6 +388,8 @@ pub struct ResolvedExtensionRisk {
 #[serde(default)]
 pub struct CompactionSettings {
     pub enabled: Option<bool>,
+    /// Opt-in context reduction policy; absent preserves ordinary compaction.
+    pub policy: Option<crate::compaction::ReductionPolicy>,
     #[serde(alias = "reserveTokens")]
     pub reserve_tokens: Option<u32>,
     #[serde(alias = "keepRecentTokens")]
@@ -1921,6 +1923,7 @@ fn merge_compaction(
     match (base, other) {
         (Some(base), Some(other)) => Some(CompactionSettings {
             enabled: other.enabled.or(base.enabled),
+            policy: other.policy.or(base.policy),
             reserve_tokens: other.reserve_tokens.or(base.reserve_tokens),
             keep_recent_tokens: other.keep_recent_tokens.or(base.keep_recent_tokens),
             mode: other.mode.or(base.mode),
@@ -3931,6 +3934,7 @@ mod tests {
                 reserve_tokens: Some(1000),
                 keep_recent_tokens: Some(2000),
                 mode: None,
+                policy: None,
             }),
             ..Config::default()
         };
@@ -4995,7 +4999,7 @@ mod tests {
                 reserve in prop::option::of(1u32..100_000),
                 keep in prop::option::of(1u32..100_000),
             ) {
-                let base = CompactionSettings { enabled, reserve_tokens: reserve, keep_recent_tokens: keep, mode: None };
+                let base = CompactionSettings { enabled, reserve_tokens: reserve, keep_recent_tokens: keep, mode: None, policy: None };
                 let result = merge_compaction(Some(base.clone()), None).unwrap();
                 assert_eq!(result.enabled, base.enabled);
                 assert_eq!(result.reserve_tokens, base.reserve_tokens);
@@ -5008,7 +5012,7 @@ mod tests {
                 reserve in prop::option::of(1u32..100_000),
                 keep in prop::option::of(1u32..100_000),
             ) {
-                let other = CompactionSettings { enabled, reserve_tokens: reserve, keep_recent_tokens: keep, mode: None };
+                let other = CompactionSettings { enabled, reserve_tokens: reserve, keep_recent_tokens: keep, mode: None, policy: None };
                 let result = merge_compaction(None, Some(other.clone())).unwrap();
                 assert_eq!(result.enabled, other.enabled);
                 assert_eq!(result.reserve_tokens, other.reserve_tokens);
@@ -5022,11 +5026,43 @@ mod tests {
                 o_en in prop::option::of(any::<bool>()),
                 o_res in prop::option::of(1u32..100_000),
             ) {
-                let base = CompactionSettings { enabled: b_en, reserve_tokens: b_res, keep_recent_tokens: None, mode: None };
-                let other = CompactionSettings { enabled: o_en, reserve_tokens: o_res, keep_recent_tokens: None, mode: None };
+                let base = CompactionSettings { enabled: b_en, reserve_tokens: b_res, keep_recent_tokens: None, mode: None, policy: None };
+                let other = CompactionSettings { enabled: o_en, reserve_tokens: o_res, keep_recent_tokens: None, mode: None, policy: None };
                 let result = merge_compaction(Some(base), Some(other)).unwrap();
                 assert_eq!(result.enabled, o_en.or(b_en));
                 assert_eq!(result.reserve_tokens, o_res.or(b_res));
+            }
+
+            #[test]
+            fn compaction_policy_is_opt_in_and_overrides_only_when_set(() in Just(())) {
+                let base = CompactionSettings {
+                    enabled: Some(true),
+                    policy: None,
+                    reserve_tokens: Some(10),
+                    keep_recent_tokens: Some(20),
+                    mode: None,
+                };
+                let other = CompactionSettings {
+                    enabled: Some(true),
+                    policy: Some(crate::compaction::ReductionPolicy::LosslessFold),
+                    reserve_tokens: None,
+                    keep_recent_tokens: None,
+                    mode: None,
+                };
+                // No policy anywhere keeps the ordinary compaction default.
+                let plain = merge_compaction(Some(base.clone()), None).unwrap();
+                assert_eq!(plain.policy, None);
+
+                let merged = merge_compaction(Some(base.clone()), Some(other.clone())).unwrap();
+                assert_eq!(
+                    merged.policy,
+                    Some(crate::compaction::ReductionPolicy::LosslessFold)
+                );
+                assert_eq!(merged.reserve_tokens, base.reserve_tokens);
+
+                // An unset override never clears a configured policy.
+                let kept = merge_compaction(Some(other), Some(base)).unwrap();
+                assert_eq!(kept.policy, Some(crate::compaction::ReductionPolicy::LosslessFold));
             }
 
             // ================================================================

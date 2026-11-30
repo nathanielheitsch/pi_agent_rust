@@ -434,7 +434,8 @@ impl ExtensionSession for InteractiveExtensionSession {
         guard
             .entries
             .iter()
-            .filter_map(|entry| serde_json::to_value(entry).ok())
+            .map(crate::session::shared_entry_value)
+            .filter(|value| !value.is_null())
             .collect()
     }
 
@@ -447,7 +448,8 @@ impl ExtensionSession for InteractiveExtensionSession {
         guard
             .entries_for_current_path()
             .iter()
-            .filter_map(|entry| serde_json::to_value(*entry).ok())
+            .map(|entry| crate::session::shared_entry_value(entry))
+            .filter(|value| !value.is_null())
             .collect()
     }
 
@@ -2581,6 +2583,119 @@ mod tests {
                 current_result,
                 serde_json::Value::String("appended".to_string())
             );
+        });
+    }
+
+    /// The approved privacy contract: an extension-visible entry export must
+    /// carry the fold's length-only counters and never its private archive.
+    /// Before this fix `get_entries`/`get_branch` serialized entries raw, so
+    /// `archive.encoded` and `archive.sha256` reached the QuickJS bridge and
+    /// then `session_before_compact`'s `branchEntries`.
+    #[test]
+    fn extension_entry_exports_omit_the_private_fold_archive() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let mut session_state = Session::in_memory();
+            session_state.header.version = Some(crate::session::context_fold::FOLD_SESSION_VERSION);
+            session_state.configure_fold_policy(
+                &Config {
+                    compaction: Some(crate::config::CompactionSettings {
+                        enabled: Some(true),
+                        policy: Some(crate::compaction::ReductionPolicy::LosslessFold),
+                        reserve_tokens: None,
+                        keep_recent_tokens: None,
+                        mode: None,
+                    }),
+                    ..Config::default()
+                },
+                true,
+            );
+            session_state.append_message(SessionMessage::User {
+                content: crate::model::UserContent::Text(format!(
+                    "oldest turn {}",
+                    "filler ".repeat(200)
+                )),
+                timestamp: Some(0),
+            });
+            session_state.append_message(SessionMessage::User {
+                content: crate::model::UserContent::Text("recent turn".to_string()),
+                timestamp: Some(0),
+            });
+            session_state
+                .fold_oldest(
+                    1,
+                    &crate::compaction::CompactionPrivacy::from_settings(None),
+                )
+                .expect("fold the prefix");
+
+            let ext_session = InteractiveExtensionSession {
+                session: Arc::new(Mutex::new(session_state)),
+                model_entry: Arc::new(StdMutex::new(dummy_model_entry())),
+                model_catalog: test_model_catalog(),
+                is_streaming: Arc::new(AtomicBool::new(false)),
+                is_compacting: Arc::new(AtomicBool::new(false)),
+                config: Config::default(),
+                save_enabled: false,
+                provider_admission: crate::agent::ProviderAdmissionGate::default(),
+                session_action_admission: SessionActionAdmissionGate::default(),
+            };
+
+            let durable = ext_session.get_entries().await;
+            let branch = ext_session.get_branch().await;
+            for values in [&durable, &branch] {
+                let fold = values
+                    .iter()
+                    .find(|value| {
+                        value.get("type").and_then(serde_json::Value::as_str)
+                            == Some("context_fold")
+                    })
+                    .expect("a context_fold entry is exported");
+                assert!(
+                    fold.get("archive").is_none(),
+                    "the private archive object must be omitted: {fold}"
+                );
+                let rendered = fold.to_string();
+                assert!(
+                    !rendered.contains("sha256"),
+                    "digest field leaked: {rendered}"
+                );
+                assert!(
+                    !rendered
+                        .as_bytes()
+                        .windows(64)
+                        .any(|window| window.iter().all(u8::is_ascii_hexdigit)),
+                    "a 64-hex digest run leaked: {rendered}"
+                );
+                // The archive body is a long base64 blob; no such run may appear,
+                // while the length-only counters (`sourceBytes`/`encodedBytes`)
+                // are intentional and stay.
+                let longest_base64_run = rendered
+                    .bytes()
+                    .scan(0_usize, |run, byte| {
+                        *run = if byte.is_ascii_alphanumeric()
+                            || byte == b'='
+                            || byte == b'+'
+                            || byte == b'/'
+                        {
+                            *run + 1
+                        } else {
+                            0
+                        };
+                        Some(*run)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    longest_base64_run < 128,
+                    "a base64 archive body leaked ({longest_base64_run} chars): {rendered}"
+                );
+                assert!(
+                    fold.get("sourceBytes").is_some() && fold.get("encodedBytes").is_some(),
+                    "length-only status fields stay: {fold}"
+                );
+            }
         });
     }
 }

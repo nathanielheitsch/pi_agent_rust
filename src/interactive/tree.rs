@@ -642,6 +642,9 @@ fn build_tree_selector_rows(
                     ("compaction_summary".to_string(), None)
                 }
             },
+            SessionEntry::ContextFold(entry) => {
+                (format!("[context fold: {}]", entry.fold_id), None)
+            }
             SessionEntry::Compaction(entry) => (
                 format!("[compaction: {} tokens]", entry.tokens_before),
                 None,

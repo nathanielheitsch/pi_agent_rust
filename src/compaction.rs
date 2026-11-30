@@ -144,6 +144,15 @@ impl std::str::FromStr for CompactionRenderMode {
     }
 }
 
+/// Reduction is opt-in; ordinary compaction remains the default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReductionPolicy {
+    #[default]
+    Compact,
+    LosslessFold,
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedCompactionSettings {
     pub enabled: bool,
@@ -341,6 +350,27 @@ impl CompactionPrivacy {
         details.insert("compactedWindow".to_string(), protected);
         *self = privacy;
         Ok(result)
+    }
+
+    /// Admission for a byte-exact private archive. Screen a copy, never the
+    /// bytes to be archived, and refuse even a successful redaction.
+    pub(crate) fn admit_fold(&self, value: &Value) -> Result<()> {
+        let mut bytes = 0;
+        let mut count = 0;
+        compaction_json_budget(value, &mut bytes, &mut count, 0)?;
+        let mut protected = value.clone();
+        let mut privacy = self.clone();
+        let mut fields = SummaryFields::default();
+        fields.native_content(&protected)?;
+        fields.json(&mut protected)?;
+        let changed = fields.screen(&mut privacy)?;
+        privacy.ensure_native_fragments_screened(&protected)?;
+        if changed || protected != *value {
+            return Err(Error::validation(
+                "PI_FOLD_PRIVACY: oldest prefix requires redaction; fold refused",
+            ));
+        }
+        Ok(())
     }
 
     fn ensure_native_fragments_screened(&mut self, value: &Value) -> Result<()> {
@@ -1745,7 +1775,7 @@ pub(crate) fn estimate_model_context_tokens(messages: &[Message]) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
-fn should_compact(
+pub fn should_compact(
     context_tokens: u64,
     context_window: u32,
     settings: &ResolvedCompactionSettings,

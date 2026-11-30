@@ -1313,10 +1313,195 @@ impl PiApp {
         None
     }
 
+    /// `/compact` and `/unfold` under the opt-in `lossless-fold` policy
+    /// (bd-wbg2d). Staged on a cloned Session: persistence is confirmed before
+    /// the live transcript or the agent context is installed, and a refused
+    /// fold leaves the session byte-for-byte unchanged. Status text carries
+    /// fold identity and counts only — never archived bytes.
+    fn run_lossless_fold_command(&mut self, fold_id: Option<String>) -> Option<Cmd> {
+        if self.agent_state != AgentState::Idle {
+            self.status_message = Some("Cannot change context while processing".to_string());
+            return None;
+        }
+        let Ok(agent_guard) = self.agent.try_lock() else {
+            self.status_message = Some("Agent busy; try again".to_string());
+            return None;
+        };
+        let privacy = agent_guard.compaction_privacy();
+        drop(agent_guard);
+
+        let keep_recent_tokens = self.config.compaction_keep_recent_tokens();
+        let session = Arc::clone(&self.session);
+        let agent = Arc::clone(&self.agent);
+        let event_tx = self.event_tx.clone();
+        let runtime_handle = self.runtime_handle.clone();
+        let completion_runtime_handle = runtime_handle.clone();
+        let save_enabled = self.save_enabled;
+        let is_compacting = Arc::clone(&self.extension_compacting);
+
+        self.agent_state = AgentState::Processing;
+        self.status_message = Some(if fold_id.is_some() {
+            "Unfolding oldest context...".to_string()
+        } else {
+            "Folding oldest context...".to_string()
+        });
+        is_compacting.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        runtime_handle.spawn_with_cx(move |cx| async move {
+            let finish = |message: PiMsg| {
+                is_compacting.store(false, std::sync::atomic::Ordering::SeqCst);
+                spawn_compaction_terminal_event(&completion_runtime_handle, event_tx.clone(), message);
+            };
+            let mut guard = match OwnedMutexGuard::lock(Arc::clone(&session), &cx).await {
+                Ok(guard) => guard,
+                Err(err) => {
+                    finish(PiMsg::AgentError(format!("Failed to lock session: {err}")));
+                    return;
+                }
+            };
+            // Fold capability means the policy AND a v4 header. A v3 session is
+            // never upgraded, so an explicit `/compact` or `/unfold` on one gets
+            // a clear refusal here rather than a fold attempt that would fail as
+            // a turn error.
+            if !guard.fold_capability() {
+                finish(PiMsg::AgentError(
+                    "lossless-fold requires a newly created session (existing v3 sessions are never upgraded)"
+                        .to_string(),
+                ));
+                return;
+            }
+            let mut candidate = guard.clone();
+            let status = match fold_id.as_deref() {
+                Some(fold_id) => candidate.unfold_latest(fold_id),
+                None => candidate.fold_oldest(keep_recent_tokens, &privacy),
+            };
+            let status = match status {
+                Ok(status) => status,
+                Err(err) => {
+                    finish(PiMsg::AgentError(format!("Context fold refused: {err}")));
+                    return;
+                }
+            };
+            if save_enabled && let Err(err) = candidate.save().await {
+                finish(PiMsg::AgentError(format!(
+                    "Context fold not persisted, session left unchanged: {err}"
+                )));
+                return;
+            }
+            let messages_for_agent = candidate.try_to_messages_for_current_path();
+            let messages_for_agent = match messages_for_agent {
+                Ok(messages) => messages,
+                Err(err) => {
+                    finish(PiMsg::AgentError(format!(
+                        "Context fold could not be projected, session left unchanged: {err}"
+                    )));
+                    return;
+                }
+            };
+            let (messages_for_ui, usage) = conversation_from_session(&candidate);
+            let session_id = candidate.header.id.clone();
+            *guard = candidate;
+            drop(guard);
+            match OwnedMutexGuard::lock(Arc::clone(&agent), &cx).await {
+                Ok(mut agent_guard) => agent_guard.replace_messages(messages_for_agent),
+                Err(err) => {
+                    finish(PiMsg::AgentError(format!("Failed to lock agent: {err}")));
+                    return;
+                }
+            }
+            is_compacting.store(false, std::sync::atomic::Ordering::SeqCst);
+            let fold_id = status
+                .get("foldId")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let messages = status
+                .get("messageCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let status_text = format!(
+                "lossless-fold {fold_id}: {messages} messages, operation {}",
+                status.get("operation").and_then(Value::as_str).unwrap_or("fold")
+            );
+            let _ = crate::interactive::enqueue_pi_event(
+                &event_tx,
+                &cx,
+                PiMsg::ConversationReset {
+                    session_id,
+                    messages: messages_for_ui,
+                    usage,
+                    status: Some(status_text),
+                },
+            )
+            .await;
+        });
+        None
+    }
+
+    /// Fold capability of the live session: the policy is selected AND the
+    /// durable header is v4. Explicit commands route to the fold path only for
+    /// a session that can actually honor it.
+    fn fold_capability_for_session(&self) -> bool {
+        let Ok(guard) = self.session.try_lock() else {
+            // Busy or contended: route on the policy, and let the spawned task
+            // re-check capability against the live session before folding.
+            return self
+                .config
+                .compaction
+                .as_ref()
+                .and_then(|settings| settings.policy)
+                == Some(crate::compaction::ReductionPolicy::LosslessFold);
+        };
+        guard.fold_capability()
+    }
+
+    fn handle_fold_command(&mut self, args: &str) -> Option<Cmd> {
+        let trimmed = args.trim();
+        if matches!(
+            trimmed.split_whitespace().next(),
+            Some("shake" | "--shake" | "aggressive" | "--aggressive")
+        ) {
+            self.status_message =
+                Some("shake/aggressive are lossy and unavailable under lossless-fold".to_string());
+            return None;
+        }
+        self.run_lossless_fold_command(None)
+    }
+
+    pub(super) fn handle_slash_unfold(&mut self, args: &str) -> Option<Cmd> {
+        let fold_id = args.trim();
+        self.run_lossless_fold_command(Some(fold_id.to_string()))
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(super) fn handle_slash_compact(&mut self, args: &str) -> Option<Cmd> {
         if self.agent_state != AgentState::Idle {
             self.status_message = Some("Cannot compact while processing".to_string());
+            return None;
+        }
+
+        // bd-wbg2d: a fold-capable session has no lossy summary and no shake to
+        // run. `/compact` folds the oldest prefix through the same staged
+        // save/install transaction as `/unfold`. Policy alone is not enough:
+        // a v3 session under the policy takes the ordinary compaction path.
+        if self.fold_capability_for_session() {
+            return self.handle_fold_command(args);
+        }
+        // A session that selected the lossless policy but cannot honor it (a
+        // resumed v3 file is never upgraded) gets a clear refusal instead of a
+        // silent lossy summary the user did not ask for. The automatic
+        // reduction path still runs ordinary compaction for such a session.
+        if self
+            .config
+            .compaction
+            .as_ref()
+            .and_then(|settings| settings.policy)
+            == Some(crate::compaction::ReductionPolicy::LosslessFold)
+        {
+            self.status_message = Some(
+                "lossless-fold requires a newly created session (existing v3 sessions are never upgraded)"
+                    .to_string(),
+            );
             return None;
         }
 
@@ -1417,8 +1602,14 @@ impl PiApp {
 
             let before_outcome = if let Some(manager) = extensions.clone() {
                 let prep_value = crate::compaction::compaction_preparation_to_value(&prep);
-                let branch_entries_value =
-                    serde_json::to_value(&path_entries).unwrap_or(Value::Array(Vec::new()));
+                // Private fold archive material never leaves the process through
+                // an extension hook payload; entries carry no archive fields.
+                let branch_entries_value = Value::Array(
+                    path_entries
+                        .iter()
+                        .map(crate::session::shared_entry_value)
+                        .collect(),
+                );
                 let mut payload = serde_json::Map::new();
                 payload.insert("preparation".to_string(), prep_value);
                 payload.insert("branchEntries".to_string(), branch_entries_value);

@@ -1504,6 +1504,9 @@ pub enum UiCommand {
     /// OMP `/shake` (also `/compact shake`): compact by dropping bulky tool
     /// output from the older span, with no model summary.
     Shake,
+    /// Restore the newest active lossless fold (`/unfold [foldId]`, bd-wbg2d).
+    /// Only the fold identity travels; archived prefix bytes never do.
+    Unfold { fold_id: String },
     /// Control read-only planning and session-bound review (`/plan`).
     /// The driver retains the exact displayed proposal, not the UI command.
     Plan { action: String },
@@ -3903,6 +3906,17 @@ impl PiFtuiModel {
         if canon == "/shake" || canon == "/compact shake" {
             self.begin_busy("shaking conversation ...");
             self.send_command(UiCommand::Shake);
+            return true;
+        }
+        if let Some(rest) = strip_command(clean, "/unfold") {
+            self.push_entry(
+                EntryRole::System,
+                String::from("unfolding oldest context ..."),
+            );
+            self.begin_busy("unfolding oldest context ...");
+            self.send_command(UiCommand::Unfold {
+                fold_id: rest.trim().to_string(),
+            });
             return true;
         }
         if let Some(rest) = strip_command(clean, "/undo") {
@@ -7409,6 +7423,53 @@ async fn run_compact_command(
     }
 }
 
+/// Restore the newest active lossless fold (`/unfold`). An empty `fold_id`
+/// accepts whichever fold is newest; the driver never invents a newer span.
+async fn run_unfold_command(
+    handle: &mut crate::sdk::AgentSessionHandle,
+    fold_id: &str,
+    agent_tx: &Sender<PiMsg>,
+) {
+    let requested = if fold_id.is_empty() {
+        match handle
+            .with_session(|session| session.newest_active_fold_id())
+            .await
+        {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                let _ = agent_tx.send(PiMsg::AgentError(
+                    "unfold: no active lossless fold to restore".to_string(),
+                ));
+                return;
+            }
+            Err(err) => {
+                let _ = agent_tx.send(PiMsg::AgentError(format!("unfold: {err}")));
+                return;
+            }
+        }
+    } else {
+        fold_id.to_string()
+    };
+
+    match handle.unfold(&requested).await {
+        Ok(status) => {
+            let folded = status
+                .get("messageCount")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            send_conversation_reset(
+                handle,
+                agent_tx,
+                &format!("fold {requested} unfolded: {folded} messages restored"),
+            )
+            .await;
+        }
+        Err(err) => {
+            let _ = agent_tx.send(PiMsg::AgentError(format!("unfold: {err}")));
+        }
+    }
+}
+
 fn report_replacement_shutdown_failure(
     shutdown: &crate::sdk::SessionResourceShutdown,
     agent_tx: &Sender<PiMsg>,
@@ -9420,6 +9481,9 @@ pub fn run(
                         }
                         Ok(UiCommand::Shake) => {
                             run_compact_command(&mut handle, true, &agent_tx).await;
+                        }
+                        Ok(UiCommand::Unfold { fold_id }) => {
+                            run_unfold_command(&mut handle, &fold_id, &agent_tx).await;
                         }
                         Ok(UiCommand::Plan { action }) => {
                             plans.run(&mut handle, &action, &agent_tx).await;
@@ -15066,6 +15130,32 @@ mod tests {
                 .iter()
                 .any(|e| e.text.contains("compacting")),
             "compact note missing"
+        );
+    }
+
+    #[test]
+    fn slash_unfold_routes_command_with_optional_fold_id() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
+        let model = PiFtuiModel::new(rx).with_submit_channel(submit_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "/unfold");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            submit_rx.try_recv().expect("routed"),
+            UiCommand::Unfold {
+                fold_id: String::new()
+            }
+        );
+
+        type_str(&mut sim, "/unfold abc123");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            submit_rx.try_recv().expect("routed with id"),
+            UiCommand::Unfold {
+                fold_id: "abc123".to_string()
+            }
         );
     }
 
