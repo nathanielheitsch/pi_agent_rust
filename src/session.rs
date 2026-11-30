@@ -20534,4 +20534,618 @@ mod tests {
             Some(crate::compaction::ReductionPolicy::LosslessFold)
         );
     }
+    // ── durable-store fold admission (bd-wbg2d coverage gaps A–D) ───────────
+
+    /// A v4 session whose oldest turn carries a REAL durable timestamp, so a
+    /// round trip can be checked against a timestamp the fold did not invent.
+    fn foldable_session_with_durable_timestamp(temp_dir: &std::path::Path) -> Session {
+        let mut session = Session::create_with_dir_and_store(
+            Some(temp_dir.to_path_buf()),
+            SessionStoreKind::Jsonl,
+        );
+        session.header.version = Some(context_fold::FOLD_SESSION_VERSION);
+        session.lossless_fold_policy = true;
+        session.append_message(SessionMessage::User {
+            content: UserContent::Text(format!("oldest turn {}", "filler ".repeat(200))),
+            timestamp: Some(1_700_000_123_456),
+        });
+        session.append_message(SessionMessage::User {
+            content: UserContent::Text("recent turn".to_string()),
+            timestamp: Some(1_700_000_124_000),
+        });
+        session
+    }
+
+    fn jsonl_header_line(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path)
+            .expect("read session file")
+            .lines()
+            .next()
+            .expect("header line")
+            .to_string()
+    }
+
+    fn header_from_jsonl(path: &std::path::Path) -> SessionHeader {
+        serde_json::from_str(&jsonl_header_line(path)).expect("parse header line")
+    }
+
+    /// Write a v4 session holding one fold row and build a verified V2 sidecar
+    /// over it, returning the source path, its header, and the store.
+    fn v2_store_over_folded_session(
+        temp_dir: &std::path::Path,
+        name: &str,
+    ) -> (std::path::PathBuf, SessionHeader, SessionStoreV2) {
+        let mut session = foldable_session_with_durable_timestamp(temp_dir);
+        session
+            .fold_oldest(1, &fold_privacy())
+            .expect("fold the oldest durable turn");
+        let path = temp_dir.join(name);
+        session.path = Some(path.clone());
+        run_async(session.save()).expect("save the folded session");
+        create_v2_sidecar_from_jsonl(&path).expect("build the V2 sidecar over a folded session");
+        let header = header_from_jsonl(&path);
+        assert_eq!(header.version, Some(context_fold::FOLD_SESSION_VERSION));
+        let store =
+            SessionStoreV2::create(session_store_v2::v2_sidecar_path(&path), 64 * 1024 * 1024)
+                .expect("open the V2 store");
+        (path, header, store)
+    }
+
+    #[test]
+    fn fold_row_persists_and_replays_through_the_v2_store_in_full_mode() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let (_path, header, store) = v2_store_over_folded_session(temp.path(), "v2-fold.jsonl");
+
+        let fold_frames = store
+            .read_all_entries()
+            .expect("read V2 frames")
+            .into_iter()
+            .filter(|frame| frame.entry_type.eq("context_fold"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fold_frames.len(),
+            1,
+            "the fold row is a durable V2 segment frame"
+        );
+        context_fold::preflight(
+            Some(context_fold::FOLD_SESSION_VERSION),
+            fold_frames[0].payload.get(),
+        )
+        .expect("the stored frame passes fold admission");
+
+        let (mut loaded, diagnostics) =
+            Session::open_from_v2(&store, header.clone(), V2OpenMode::Full)
+                .expect("full V2 rehydration of a folded session");
+        assert!(diagnostics.skipped_entries.is_empty(), "{diagnostics:?}");
+        assert!(
+            diagnostics.orphaned_parent_links.is_empty(),
+            "{diagnostics:?}"
+        );
+        assert_eq!(
+            loaded.header.version,
+            Some(context_fold::FOLD_SESSION_VERSION)
+        );
+        assert_eq!(
+            loaded
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry, SessionEntry::ContextFold(_)))
+                .count(),
+            1,
+            "the fold row survives the sidecar round trip"
+        );
+        assert_eq!(loaded.fold_replay_failure(), None);
+        let folded_text = flat_text(&loaded.to_messages_for_current_path());
+        assert!(
+            folded_text.contains("Context folded losslessly"),
+            "{folded_text}"
+        );
+        assert!(
+            !folded_text.contains("oldest turn"),
+            "archived prefix stays hidden"
+        );
+
+        // Full rehydration restores the archive itself, not merely the marker.
+        let fold_id = loaded
+            .newest_active_fold_id()
+            .expect("active fold after V2 rehydration");
+        loaded
+            .unfold_latest(&fold_id)
+            .expect("unfold through the V2 store");
+        let restored = flat_text(&loaded.to_messages_for_current_path());
+        assert!(restored.contains("oldest turn"), "{restored}");
+        assert!(!restored.contains("Context folded"));
+
+        // A save of the fully hydrated session persists the unfolded state.
+        let after = temp.path().join("v2-fold-after-unfold.jsonl");
+        loaded.path = Some(after.clone());
+        run_async(loaded.save()).expect("save the unfolded session");
+        let reopened = run_async(Session::open(after.to_string_lossy().as_ref()))
+            .expect("reopen the unfolded session");
+        assert_eq!(reopened.newest_active_fold_id(), None);
+        assert!(flat_text(&reopened.to_messages_for_current_path()).contains("oldest turn"));
+    }
+
+    #[test]
+    fn fold_row_replays_through_the_v2_active_path_view() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let (_path, header, store) = v2_store_over_folded_session(temp.path(), "v2-active.jsonl");
+
+        let (loaded, diagnostics) = Session::open_from_v2(&store, header, V2OpenMode::ActivePath)
+            .expect("active-path V2 hydration of a folded session");
+        assert!(diagnostics.skipped_entries.is_empty(), "{diagnostics:?}");
+        assert!(
+            diagnostics.orphaned_parent_links.is_empty(),
+            "{diagnostics:?}"
+        );
+        assert_eq!(loaded.fold_replay_failure(), None);
+        assert!(
+            loaded.newest_active_fold_id().is_some(),
+            "the active path carries the fold stack"
+        );
+        let folded_text = flat_text(&loaded.to_messages_for_current_path());
+        assert!(
+            folded_text.contains("Context folded losslessly"),
+            "{folded_text}"
+        );
+        assert!(!folded_text.contains("oldest turn"));
+        assert!(folded_text.contains("recent turn"));
+    }
+
+    /// The bounded tail view is the hydration mode whose fetched frame set can
+    /// cut a fold row away from the prefix its archive claims to hold. This pins
+    /// the observable: an admitted tail must replay cleanly, and a truncated one
+    /// must be refused fail-closed rather than resumed as a partial session.
+    #[test]
+    fn v2_tail_view_hydrates_a_fold_only_when_it_covers_the_archived_prefix() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let (_path, header, store) = v2_store_over_folded_session(temp.path(), "v2-tail.jsonl");
+        let total = store.read_index().expect("read V2 index").len();
+        assert_eq!(total, 3, "two authored turns plus one fold row");
+
+        let (loaded, _) =
+            Session::open_from_v2(&store, header.clone(), V2OpenMode::Tail(total as u64))
+                .expect("a tail covering every row hydrates the fold");
+        assert_eq!(loaded.fold_replay_failure(), None);
+        assert!(loaded.newest_active_fold_id().is_some());
+
+        // A tail that starts AT the fold row excludes the archived entries, so
+        // the archive cannot be verified. Mode selection may promote it to the
+        // active-path view; either way a partial fold must never be admitted.
+        match Session::open_from_v2(&store, header, V2OpenMode::Tail(1)) {
+            Ok((loaded, _)) => {
+                assert_eq!(
+                    loaded.fold_replay_failure(),
+                    None,
+                    "an admitted tail must replay the fold cleanly"
+                );
+                assert!(
+                    loaded.newest_active_fold_id().is_some(),
+                    "an admitted tail must carry the fold stack"
+                );
+            }
+            Err(error) => {
+                let message = error.to_string();
+                assert!(
+                    message.contains("PI_FOLD_INTEGRITY") || message.contains("parent"),
+                    "a truncated fold archive must be refused fail-closed, got: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tampered_fold_archive_is_fatal_on_the_v2_store() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut session = foldable_session_with_durable_timestamp(temp.path());
+        session
+            .fold_oldest(1, &fold_privacy())
+            .expect("fold before tampering");
+        session.path = Some(temp.path().join("v2-tampered.jsonl"));
+        run_async(session.save()).expect("save the folded session");
+        let path = temp.path().join("v2-tampered.jsonl");
+
+        // Corrupt the archived body while leaving every claim intact, so only
+        // the digest check inside `decode` can catch it. The durable line is
+        // located by its entry type rather than re-serialized, so the byte-level
+        // rewrite matches whatever field order the writer emitted.
+        let fold_index = session
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, SessionEntry::ContextFold(_)))
+            .expect("fold index");
+        let mut rows: Vec<String> = std::fs::read_to_string(&path)
+            .expect("read folded session")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let fold_line_at = rows
+            .iter()
+            .position(|line| line.contains("\"type\":\"context_fold\""))
+            .expect("the durable fold line");
+        assert_eq!(
+            fold_line_at,
+            fold_index + 1,
+            "the fold row is the last durable line after its header"
+        );
+        let mut row = serde_json::from_str::<Value>(&rows[fold_line_at]).expect("fold row json");
+        let encoded = row["archive"]["encoded"]
+            .as_str()
+            .expect("encoded archive")
+            .to_string();
+        row["archive"]["encoded"] = serde_json::json!(format!("{encoded}="));
+        let tampered = row.to_string();
+        rows[fold_line_at] = tampered.clone();
+        std::fs::write(&path, format!("{}\n", rows.join("\n")))
+            .expect("write the tampered session");
+
+        // Frame-level admission refuses it.
+        let error = context_fold::preflight(Some(context_fold::FOLD_SESSION_VERSION), &tampered)
+            .expect_err("a tampered archive is refused at frame admission");
+        assert!(error.to_string().contains("PI_FOLD_INTEGRITY"), "{error}");
+
+        // The sidecar build and/or the V2 loader must refuse it fatally.
+        let header = header_from_jsonl(&path);
+        let refusal = match create_v2_sidecar_from_jsonl(&path) {
+            Ok(store) => match Session::open_from_v2(&store, header, V2OpenMode::Full) {
+                Ok(never) => panic!("expected a fatal refusal, got a session: {never:?}"),
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        assert!(
+            refusal.to_string().contains("PI_FOLD_INTEGRITY"),
+            "got: {refusal}"
+        );
+
+        // The ordinary open path refuses too, whichever surface it reads.
+        let error = run_async(Session::open(path.to_string_lossy().as_ref()))
+            .expect_err("opening a tampered folded session is fatal");
+        assert!(
+            error.to_string().contains("PI_FOLD_INTEGRITY"),
+            "got: {error}"
+        );
+    }
+
+    #[cfg(feature = "sqlite-sessions")]
+    #[test]
+    fn fold_row_persists_and_replays_through_the_sqlite_backend() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut session = foldable_session_with_durable_timestamp(temp.path());
+        session
+            .fold_oldest(1, &fold_privacy())
+            .expect("fold under v4 for SQLite");
+        session.store_kind = SessionStoreKind::Sqlite;
+        session.path = Some(temp.path().join("sqlite-fold.sqlite"));
+        run_async(session.save()).expect("save the folded session to SQLite");
+        let path = temp.path().join("sqlite-fold.sqlite");
+        assert!(
+            std::fs::read(&path)
+                .expect("read sqlite session")
+                .starts_with(b"SQLite format 3\0"),
+            "the folded session landed in the SQLite backend"
+        );
+
+        let mut reopened = run_async(Session::open(path.to_string_lossy().as_ref()))
+            .expect("reopen a folded SQLite session");
+        assert_eq!(
+            reopened.header.version,
+            Some(context_fold::FOLD_SESSION_VERSION)
+        );
+        assert_eq!(
+            reopened
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry, SessionEntry::ContextFold(_)))
+                .count(),
+            1,
+            "the fold row is a durable SQLite entry"
+        );
+        assert_eq!(reopened.fold_replay_failure(), None);
+        let folded_text = flat_text(&reopened.to_messages_for_current_path());
+        assert!(
+            folded_text.contains("Context folded losslessly"),
+            "{folded_text}"
+        );
+        assert!(!folded_text.contains("oldest turn"));
+
+        let fold_id = reopened
+            .newest_active_fold_id()
+            .expect("active fold after the SQLite reopen");
+        reopened
+            .unfold_latest(&fold_id)
+            .expect("unfold the SQLite fold");
+        assert!(flat_text(&reopened.to_messages_for_current_path()).contains("oldest turn"));
+        run_async(reopened.save()).expect("save the unfolded SQLite session");
+        let second = run_async(Session::open(path.to_string_lossy().as_ref()))
+            .expect("reopen after the SQLite unfold");
+        assert_eq!(second.newest_active_fold_id(), None);
+        assert!(flat_text(&second.to_messages_for_current_path()).contains("oldest turn"));
+    }
+
+    #[cfg(feature = "sqlite-sessions")]
+    #[test]
+    fn tampered_fold_archive_is_fatal_on_the_sqlite_backend() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut session = foldable_session_with_durable_timestamp(temp.path());
+        session
+            .fold_oldest(1, &fold_privacy())
+            .expect("fold before tampering");
+        let fold_index = session
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, SessionEntry::ContextFold(_)))
+            .expect("fold index");
+        let mut row = serde_json::to_value(&session.entries[fold_index]).expect("fold row json");
+        let encoded = row["archive"]["encoded"]
+            .as_str()
+            .expect("encoded archive")
+            .to_string();
+        row["archive"]["encoded"] = serde_json::json!(format!("{encoded}="));
+        let tampered: SessionEntry =
+            serde_json::from_str(&row.to_string()).expect("deserialize tampered fold row");
+
+        let path = temp.path().join("sqlite-tampered.sqlite");
+        let entries: Vec<SessionEntry> = session
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                if index == fold_index {
+                    tampered.clone()
+                } else {
+                    entry.clone()
+                }
+            })
+            .collect();
+        run_async(crate::session_sqlite::save_session(
+            &path,
+            &session.header,
+            &entries,
+            false,
+        ))
+        .expect("persist the tampered fold row into SQLite");
+
+        let error = run_async(Session::open(path.to_string_lossy().as_ref()))
+            .expect_err("a tampered archive must be fatal on SQLite too");
+        assert!(
+            error.to_string().contains("PI_FOLD_INTEGRITY"),
+            "got: {error}"
+        );
+    }
+
+    /// Gap B: fold admission is decided by the HEADER version at the loader, and
+    /// the V2 frame validators pass a hard-coded `Some(4)` because a segment
+    /// frame carries no version of its own. Both halves are pinned: the frame
+    /// validator admits a fold row whatever the header says (the recorded
+    /// limitation), while every loader refuses it unless the header is v4.
+    #[test]
+    fn context_fold_admission_is_header_derived_at_the_loader() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut session = foldable_session_with_durable_timestamp(temp.path());
+        session
+            .fold_oldest(1, &fold_privacy())
+            .expect("fold to get a real fold row");
+        let fold_row = fold_row(&session);
+
+        // Frame-level admission knows nothing about the header: v4 admits it and
+        // anything else refuses. This is why the store's frame validators cannot
+        // express a v3 rejection on their own.
+        context_fold::preflight(Some(context_fold::FOLD_SESSION_VERSION), &fold_row)
+            .expect("the frame is admissible under v4");
+        for version in [Some(SESSION_VERSION), Some(5), None] {
+            let error = context_fold::preflight(version, &fold_row)
+                .expect_err("a fold frame is not admissible under a non-v4 version");
+            assert!(
+                error.to_string().contains("PI_FOLD_VERSION"),
+                "version {version:?}: {error}"
+            );
+        }
+
+        // Loader-level refusal for a v3 header carrying a fold row, on both
+        // surfaces: plain JSONL and the V2 sidecar over the same file.
+        let entries: Vec<String> = session.entries.iter().map(serialize).collect();
+        let mut v3_header = SessionHeader::new();
+        v3_header.version = Some(SESSION_VERSION);
+        let header_line = serde_json::to_string(&v3_header).expect("v3 header");
+
+        let jsonl_path = temp.path().join("v3-header-with-fold.jsonl");
+        write_lines(
+            &jsonl_path,
+            &std::iter::once(header_line.clone())
+                .chain(entries.clone())
+                .collect::<Vec<_>>(),
+        );
+        let error = run_async(Session::open(jsonl_path.to_string_lossy().as_ref()))
+            .expect_err("a fold row under a v3 header is fatal, not a skipped row");
+        assert!(
+            error.to_string().contains("PI_FOLD_VERSION"),
+            "got: {error}"
+        );
+
+        let sidecar_path = temp.path().join("v3-header-with-fold-v2.jsonl");
+        write_lines(
+            &sidecar_path,
+            &std::iter::once(header_line)
+                .chain(entries)
+                .collect::<Vec<_>>(),
+        );
+        let header = header_from_jsonl(&sidecar_path);
+        assert_eq!(header.version, Some(SESSION_VERSION));
+        let refusal = match create_v2_sidecar_from_jsonl(&sidecar_path) {
+            Ok(store) => match Session::open_from_v2(&store, header, V2OpenMode::Full) {
+                Ok(never) => {
+                    panic!("the V2 loader admitted a fold row under a v3 header: {never:?}")
+                }
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        let message = refusal.to_string();
+        assert!(
+            message.contains("PI_FOLD_VERSION") || message.contains("context_fold"),
+            "the sidecar build or the V2 loader must refuse: {message}"
+        );
+
+        // The same shape under a v4 header opens cleanly, so the refusal above is
+        // the version rule and not a malformed file.
+        let mut good = foldable_session_with_durable_timestamp(temp.path());
+        good.fold_oldest(1, &fold_privacy()).expect("fold");
+        good.path = Some(temp.path().join("v4-header-with-fold.jsonl"));
+        run_async(good.save()).expect("save the v4 folded session");
+        let good_path = temp.path().join("v4-header-with-fold.jsonl");
+        run_async(Session::open(good_path.to_string_lossy().as_ref()))
+            .expect("a v4 header must admit its fold row");
+    }
+
+    /// Timestamp of a projected model message, for the durable-timestamp case.
+    fn projected_timestamp(message: &crate::model::Message) -> Option<i64> {
+        match message {
+            crate::model::Message::User(user) => Some(user.timestamp),
+            crate::model::Message::Assistant(assistant) => Some(assistant.timestamp),
+            crate::model::Message::ToolResult(result) => Some(result.timestamp),
+            crate::model::Message::Custom(custom) => Some(custom.timestamp),
+        }
+    }
+
+    /// Gap C: a REAL authored timestamp must survive fold and unfold unchanged.
+    /// `fold_archive_of_a_timestamp_less_prefix_survives_reopen` pins the other
+    /// half, where the timestamp is synthesized; this is the durable half, and it
+    /// is what makes an archive byte-exact rather than merely similar.
+    #[test]
+    fn fold_unfold_round_trip_preserves_an_authored_timestamp_byte_exactly() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut session = foldable_session_with_durable_timestamp(temp.path());
+        let durable = 1_700_000_123_456_i64;
+
+        let authored = session.to_messages_for_current_path_with_timestamp_provenance();
+        let authored_json = serde_json::to_value(&authored).expect("authored projection");
+        assert!(
+            !authored[0].1,
+            "the authored turn carries a durable timestamp"
+        );
+        assert_eq!(projected_timestamp(&authored[0].0), Some(durable));
+
+        let status = session
+            .fold_oldest(1, &fold_privacy())
+            .expect("fold the durable-timestamp turn");
+        let fold_id = status["foldId"].as_str().expect("fold id").to_string();
+        let folded = session.to_messages_for_current_path_with_timestamp_provenance();
+        assert!(
+            flat_text(std::slice::from_ref(&folded[0].0)).contains("Context folded losslessly"),
+            "the folded context leads with the placeholder, not the archived turn"
+        );
+        assert_eq!(
+            projected_timestamp(&folded[1].0),
+            Some(1_700_000_124_000),
+            "the kept turn keeps its authored timestamp while the fold is active"
+        );
+
+        session.unfold_latest(&fold_id).expect("unfold");
+        let restored = session.to_messages_for_current_path_with_timestamp_provenance();
+        assert_eq!(
+            serde_json::to_value(&restored).expect("restored projection"),
+            authored_json,
+            "fold/unfold round trip must be byte-exact, durable timestamps included"
+        );
+        assert_eq!(
+            projected_timestamp(&restored[0].0),
+            Some(durable),
+            "the authored timestamp survives fold and unfold unchanged"
+        );
+        assert!(
+            !restored[0].1,
+            "provenance stays durable after the round trip"
+        );
+
+        // The same exactness must hold across a durable save and reopen, which is
+        // the path where a rewritten timestamp would actually be lost.
+        session.path = Some(temp.path().join("durable-timestamp.jsonl"));
+        run_async(session.save()).expect("save the round-tripped session");
+        let path = temp.path().join("durable-timestamp.jsonl");
+        let reopened = run_async(Session::open(path.to_string_lossy().as_ref()))
+            .expect("reopen the round-tripped session");
+        assert_eq!(
+            serde_json::to_value(reopened.to_messages_for_current_path_with_timestamp_provenance())
+                .expect("reopened projection"),
+            authored_json,
+            "the authored timestamp survives fold, unfold, save and reopen"
+        );
+    }
+
+    /// Gap D: header version admission. Only 3 and 4 are admissible; version 5
+    /// and an absent version are refused on the read side and the write side.
+    #[test]
+    fn header_version_admission_accepts_4_and_refuses_5_and_missing() {
+        let mut header = SessionHeader::new();
+        header.version = Some(context_fold::FOLD_SESSION_VERSION);
+        assert_eq!(header.validate(), Ok(()), "v4 is the fold format");
+        header.version = Some(SESSION_VERSION);
+        assert_eq!(header.validate(), Ok(()), "v3 stays the ordinary format");
+
+        header.version = Some(5);
+        let error = header.validate().expect_err("version 5 is not admissible");
+        assert!(error.contains("version must be 3 or 4"), "{error}");
+        assert!(error.contains('5'), "{error}");
+
+        header.version = None;
+        let error = header
+            .validate()
+            .expect_err("a missing version is not admissible");
+        assert!(error.contains("version must be 3 or 4"), "{error}");
+        assert!(error.contains("none"), "{error}");
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+
+        // Writing refuses both, and refuses to persist fold rows paired with a
+        // header version that cannot admit them.
+        let mut session = foldable_session_with_durable_timestamp(temp.path());
+        session.fold_oldest(1, &fold_privacy()).expect("fold");
+        session.header.version = Some(5);
+        let error = run_async(session.save()).expect_err("a version-5 header cannot be written");
+        assert!(
+            error.to_string().contains("version must be 3 or 4"),
+            "{error}"
+        );
+        session.header.version = None;
+        let error =
+            run_async(session.save()).expect_err("a header without a version cannot be written");
+        assert!(
+            error.to_string().contains("version must be 3 or 4"),
+            "{error}"
+        );
+
+        // Reading refuses both, while v4 opens its own fold row.
+        let mut good = foldable_session_with_durable_timestamp(temp.path());
+        good.fold_oldest(1, &fold_privacy()).expect("fold");
+        good.path = Some(temp.path().join("version-admission-v4.jsonl"));
+        run_async(good.save()).expect("save a valid v4 folded session");
+        let good_path = temp.path().join("version-admission-v4.jsonl");
+        run_async(Session::open(good_path.to_string_lossy().as_ref())).expect("the v4 file opens");
+
+        let rows: Vec<String> = good.entries.iter().map(serialize).collect();
+        for bad_version in ["5", "null"] {
+            let bad_path = temp.path().join(format!("version-{bad_version}.jsonl"));
+            let header_line = format!(
+                "{{\"type\":\"session\",\"version\":{bad_version},\"id\":\"admission\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}}"
+            );
+            write_lines(
+                &bad_path,
+                &std::iter::once(header_line)
+                    .chain(rows.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let error = run_async(Session::open(bad_path.to_string_lossy().as_ref()))
+                .expect_err("a non-admissible header version refuses the file");
+            let message = error.to_string();
+            assert!(
+                message.contains("version must be 3 or 4"),
+                "{bad_version}: {message}"
+            );
+            assert!(
+                message.contains("Invalid session header"),
+                "{bad_version}: {message}"
+            );
+        }
+    }
 }

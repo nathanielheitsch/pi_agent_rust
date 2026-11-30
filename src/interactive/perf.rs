@@ -2133,6 +2133,663 @@ mod tests {
                 .expect("build runtime")
         })
     }
+    /// Stub provider for the classic lane: answers one fixed turn and records
+    /// the exact message array each provider request carried, which is how a
+    /// fold/unfold in the classic stack is observed at the provider boundary.
+    struct FoldReplayProvider {
+        requests: std::sync::Mutex<Vec<String>>,
+    }
+    impl FoldReplayProvider {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        fn last_capture(&self) -> Vec<serde_json::Value> {
+            let captured = self
+                .requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .last()
+                .expect("a provider request was captured")
+                .clone();
+            serde_json::from_str(&captured).expect("captured context json")
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::provider::Provider for FoldReplayProvider {
+        fn name(&self) -> &'static str {
+            "classic-fold-replay"
+        }
+        fn api(&self) -> &'static str {
+            "classic-fold-replay"
+        }
+        fn model_id(&self) -> &str {
+            "classic-fold-replay"
+        }
+        async fn stream(
+            &self,
+            context: &crate::provider::Context<'_>,
+            _options: &crate::provider::StreamOptions,
+        ) -> crate::error::Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<Item = crate::error::Result<crate::provider::StreamEvent>>
+                        + Send,
+                >,
+            >,
+        > {
+            let captured = serde_json::to_string(&context.messages)
+                .expect("serialize captured classic context");
+            self.requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(captured);
+            let assistant = |text: String| crate::model::AssistantMessage {
+                content: if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![crate::model::ContentBlock::Text(
+                        crate::model::TextContent::new(text),
+                    )]
+                },
+                api: "classic-fold-replay".to_string(),
+                provider: "classic-fold-replay".to_string(),
+                model: "classic-fold-replay".to_string(),
+                usage: Usage::default(),
+                stop_reason: crate::model::StopReason::Stop,
+                stop_details: None,
+                error_message: None,
+                timestamp: 1_700_000_000_000,
+            };
+            Ok(Box::pin(futures::stream::iter([
+                Ok(crate::provider::StreamEvent::Start {
+                    partial: assistant(String::new()),
+                }),
+                Ok(crate::provider::StreamEvent::Done {
+                    reason: crate::model::StopReason::Stop,
+                    message: assistant("classic replay acknowledgement".to_string()),
+                }),
+            ])))
+        }
+    }
+
+    fn classic_model_entry() -> crate::models::ModelEntry {
+        crate::models::ModelEntry {
+            model: crate::provider::Model {
+                id: "classic-fold-replay".to_string(),
+                name: "classic-fold-replay".to_string(),
+                api: "openai-completions".to_string(),
+                provider: "classic-fold-replay".to_string(),
+                base_url: "http://127.0.0.1:9/v1".to_string(),
+                reasoning: false,
+                input: vec![crate::provider::InputType::Text],
+                cost: crate::provider::ModelCost {
+                    input: 0.0,
+                    output: 0.0,
+                    cache_read: 0.0,
+                    cache_write: 0.0,
+                },
+                context_window: 200_000,
+                max_tokens: 1_024,
+                headers: std::collections::HashMap::new(),
+            },
+            api_key: None,
+            headers: std::collections::HashMap::new(),
+            auth_header: false,
+            compat: None,
+            oauth_config: None,
+        }
+    }
+    fn classic_fold_config() -> crate::config::Config {
+        crate::config::Config {
+            compaction: Some(crate::config::CompactionSettings {
+                enabled: Some(false),
+                policy: Some(crate::compaction::ReductionPolicy::LosslessFold),
+                reserve_tokens: None,
+                keep_recent_tokens: Some(120),
+                mode: None,
+            }),
+            ..crate::config::Config::default()
+        }
+    }
+    fn classic_turn_text(index: usize) -> String {
+        format!(
+            "classic authored turn {index} {}",
+            "context filler token ".repeat(40)
+        )
+    }
+    /// Build a classic-stack `PiApp` whose live session is format v4 and carries
+    /// two authored turns. Automatic compaction stays off so the only reduction
+    /// under test is the one the command asks for; the 120-token retention budget
+    /// puts the fold boundary on the second authored user turn, so exactly the
+    /// oldest turn is archived.
+    fn build_classic_fold_app(
+        provider: Arc<dyn crate::provider::Provider>,
+        session_dir: &std::path::Path,
+        policy: Option<crate::compaction::ReductionPolicy>,
+        version: Option<u8>,
+    ) -> (PiApp, asupersync::channel::mpsc::Receiver<PiMsg>) {
+        let mut config = classic_fold_config();
+        config
+            .compaction
+            .as_mut()
+            .expect("compaction settings")
+            .policy = policy;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let agent = crate::agent::Agent::new(
+            provider,
+            crate::tools::ToolRegistry::new(&[], &cwd, Some(&config)),
+            crate::agent::AgentConfig::default(),
+        );
+        let mut raw_session = Session::create_with_dir(Some(session_dir.to_path_buf()));
+        if let Some(version) = version {
+            raw_session.header.version = Some(version);
+        }
+        raw_session.header.provider = Some("classic-fold-replay".to_string());
+        raw_session.header.model_id = Some("classic-fold-replay".to_string());
+        raw_session.header.thinking_level = Some("off".to_string());
+        raw_session.configure_fold_policy(&config, version.is_some());
+        for index in 0..2 {
+            raw_session.append_message(crate::session::SessionMessage::User {
+                content: crate::model::UserContent::Text(classic_turn_text(index)),
+                timestamp: Some(i64::try_from(index).unwrap_or(0)),
+            });
+        }
+        let session = Arc::new(Mutex::new(raw_session));
+        let resources = crate::resources::ResourceLoader::empty(false);
+        let resource_cli = crate::resources::ResourceCliOptions {
+            no_skills: false,
+            no_prompt_templates: false,
+            no_extensions: false,
+            no_themes: false,
+            skill_paths: Vec::new(),
+            prompt_paths: Vec::new(),
+            extension_paths: Vec::new(),
+            theme_paths: Vec::new(),
+        };
+        let model_entry = classic_model_entry();
+        let (event_tx, event_rx) = asupersync::channel::mpsc::channel(64);
+        let app = PiApp::new(
+            agent,
+            session,
+            config,
+            resources,
+            resource_cli,
+            cwd,
+            model_entry.clone(),
+            vec![model_entry.clone()],
+            vec![model_entry],
+            None,
+            Vec::new(),
+            event_tx,
+            runtime().handle(),
+            true,
+            false,
+            None,
+            Some(crate::keybindings::KeyBindings::new()),
+            Vec::new(),
+            Usage::default(),
+            None,
+        );
+        (app, event_rx)
+    }
+    /// Drain the classic event channel until a terminal fold event arrives, then
+    /// hand it to `handle_pi_message` exactly as the bubbletea update loop would.
+    ///
+    /// That hand-off is not ceremony: `agent_state` and the extension
+    /// `isCompacting` flag are released by the message handler, not by the fold
+    /// task, so asserting the app's state afterwards only means something once
+    /// the terminal event has actually been consumed.
+    fn deliver_classic_terminal(
+        app: &mut PiApp,
+        event_rx: &mut asupersync::channel::mpsc::Receiver<PiMsg>,
+    ) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let message = match event_rx.try_recv() {
+                Ok(message) => message,
+                Err(asupersync::channel::mpsc::RecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "no classic fold terminal event arrived before the deadline"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                Err(err) => {
+                    panic!("classic event channel ended before a fold terminal event: {err:?}")
+                }
+            };
+            let rendered = match &message {
+                PiMsg::AgentError(text) => format!("error:{text}"),
+                PiMsg::ConversationReset { status, .. } => format!("reset:{status:?}"),
+                PiMsg::System(text) => format!("system:{text}"),
+                other => {
+                    let _ = app.handle_pi_message(other.clone());
+                    continue;
+                }
+            };
+            let _ = app.handle_pi_message(message);
+            return rendered;
+        }
+    }
+    #[test]
+    fn classic_fold_command_folds_and_releases_state_after_the_terminal_event() {
+        let temp = TempDir::new().expect("tempdir");
+        let sessions_root = temp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_root).expect("create session root");
+        let provider = FoldReplayProvider::new();
+        let (mut app, mut event_rx) = build_classic_fold_app(
+            Arc::clone(&provider) as Arc<dyn crate::provider::Provider>,
+            &sessions_root,
+            Some(crate::compaction::ReductionPolicy::LosslessFold),
+            Some(crate::session::context_fold::FOLD_SESSION_VERSION),
+        );
+        assert_eq!(app.agent_state, AgentState::Idle);
+        assert!(!app.extension_compacting.load(Ordering::SeqCst));
+        app.handle_slash_compact("");
+        // The command claims both flags synchronously, before its task runs.
+        assert_eq!(app.agent_state, AgentState::Processing);
+        assert!(app.extension_compacting.load(Ordering::SeqCst));
+        let terminal = deliver_classic_terminal(&mut app, &mut event_rx);
+        assert!(
+            terminal.starts_with("reset:") && terminal.contains("lossless-fold"),
+            "expected a fold success reset: {terminal}"
+        );
+        assert_eq!(
+            app.agent_state,
+            AgentState::Idle,
+            "the fold must release agent_state after its terminal event"
+        );
+        assert!(
+            !app.extension_compacting.load(Ordering::SeqCst),
+            "the fold must release the extension isCompacting flag"
+        );
+        let session = app.session.try_lock().expect("lock folded session");
+        let folded = session
+            .to_messages_for_current_path()
+            .iter()
+            .map(|message| serde_json::to_string(message).expect("projected message json"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(folded.contains("Context folded losslessly"), "{folded}");
+        assert!(!folded.contains("classic authored turn 0"), "prefix hidden");
+        assert!(folded.contains("classic authored turn 1"), "suffix kept");
+        assert!(session.newest_active_fold_id().is_some());
+        drop(session);
+    }
+
+    /// Install the live session's projection into the agent the way a first turn
+    /// would, so a baseline provider request reflects the authored transcript
+    /// instead of the empty context `PiApp::new` leaves behind.
+    fn seed_agent_from_session(app: &PiApp) {
+        let context = app
+            .session
+            .try_lock()
+            .expect("session for projection")
+            .to_messages_for_current_path();
+        app.agent
+            .try_lock()
+            .expect("agent for projection")
+            .replace_messages(context);
+    }
+
+    /// Build a provider request from whatever context the agent currently
+    /// carries and return the JSON the stub provider captured for it.
+    ///
+    /// The fold path installs its projection into the agent, so this observes
+    /// exactly what a fold or an unfold leaves in the live context rather than a
+    /// projection re-read from the session. The classic lane never streams
+    /// through `PiApp` itself (that path is bound to charmed_rust rendering), so
+    /// the provider request is where the change becomes visible downstream.
+    fn capture_provider_request(app: &PiApp, provider: &FoldReplayProvider) -> String {
+        let captured = app
+            .agent
+            .try_lock()
+            .expect("agent for capture")
+            .messages()
+            .to_vec();
+        runtime().block_on(async {
+            use futures::StreamExt as _;
+            let context = crate::provider::Context::owned(None, captured, Vec::new());
+            let options = crate::provider::StreamOptions::default();
+            let mut stream = crate::provider::Provider::stream(provider, &context, &options)
+                .await
+                .expect("stream the current agent context");
+            while stream.next().await.is_some() {}
+        });
+        serde_json::to_string(&provider.last_capture()).expect("serialize captured context")
+    }
+
+    #[test]
+    fn classic_unfold_command_restores_the_prefix_and_releases_state() {
+        let temp = TempDir::new().expect("tempdir");
+        let sessions_root = temp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_root).expect("create session root");
+        let provider = FoldReplayProvider::new();
+        let (mut app, mut event_rx) = build_classic_fold_app(
+            Arc::clone(&provider) as Arc<dyn crate::provider::Provider>,
+            &sessions_root,
+            Some(crate::compaction::ReductionPolicy::LosslessFold),
+            Some(crate::session::context_fold::FOLD_SESSION_VERSION),
+        );
+        app.handle_slash_compact("");
+        let folded = deliver_classic_terminal(&mut app, &mut event_rx);
+        assert!(folded.starts_with("reset:"), "fold first: {folded}");
+        let fold_id = app
+            .session
+            .try_lock()
+            .expect("lock session")
+            .newest_active_fold_id()
+            .expect("active fold after the classic fold");
+        app.handle_slash_unfold(&fold_id);
+        assert_eq!(app.agent_state, AgentState::Processing);
+        assert!(app.extension_compacting.load(Ordering::SeqCst));
+        let unfolded = deliver_classic_terminal(&mut app, &mut event_rx);
+        assert!(
+            unfolded.starts_with("reset:") && unfolded.contains("lossless-fold"),
+            "expected an unfold success reset: {unfolded}"
+        );
+        assert_eq!(app.agent_state, AgentState::Idle);
+        assert!(!app.extension_compacting.load(Ordering::SeqCst));
+        let session = app.session.try_lock().expect("lock restored session");
+        assert_eq!(session.newest_active_fold_id(), None);
+        let restored = session
+            .to_messages_for_current_path()
+            .iter()
+            .map(|message| serde_json::to_string(message).expect("projected message json"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(restored.contains("classic authored turn 0"), "{restored}");
+        assert!(restored.contains("classic authored turn 1"));
+        assert!(!restored.contains("Context folded"));
+        assert_eq!(session.entries.len(), 4, "2 turns + fold row + unfold row");
+    }
+    #[test]
+    fn classic_fold_on_a_policy_on_v3_session_refuses_without_reducing() {
+        let temp = TempDir::new().expect("tempdir");
+        let sessions_root = temp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_root).expect("create session root");
+        let provider = FoldReplayProvider::new();
+        let (mut app, mut event_rx) = build_classic_fold_app(
+            Arc::clone(&provider) as Arc<dyn crate::provider::Provider>,
+            &sessions_root,
+            Some(crate::compaction::ReductionPolicy::LosslessFold),
+            None,
+        );
+        // /compact on a policy-selected v3 session refuses up front: a silent
+        // lossy summary was never asked for, and the fold path is not entered.
+        app.handle_slash_compact("");
+        assert_eq!(
+            app.agent_state,
+            AgentState::Idle,
+            "a refused /compact must not leave the app Processing"
+        );
+        assert!(
+            !app.extension_compacting.load(Ordering::SeqCst),
+            "a refused /compact must not claim the isCompacting flag"
+        );
+        assert!(
+            app.status_message
+                .as_deref()
+                .is_some_and(|text| text.contains("requires a newly created session")),
+            "refusal reason must be reported: {:?}",
+            app.status_message
+        );
+        {
+            let session = app.session.try_lock().expect("lock v3 session");
+            assert_eq!(session.entries.len(), 2, "nothing appended");
+            assert!(!session.fold_capability());
+            assert!(session.uses_lossless_folding(), "policy is still selected");
+            assert!(session.path.is_none(), "the refusal writes nothing");
+        }
+        // /unfold reaches the spawned task, which re-checks capability and
+        // refuses; state must come back to Idle through that error event.
+        app.handle_slash_unfold("some-fold-id");
+        assert_eq!(app.agent_state, AgentState::Processing);
+        assert!(app.extension_compacting.load(Ordering::SeqCst));
+        let terminal = deliver_classic_terminal(&mut app, &mut event_rx);
+        assert!(
+            terminal.starts_with("error:") && terminal.contains("requires a newly created session"),
+            "expected the capability refusal: {terminal}"
+        );
+        assert_eq!(app.agent_state, AgentState::Idle, "refusal releases state");
+        assert!(
+            !app.extension_compacting.load(Ordering::SeqCst),
+            "refusal releases isCompacting"
+        );
+        let session = app.session.try_lock().expect("lock session after refusal");
+        assert_eq!(
+            session.entries.len(),
+            2,
+            "the refused unfold appends nothing"
+        );
+        assert_eq!(
+            session.header.version,
+            Some(crate::session::SESSION_VERSION)
+        );
+    }
+    #[test]
+    fn classic_fold_refusal_paths_release_state_and_leave_the_session_unchanged() {
+        let temp = TempDir::new().expect("tempdir");
+        let sessions_root = temp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_root).expect("create session root");
+        let provider = FoldReplayProvider::new();
+        let (mut app, mut event_rx) = build_classic_fold_app(
+            Arc::clone(&provider) as Arc<dyn crate::provider::Provider>,
+            &sessions_root,
+            Some(crate::compaction::ReductionPolicy::LosslessFold),
+            Some(crate::session::context_fold::FOLD_SESSION_VERSION),
+        );
+        // No active fold: /unfold must refuse, release state, and append nothing.
+        app.handle_slash_unfold("");
+        let terminal = deliver_classic_terminal(&mut app, &mut event_rx);
+        assert!(
+            terminal.starts_with("error:") && terminal.contains("PI_FOLD_NOT_FOUND"),
+            "expected PI_FOLD_NOT_FOUND: {terminal}"
+        );
+        assert_eq!(app.agent_state, AgentState::Idle);
+        assert!(!app.extension_compacting.load(Ordering::SeqCst));
+        assert_eq!(app.session.try_lock().expect("session").entries.len(), 2);
+        // Persistence failure: the fold is staged on a clone and the live
+        // session stays byte-identical, yet the flag and state still release.
+        let blocked_path = temp.path().join("blocked.jsonl");
+        std::fs::create_dir(&blocked_path).expect("create directory at session path");
+        app.session
+            .try_lock()
+            .expect("session before blocked save")
+            .path = Some(blocked_path);
+        app.handle_slash_compact("");
+        let terminal = deliver_classic_terminal(&mut app, &mut event_rx);
+        assert!(
+            terminal.starts_with("error:") && terminal.contains("not persisted"),
+            "expected the persistence refusal: {terminal}"
+        );
+        assert_eq!(
+            app.agent_state,
+            AgentState::Idle,
+            "save failure releases state"
+        );
+        assert!(
+            !app.extension_compacting.load(Ordering::SeqCst),
+            "save failure releases isCompacting"
+        );
+        let session = app.session.try_lock().expect("session after save failure");
+        assert_eq!(
+            session.entries.len(),
+            2,
+            "no fold row landed on the live session"
+        );
+        assert_eq!(session.newest_active_fold_id(), None);
+    }
+    #[test]
+    fn classic_busy_and_lock_contention_guards_leave_flags_untouched() {
+        let temp = TempDir::new().expect("tempdir");
+        let sessions_root = temp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_root).expect("create session root");
+        let provider = FoldReplayProvider::new();
+        let (mut app, _event_rx) = build_classic_fold_app(
+            Arc::clone(&provider) as Arc<dyn crate::provider::Provider>,
+            &sessions_root,
+            Some(crate::compaction::ReductionPolicy::LosslessFold),
+            Some(crate::session::context_fold::FOLD_SESSION_VERSION),
+        );
+        app.agent_state = AgentState::Processing;
+        assert!(app.handle_slash_compact("").is_none());
+        assert!(app.handle_slash_unfold("abc").is_none());
+        assert_eq!(app.agent_state, AgentState::Processing, "guard is a no-op");
+        assert!(
+            !app.extension_compacting.load(Ordering::SeqCst),
+            "a busy guard must never claim isCompacting"
+        );
+        assert!(
+            app.status_message
+                .as_deref()
+                .is_some_and(|text| text.contains("while processing")),
+            "busy reason: {:?}",
+            app.status_message
+        );
+        app.agent_state = AgentState::Idle;
+        // Contended agent lock: same shape, and again no flag is claimed.
+        let agent_arc = Arc::clone(&app.agent);
+        let agent_guard = agent_arc.try_lock().expect("lock agent");
+        assert!(app.handle_slash_compact("").is_none());
+        assert_eq!(app.agent_state, AgentState::Idle);
+        assert!(!app.extension_compacting.load(Ordering::SeqCst));
+        drop(agent_guard);
+    }
+    #[test]
+    fn classic_shake_and_aggressive_are_refused_under_the_fold_policy_and_leave_state_usable() {
+        let temp = TempDir::new().expect("tempdir");
+        let sessions_root = temp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_root).expect("create session root");
+        let provider = FoldReplayProvider::new();
+        let (mut app, mut event_rx) = build_classic_fold_app(
+            Arc::clone(&provider) as Arc<dyn crate::provider::Provider>,
+            &sessions_root,
+            Some(crate::compaction::ReductionPolicy::LosslessFold),
+            Some(crate::session::context_fold::FOLD_SESSION_VERSION),
+        );
+        for args in ["shake", "--shake", "aggressive", "--aggressive"] {
+            assert!(
+                app.handle_slash_compact(args).is_none(),
+                "{args} must refuse"
+            );
+            assert_eq!(app.agent_state, AgentState::Idle, "{args} guard");
+            assert!(
+                !app.extension_compacting.load(Ordering::SeqCst),
+                "{args} must not claim isCompacting"
+            );
+            assert!(
+                app.status_message
+                    .as_deref()
+                    .is_some_and(|text| text.contains("lossy and unavailable under lossless-fold")),
+                "{args} reason: {:?}",
+                app.status_message
+            );
+        }
+        let session = app
+            .session
+            .try_lock()
+            .expect("session after shake refusals");
+        assert_eq!(session.entries.len(), 2, "a refusal appends nothing");
+        drop(session);
+        // The refusals leave the lane usable: a real fold still works after them.
+        app.handle_slash_compact("");
+        let terminal = deliver_classic_terminal(&mut app, &mut event_rx);
+        assert!(
+            terminal.starts_with("reset:") && terminal.contains("lossless-fold"),
+            "a plain /compact still folds after the shake refusals: {terminal}"
+        );
+        assert_eq!(app.agent_state, AgentState::Idle);
+        assert!(!app.extension_compacting.load(Ordering::SeqCst));
+        assert!(
+            app.session
+                .try_lock()
+                .expect("session")
+                .newest_active_fold_id()
+                .is_some()
+        );
+    }
+    #[test]
+    fn classic_fold_then_unfold_moves_the_provider_context_and_back_byte_exactly() {
+        let temp = TempDir::new().expect("tempdir");
+        let sessions_root = temp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_root).expect("create session root");
+        let provider = FoldReplayProvider::new();
+        let (mut app, mut event_rx) = build_classic_fold_app(
+            Arc::clone(&provider) as Arc<dyn crate::provider::Provider>,
+            &sessions_root,
+            Some(crate::compaction::ReductionPolicy::LosslessFold),
+            Some(crate::session::context_fold::FOLD_SESSION_VERSION),
+        );
+        let authored = app
+            .session
+            .try_lock()
+            .expect("session")
+            .to_messages_for_current_path();
+        let authored_json = serde_json::to_string(&authored).expect("authored projection json");
+
+        // Baseline: install the authored transcript as the agent context; the
+        // provider request built from it shows both authored turns.
+        seed_agent_from_session(&app);
+        let baseline = capture_provider_request(&app, &provider);
+        assert!(baseline.contains("classic authored turn 0"), "{baseline}");
+        assert!(baseline.contains("classic authored turn 1"));
+
+        app.handle_slash_compact("");
+        let terminal = deliver_classic_terminal(&mut app, &mut event_rx);
+        assert!(
+            terminal.starts_with("reset:") && terminal.contains("lossless-fold"),
+            "expected a fold success reset: {terminal}"
+        );
+        assert_eq!(app.agent_state, AgentState::Idle);
+        assert!(!app.extension_compacting.load(Ordering::SeqCst));
+
+        // The fold path installs its own projection into the agent, so the
+        // request built from that context drops the archived prefix and carries
+        // the synthetic marker instead.
+        let folded_request = capture_provider_request(&app, &provider);
+        assert!(
+            folded_request.contains("Context folded losslessly"),
+            "provider request must carry the fold marker: {folded_request}"
+        );
+        assert!(!folded_request.contains("classic authored turn 0"));
+        assert!(folded_request.contains("classic authored turn 1"));
+
+        let fold_id = app
+            .session
+            .try_lock()
+            .expect("session")
+            .newest_active_fold_id()
+            .expect("active fold after the classic fold");
+        app.handle_slash_unfold(&fold_id);
+        let unfolded = deliver_classic_terminal(&mut app, &mut event_rx);
+        assert!(
+            unfolded.starts_with("reset:") && unfolded.contains("lossless-fold"),
+            "expected an unfold success reset: {unfolded}"
+        );
+        assert_eq!(app.agent_state, AgentState::Idle);
+        assert!(!app.extension_compacting.load(Ordering::SeqCst));
+
+        // The unfold restores the agent context, so the request built from it is
+        // byte-identical to the authored context the fold replaced.
+        let restored_request = capture_provider_request(&app, &provider);
+        assert!(
+            restored_request.contains("classic authored turn 0"),
+            "{restored_request}"
+        );
+        assert!(!restored_request.contains("Context folded"));
+        let restored: Vec<serde_json::Value> =
+            serde_json::from_str(&restored_request).expect("restored request json");
+        let expected: Vec<serde_json::Value> =
+            serde_json::from_str(&authored_json).expect("authored projection json");
+        assert_eq!(
+            restored, expected,
+            "the restored provider context must be byte-identical to the authored one"
+        );
+    }
 
     #[test]
     fn compaction_terminal_event_waits_for_capacity_instead_of_being_dropped() {
