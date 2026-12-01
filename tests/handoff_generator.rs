@@ -40,6 +40,7 @@ fn test_handoff_schema_and_metadata() {
         ],
         lessons: vec!["Always release write locks before async awaits".to_string()],
         compaction_summaries_count: 0,
+        context_history: vec![],
     };
 
     let md = doc.to_markdown();
@@ -251,6 +252,7 @@ fn test_handoff_delivery_to_disk() {
         next_steps: vec![],
         lessons: vec![],
         compaction_summaries_count: 0,
+        context_history: vec![],
     };
 
     let Ok(report) = HandoffGenerator::deliver(&doc, &HandoffTarget::Human, Some(&md_path)) else {

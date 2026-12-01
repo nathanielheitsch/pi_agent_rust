@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::memory::screen_secrets;
 use crate::model::{AssistantMessage, ContentBlock, UserContent};
 use crate::session::{
-    CompactionEntry, EntryBase, MessageEntry, Session, SessionEntry, SessionMessage,
+    CompactionEntry, EntryBase, FoldOperation, MessageEntry, Session, SessionEntry, SessionMessage,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -138,6 +138,65 @@ pub struct FileTouched {
     pub line_refs: Vec<String>,
 }
 
+/// Metadata-only lossless context event; never a serialized durable fold row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextHistoryEvent {
+    /// One-based position in the selected chronological path, not a durable ID.
+    pub source_id: usize,
+    /// Position of the originating fold, or absent for an unmatched unfold.
+    pub fold_source_id: Option<usize>,
+    /// Fold and unfold remain distinct from lossy compaction.
+    pub operation: FoldOperation,
+    /// Nesting depth of the affected overlay.
+    pub depth: usize,
+}
+
+impl ContextHistoryEvent {
+    pub(crate) fn fold_reference(&self) -> String {
+        self.fold_source_id
+            .map_or_else(|| "unknown".to_string(), |id| format!("E{id}"))
+    }
+}
+
+/// Raw IDs are borrowed LIFO keys only. Admitted paths have at most 16 active
+/// folds; no ID bytes, bodies or hashes are copied into an outward event.
+#[derive(Default)]
+pub(crate) struct ContextHistoryProjection<'a> {
+    origins: Vec<(&'a str, usize, usize)>,
+}
+
+impl<'a> ContextHistoryProjection<'a> {
+    pub(crate) fn event(
+        &mut self,
+        fold: &'a crate::session::ContextFoldEntry,
+        source_id: usize,
+    ) -> ContextHistoryEvent {
+        let fold_source_id = match fold.operation {
+            FoldOperation::Fold => {
+                self.origins
+                    .push((fold.fold_id.as_str(), fold.depth, source_id));
+                Some(source_id)
+            }
+            FoldOperation::Unfold
+                if self.origins.last().is_some_and(|(id, depth, _)| {
+                    *id == fold.fold_id.as_str() && *depth == fold.depth
+                }) =>
+            {
+                self.origins.pop().map(|(_, _, origin)| origin)
+            }
+            // Partial caller-selected lists can lack the matching fold or
+            // include out-of-order rows. Never consume a valid top on a miss.
+            FoldOperation::Unfold => None,
+        };
+        ContextHistoryEvent {
+            source_id,
+            fold_source_id,
+            operation: fold.operation,
+            depth: fold.depth,
+        }
+    }
+}
+
 /// Complete handoff document containing structured session analysis.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffDocument {
@@ -175,6 +234,9 @@ pub struct HandoffDocument {
     /// Number of compaction summaries incorporated.
     #[serde(default)]
     pub compaction_summaries_count: usize,
+    /// Ordered lossless fold/unfold metadata on the selected branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_history: Vec<ContextHistoryEvent>,
 }
 
 impl HandoffDocument {
@@ -300,6 +362,23 @@ impl HandoffDocument {
         } else {
             for l in &self.lessons {
                 let _ = writeln!(md, "- 💡 {}", l.trim());
+            }
+        }
+
+        if !self.context_history.is_empty() {
+            md.push_str("\n## 9. Lossless Context History\n\n");
+            for event in &self.context_history {
+                let operation = match event.operation {
+                    FoldOperation::Fold => "fold",
+                    FoldOperation::Unfold => "unfold",
+                };
+                let _ = writeln!(
+                    md,
+                    "- {operation}: {} (depth {}; source E{})",
+                    event.fold_reference(),
+                    event.depth,
+                    event.source_id
+                );
             }
         }
 
@@ -511,11 +590,13 @@ impl HandoffGenerator {
         let mut next_steps = Vec::new();
         let mut lessons = Vec::new();
         let mut compaction_count = 0;
+        let mut context_history = Vec::new();
+        let mut context_projection = ContextHistoryProjection::default();
 
         let mut turn_index = 0usize;
         let mut latest_state_text = String::new();
 
-        for entry in entries {
+        for (position, entry) in entries.into_iter().enumerate() {
             match entry {
                 SessionEntry::Compaction(CompactionEntry { summary, .. }) => {
                     compaction_count += 1;
@@ -548,6 +629,9 @@ impl HandoffGenerator {
                     if !screened.trim().is_empty() {
                         latest_state_text = screened;
                     }
+                }
+                SessionEntry::ContextFold(fold) => {
+                    context_history.push(context_projection.event(fold, position + 1));
                 }
                 _ => {}
             }
@@ -610,6 +694,7 @@ impl HandoffGenerator {
             next_steps: next_steps.into_iter().map(|s| screen_secrets(&s)).collect(),
             lessons: lessons.into_iter().map(|l| screen_secrets(&l)).collect(),
             compaction_summaries_count: compaction_count,
+            context_history,
         }
     }
 
@@ -1007,10 +1092,55 @@ impl HandoffGenerator {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::{AssistantMessage, ContentBlock, TextContent, ToolCall, UserContent};
     use crate::session::{CompactionEntry, EntryBase, MessageEntry, SessionEntry, SessionMessage};
+
+    /// Admit a consistent hostile-ID graph without changing archive contents.
+    /// Shared by the ACP and model-handoff outward-projection regressions.
+    pub fn write_adversarial_fold_ids(session: &Session, path: &Path, private: &str) {
+        let old_fold = session
+            .entries_for_current_path()
+            .into_iter()
+            .rev()
+            .find_map(|entry| match entry {
+                SessionEntry::ContextFold(fold) if fold.operation == FoldOperation::Fold => {
+                    fold.base.id.as_deref()
+                }
+                _ => None,
+            })
+            .unwrap();
+        let old_unfold = session.leaf_id().unwrap();
+        let fold_id = format!(
+            "{private}\n`\n## ID_INJECTION_CANARY\n{}",
+            "oversized-fold-id".repeat(2048)
+        );
+        let unfold_id = format!("{private}\n`UNFOLD_ID_INJECTION_CANARY`");
+        let mut rows = vec![serde_json::to_value(&session.header).unwrap()];
+        rows[0]["leafId"] = serde_json::json!(old_unfold);
+        rows.extend(
+            session
+                .entries
+                .iter()
+                .map(|entry| serde_json::to_value(entry).unwrap()),
+        );
+        let mut bytes = String::new();
+        for mut row in rows {
+            // Only graph metadata changes. The archive body and checksum must
+            // retain the admitted native messages exactly, byte for byte.
+            for field in ["id", "parentId", "foldId", "leafId"] {
+                if row[field].as_str() == Some(old_fold) {
+                    row[field] = serde_json::json!(fold_id);
+                } else if row[field].as_str() == Some(old_unfold) {
+                    row[field] = serde_json::json!(unfold_id);
+                }
+            }
+            bytes.push_str(&serde_json::to_string(&row).unwrap());
+            bytes.push('\n');
+        }
+        fs::write(path, bytes).unwrap();
+    }
 
     fn handoff_tool_call(entry: &str, id: &str, name: &str, path: &str) -> SessionEntry {
         SessionEntry::Message(MessageEntry {
@@ -1357,6 +1487,314 @@ mod tests {
     }
 
     #[test]
+    fn handoff_context_history_is_lossless_metadata_only_and_branch_local() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = Session::create_with_dir(Some(directory.path().to_path_buf()));
+        session.header.version = Some(4);
+        let goal = format!("Shared objective {}", "filler ".repeat(200));
+        let root = session.append_message(SessionMessage::User {
+            content: UserContent::Text(goal.clone()),
+            timestamp: None,
+        });
+        session.append_message(SessionMessage::User {
+            content: UserContent::Text("sibling-only".into()),
+            timestamp: None,
+        });
+        let sibling = session
+            .fold_oldest(1, &crate::compaction::CompactionPrivacy::default())
+            .unwrap();
+        assert!(session.navigate_to(&root));
+        session.append_message(SessionMessage::User {
+            content: UserContent::Text("selected recent request".into()),
+            timestamp: None,
+        });
+        session.append_message(SessionMessage::Assistant {
+            message: AssistantMessage {
+                content: vec![ContentBlock::Text(TextContent::new("Selected state"))],
+                ..AssistantMessage::default()
+            },
+        });
+        let folded = session
+            .fold_oldest(1, &crate::compaction::CompactionPrivacy::default())
+            .unwrap();
+        session
+            .unfold_latest(folded["foldId"].as_str().unwrap())
+            .unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(session.save()).unwrap();
+        let path = session.path.as_ref().unwrap();
+        let private = "laterDeclaredPrivateId824791";
+        write_adversarial_fold_ids(&session, path, private);
+        let before = fs::read(path).unwrap();
+        let reopened = runtime
+            .block_on(Session::open(path.to_str().unwrap()))
+            .unwrap();
+        let original = serde_json::to_value(&reopened.entries).unwrap();
+        let document = HandoffGenerator::generate_from_session(&reopened);
+        assert!(!document.to_json().unwrap().contains(private));
+        assert_eq!(document.goal, goal.trim());
+        assert_eq!(document.current_state, "Selected state");
+        assert!(document.files_touched.is_empty());
+        assert_eq!(document.compaction_summaries_count, 0);
+        let value = serde_json::to_value(&document).unwrap();
+        let events = value["context_history"]
+            .as_array()
+            .expect("structured fold history");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["operation"], "fold");
+        assert_eq!(events[1]["operation"], "unfold");
+        assert_eq!(events[0]["source_id"], 4);
+        assert_eq!(events[1]["source_id"], 5);
+        assert_eq!(events[0]["fold_source_id"], 4);
+        assert_eq!(events[1]["fold_source_id"], 4);
+        assert_eq!(events[0]["depth"], 1);
+        assert!(serde_json::to_string(events).unwrap().len() < 256);
+        assert!(
+            document
+                .to_markdown()
+                .contains("- unfold: E4 (depth 1; source E5)")
+        );
+        for outward in [document.to_markdown(), document.to_json().unwrap()] {
+            assert!(outward.contains("fold"));
+            assert!(outward.contains("unfold"));
+            assert!(!outward.contains("sibling-only"));
+            assert!(!outward.contains(sibling["foldId"].as_str().unwrap()));
+            assert!(!outward.contains("archive"));
+            assert!(!outward.contains(private));
+            assert!(!outward.contains("ID_INJECTION_CANARY"));
+            assert!(!outward.contains("oversized-fold-id"));
+            for entry in original.as_array().unwrap() {
+                for field in [
+                    "id",
+                    "parentId",
+                    "foldId",
+                    "firstEntryId",
+                    "firstKeptEntryId",
+                ] {
+                    if let Some(raw) = entry[field].as_str() {
+                        assert!(!outward.contains(raw));
+                    }
+                }
+                if let Some(archive) = entry.get("archive") {
+                    for key in ["encoded", "sha256"] {
+                        assert!(!outward.contains(archive[key].as_str().unwrap()));
+                    }
+                }
+            }
+        }
+        assert_eq!(serde_json::to_value(&reopened.entries).unwrap(), original);
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    fn rewrite_fixture_fold_id(path: &Path, old: &str, new: &str) {
+        let mut bytes = String::new();
+        for line in fs::read_to_string(path).unwrap().lines() {
+            let mut row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let archive = row.get("archive").cloned();
+            if row["foldId"].as_str() == Some(old) {
+                row["foldId"] = serde_json::json!(new);
+            }
+            assert_eq!(row.get("archive"), archive.as_ref());
+            bytes.push_str(&serde_json::to_string(&row).unwrap());
+            bytes.push('\n');
+        }
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn nested_context_history_correlates_positional_origins_after_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = Session::create_with_dir(Some(directory.path().to_path_buf()));
+        session.header.version = Some(4);
+        for text in ["older ".repeat(200), "first recent".to_string()] {
+            session.append_message(SessionMessage::User {
+                content: UserContent::Text(text),
+                timestamp: None,
+            });
+        }
+        session
+            .fold_oldest(1, &crate::compaction::CompactionPrivacy::default())
+            .unwrap();
+        for text in ["middle ".repeat(200), "last recent".to_string()] {
+            session.append_message(SessionMessage::User {
+                content: UserContent::Text(text),
+                timestamp: None,
+            });
+        }
+        session
+            .fold_oldest(1, &crate::compaction::CompactionPrivacy::default())
+            .unwrap();
+        session.unfold_latest("").unwrap();
+        session.unfold_latest("").unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(session.save()).unwrap();
+        let path = session.path.as_ref().unwrap();
+        let before = fs::read(path).unwrap();
+        let reopened = runtime
+            .block_on(Session::open(path.to_str().unwrap()))
+            .unwrap();
+        let document = HandoffGenerator::generate_from_session(&reopened);
+        let events = document
+            .context_history
+            .iter()
+            .map(|event| {
+                (
+                    event.source_id,
+                    event.fold_source_id,
+                    event.operation,
+                    event.depth,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [
+                (3, Some(3), FoldOperation::Fold, 1),
+                (6, Some(6), FoldOperation::Fold, 2),
+                (7, Some(6), FoldOperation::Unfold, 2),
+                (8, Some(3), FoldOperation::Unfold, 1),
+            ]
+        );
+        assert_eq!(
+            HandoffGenerator::generate_from_session(&reopened).context_history,
+            document.context_history
+        );
+        let partial =
+            HandoffGenerator::generate_from_entries(&reopened.header.id, &reopened.entries[7..]);
+        assert_eq!(partial.context_history[0].source_id, 1);
+        assert_eq!(partial.context_history[0].fold_source_id, None);
+        assert_eq!(fs::read(path).unwrap(), before);
+
+        // Fold IDs need not be globally unique: the native replay ledger is
+        // LIFO. Reuse the outer ID for both inner operations, leaving the
+        // archive payloads, checksums and structural entry IDs untouched.
+        let outer = reopened.entries[2].clone();
+        let inner = reopened.entries[5].clone();
+        let (SessionEntry::ContextFold(outer), SessionEntry::ContextFold(inner)) = (outer, inner)
+        else {
+            panic!("generated nested folds");
+        };
+        rewrite_fixture_fold_id(path, &inner.fold_id, &outer.fold_id);
+        let duplicate_before = fs::read(path).unwrap();
+        let duplicated = runtime
+            .block_on(Session::open(path.to_str().unwrap()))
+            .unwrap();
+        let duplicate_document = HandoffGenerator::generate_from_session(&duplicated);
+        assert_eq!(duplicate_document.context_history, document.context_history);
+        assert_eq!(fs::read(path).unwrap(), duplicate_before);
+    }
+
+    #[test]
+    fn sequential_fold_id_reuse_resolves_to_the_new_origin_after_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = Session::create_with_dir(Some(directory.path().to_path_buf()));
+        session.header.version = Some(4);
+        let turns = ["older ".repeat(200), "recent request".to_string()];
+        for _ in 0..2 {
+            for text in turns.iter().cloned() {
+                session.append_message(SessionMessage::User {
+                    content: UserContent::Text(text),
+                    timestamp: None,
+                });
+            }
+            session
+                .fold_oldest(1, &crate::compaction::CompactionPrivacy::default())
+                .unwrap();
+            session.unfold_latest("").unwrap();
+        }
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(session.save()).unwrap();
+        let path = session.path.as_ref().unwrap();
+        let fold_ids = session
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::ContextFold(fold) if fold.operation == FoldOperation::Fold => {
+                    Some(fold.fold_id.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(fold_ids.len(), 2);
+        rewrite_fixture_fold_id(path, fold_ids[1], fold_ids[0]);
+        let before = fs::read(path).unwrap();
+        let reopened = runtime
+            .block_on(Session::open(path.to_str().unwrap()))
+            .unwrap();
+        let document = HandoffGenerator::generate_from_session(&reopened);
+        let sources = document
+            .context_history
+            .iter()
+            .map(|event| (event.source_id, event.fold_source_id))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sources,
+            [(3, Some(3)), (4, Some(3)), (7, Some(7)), (8, Some(7))]
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn partial_context_history_only_consumes_a_matching_top_id_and_depth() {
+        let mut session = Session::in_memory();
+        session.header.version = Some(4);
+        for text in ["older ".repeat(200), "recent request".to_string()] {
+            session.append_message(SessionMessage::User {
+                content: UserContent::Text(text),
+                timestamp: None,
+            });
+        }
+        session
+            .fold_oldest(1, &crate::compaction::CompactionPrivacy::default())
+            .unwrap();
+        let SessionEntry::ContextFold(mut outer) = session.entries[2].clone() else {
+            panic!("generated fold");
+        };
+        // Partial entry lists may start with an absolute depth greater than 1.
+        outer.depth = 3;
+        let mut inner = outer.clone();
+        inner.fold_id = "different-inner-id".to_string();
+        inner.depth = 4;
+        let mut unfold_outer = outer.clone();
+        unfold_outer.operation = FoldOperation::Unfold;
+        let mut unfold_inner = inner.clone();
+        unfold_inner.operation = FoldOperation::Unfold;
+        let mut wrong_depth = unfold_inner.clone();
+        wrong_depth.depth = 3;
+        let entries = [
+            outer,
+            inner,
+            // Out of order: do not consume either fold.
+            unfold_outer.clone(),
+            // Matching ID but wrong depth: keep the top.
+            wrong_depth,
+            unfold_inner,
+            unfold_outer.clone(),
+            // Empty stack: unknown, not the earlier origin.
+            unfold_outer,
+        ]
+        .map(SessionEntry::ContextFold);
+        let before = serde_json::to_value(&entries).unwrap();
+        let document = HandoffGenerator::generate_from_entries("partial", &entries);
+        let origins = document
+            .context_history
+            .iter()
+            .map(|event| event.fold_source_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            origins,
+            [Some(1), Some(2), None, None, Some(2), Some(1), None]
+        );
+        assert_eq!(serde_json::to_value(&entries).unwrap(), before);
+    }
+
+    #[test]
     fn session_handoff_excludes_sibling_notes_files_failures_and_checkpoints() {
         let mut session = Session::in_memory();
         let root = session.append_message(SessionMessage::User {
@@ -1660,6 +2098,7 @@ mod tests {
             next_steps: vec!["Merge PR to main".to_string()],
             lessons: vec!["Always profile buffer allocations".to_string()],
             compaction_summaries_count: 0,
+            context_history: vec![],
         };
 
         let md = doc.to_markdown();

@@ -252,6 +252,122 @@ fn empty_history_and_invalid_or_delivery_arguments_fail_before_provider_admissio
     assert!(provider.calls.lock().unwrap().is_empty());
 }
 
+fn assert_no_durable_metadata_or_archive(outward: &str, entries: &Value) {
+    for entry in entries.as_array().unwrap() {
+        for field in [
+            "id",
+            "parentId",
+            "foldId",
+            "firstEntryId",
+            "firstKeptEntryId",
+        ] {
+            if let Some(raw) = entry[field].as_str() {
+                assert!(!outward.contains(raw));
+            }
+        }
+        if let Some(archive) = entry.get("archive") {
+            for key in ["encoded", "sha256"] {
+                assert!(!outward.contains(archive[key].as_str().unwrap()));
+            }
+        }
+    }
+}
+
+#[test]
+fn generated_fold_unfold_evidence_exports_only_screened_metadata_on_selected_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let export = directory.path().join("fold-brief.json");
+    let secret = "laterDeclaredPrivateValue7832469";
+    let (mut handle, provider) = fixture("", vec![Ok(answer("Review the selected request", 1))]);
+    let runtime = runtime();
+    let (before, original, session_path, sibling) = {
+        let store = handle.session_store();
+        let mut session = store.try_lock().unwrap();
+        *session = Session::create_with_dir(Some(directory.path().to_path_buf()));
+        session.header.version = Some(4);
+        let root = session.append_message(SessionMessage::User {
+            content: UserContent::Text(format!("Review {secret} {}", "filler ".repeat(200))),
+            timestamp: None,
+        });
+        session.append_message(SessionMessage::User {
+            content: UserContent::Text("sibling-only-canary".into()),
+            timestamp: None,
+        });
+        let sibling = session
+            .fold_oldest(1, &crate::compaction::CompactionPrivacy::default())
+            .unwrap();
+        assert!(session.navigate_to(&root));
+        session.append_message(SessionMessage::User {
+            content: UserContent::Text("selected recent request".into()),
+            timestamp: None,
+        });
+        let fold = session
+            .fold_oldest(1, &crate::compaction::CompactionPrivacy::default())
+            .unwrap();
+        session
+            .unfold_latest(fold["foldId"].as_str().unwrap())
+            .unwrap();
+        runtime.block_on(session.save()).unwrap();
+        let path = session.path.as_ref().unwrap().clone();
+        crate::handoff::tests::write_adversarial_fold_ids(&session, &path, secret);
+        *session = runtime
+            .block_on(Session::open(path.to_str().unwrap()))
+            .unwrap();
+        (
+            std::fs::read(&path).unwrap(),
+            serde_json::to_value(&session.entries).unwrap(),
+            path,
+            sibling,
+        )
+    };
+    // The archive was admitted before this bare value became private. Neither
+    // its encoded body nor its digest may bypass the live vault projection.
+    handle
+        .session_mut()
+        .agent
+        .secrets_transform_outbound_text(&format!("API_KEY={secret}"))
+        .unwrap();
+    let output = runtime
+        .block_on(run(&handle, &export_command(&export)))
+        .unwrap();
+    let Ok(calls) = provider.calls.lock() else {
+        panic!("provider call capture mutex poisoned");
+    };
+    assert_eq!(calls.len(), 1);
+    let envelope: Value = serde_json::from_str(&calls[0].0).unwrap();
+    let source: Value = serde_json::from_str(envelope["prompt"].as_str().unwrap()).unwrap();
+    let bundle_text = std::fs::read_to_string(export).unwrap();
+    let bundle: Value = serde_json::from_str(&bundle_text).unwrap();
+    assert_eq!(bundle["source"], source);
+    assert_eq!(source["omittedEntries"], 0);
+    let evidence = source["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 4);
+    assert!(evidence[0]["text"][0].as_str().unwrap().contains("Review"));
+    assert_eq!(evidence[1]["text"][0], "selected recent request");
+    assert_eq!(evidence[2]["kind"], "context_fold");
+    assert_eq!(evidence[2]["operation"], "fold");
+    assert_eq!(evidence[3]["kind"], "context_unfold");
+    assert_eq!(evidence[3]["operation"], "unfold");
+    assert_eq!(evidence[2]["depth"], 1);
+    assert_eq!(evidence[2]["id"], 3);
+    assert_eq!(evidence[3]["id"], 4);
+    assert_eq!(bundle["sourceSnapshotDigest"].as_str().unwrap().len(), 71);
+    for outward in [&calls[0].0, &bundle_text, &output] {
+        assert!(!outward.contains(secret));
+        assert!(!outward.contains("sibling-only-canary"));
+        assert!(!outward.contains(sibling["foldId"].as_str().unwrap()));
+        assert!(!outward.contains("archive"));
+        assert!(!outward.contains("ID_INJECTION_CANARY"));
+        assert!(!outward.contains("oversized-fold-id"));
+        assert_no_durable_metadata_or_archive(outward, &original);
+    }
+    assert_eq!(std::fs::read(session_path).unwrap(), before);
+    assert_eq!(
+        serde_json::from_str::<Value>(&history(&handle)).unwrap(),
+        original
+    );
+}
+
 #[test]
 fn snapshot_is_branch_local_and_records_omissions_instead_of_sending_prefixes() {
     event("branch_and_bounds");

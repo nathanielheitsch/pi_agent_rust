@@ -318,7 +318,8 @@ async fn send_update(out: &AcpOutput, id: &str, update: Value) -> HistoryResult<
 /// earlier turns from the editor's history. A rewind remains an explicit marker
 /// in this transcript; replay does not re-execute or restore its old effects.
 async fn replay_session(session: &Session, id: &str, out: &AcpOutput) -> HistoryResult<()> {
-    for entry in session.entries_for_current_path() {
+    let mut context_projection = crate::handoff::ContextHistoryProjection::default();
+    for (position, entry) in session.entries_for_current_path().into_iter().enumerate() {
         match entry {
             SessionEntry::Message(entry) => {
                 if let Some(message) = session_message_to_model(&entry.message) {
@@ -333,6 +334,10 @@ async fn replay_session(session: &Session, id: &str, out: &AcpOutput) -> History
                     out,
                 )
                 .await?;
+            }
+            SessionEntry::ContextFold(entry) => {
+                let event = context_projection.event(entry, position + 1);
+                replay_text("agent_message_chunk", &context_event_text(&event), id, out).await?;
             }
             SessionEntry::BranchSummary(entry) => {
                 replay_text(
@@ -362,6 +367,20 @@ async fn replay_session(session: &Session, id: &str, out: &AcpOutput) -> History
         }
     }
     Ok(())
+}
+
+/// Format only projected numeric references, never durable fold identifiers.
+fn context_event_text(event: &crate::handoff::ContextHistoryEvent) -> String {
+    let operation = match event.operation {
+        crate::session::FoldOperation::Fold => "folded",
+        crate::session::FoldOperation::Unfold => "unfolded",
+    };
+    format!(
+        "[Context {operation} (lossless)]\nSource: E{}; fold source: {}; depth: {}",
+        event.source_id,
+        event.fold_reference(),
+        event.depth
+    )
 }
 
 async fn replay_text(kind: &str, text: &str, id: &str, out: &AcpOutput) -> HistoryResult<()> {
@@ -1191,6 +1210,95 @@ mod tests {
                 .unwrap();
             assert_eq!(restored.header.id, saved.header.id);
             assert_eq!(restored.to_messages_for_current_path().len(), 2);
+        });
+    }
+
+    #[test]
+    fn replay_presents_fold_and_unfold_without_archive_or_sibling_history() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let mut session = fixture(root.path(), root.path());
+            session.header.version = Some(4);
+            let branch_point = session.leaf_id().unwrap().to_owned();
+            session.append_model_message(user(&format!("sibling-only {}", "filler ".repeat(200))));
+            session.append_model_message(user("sibling tail"));
+            let sibling = session
+                .fold_oldest(1, &crate::compaction::CompactionPrivacy::default())
+                .unwrap();
+            assert!(session.navigate_to(&branch_point));
+            session.append_model_message(user(&format!(
+                "selected old turn {}",
+                "filler ".repeat(200)
+            )));
+            session.append_model_message(user("selected recent turn"));
+            let folded = session
+                .fold_oldest(1, &crate::compaction::CompactionPrivacy::default())
+                .unwrap();
+            session
+                .unfold_latest(folded["foldId"].as_str().unwrap())
+                .unwrap();
+            session.save().await.unwrap();
+            let path = session.path.as_ref().unwrap();
+            let private = "laterDeclaredPrivateId824791";
+            crate::handoff::tests::write_adversarial_fold_ids(&session, path, private);
+            let before = std::fs::read(path).unwrap();
+            let restored = Session::open(path.to_str().unwrap()).await.unwrap();
+            let original = serde_json::to_value(&restored.entries).unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel(32);
+            replay_session(&restored, &restored.header.id, &AcpOutput::new(tx))
+                .await
+                .unwrap();
+            let frames = rx
+                .try_iter()
+                .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+                .collect::<Vec<_>>();
+            let texts = frames
+                .iter()
+                .map(|frame| {
+                    frame["params"]["update"]["content"]["text"]
+                        .as_str()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(texts.len(), 6);
+            assert_eq!(texts[0], "Remember this conversation");
+            assert_eq!(texts[1], "Preserved answer");
+            assert!(texts[2].contains("selected old turn"));
+            assert_eq!(texts[3], "selected recent turn");
+            assert!(texts[4].contains("[Context folded (lossless)]"));
+            assert!(texts[5].contains("[Context unfolded (lossless)]"));
+            assert!(texts[4].contains("Source: E5; fold source: E5; depth: 1"));
+            assert!(texts[5].contains("Source: E6; fold source: E5; depth: 1"));
+            assert!(texts[4].len() < 160);
+            assert!(texts[5].len() < 160);
+            let outward = serde_json::to_string(&frames).unwrap();
+            assert!(!outward.contains(private));
+            assert!(!outward.contains("ID_INJECTION_CANARY"));
+            assert!(!outward.contains("oversized-fold-id"));
+            assert!(!outward.contains("sibling-only"));
+            assert!(!outward.contains(sibling["foldId"].as_str().unwrap()));
+            for entry in original.as_array().unwrap() {
+                for field in [
+                    "id",
+                    "parentId",
+                    "foldId",
+                    "firstEntryId",
+                    "firstKeptEntryId",
+                ] {
+                    if let Some(raw) = entry[field].as_str() {
+                        assert!(!outward.contains(raw));
+                    }
+                }
+                if let Some(archive) = entry.get("archive") {
+                    for key in ["encoded", "sha256"] {
+                        assert!(!outward.contains(archive[key].as_str().unwrap()));
+                    }
+                }
+            }
+            assert!(!outward.contains("archive"));
+            assert_eq!(serde_json::to_value(&restored.entries).unwrap(), original);
+            assert_eq!(std::fs::read(path).unwrap(), before);
         });
     }
 
