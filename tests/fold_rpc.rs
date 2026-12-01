@@ -567,6 +567,15 @@ fn compaction_rows(path: &Path) -> Vec<Value> {
 // RPC driving
 // ---------------------------------------------------------------------------
 
+// Keep the blocking mutex guard inside synchronous code: only owned lines
+// cross the caller's await points.
+fn drain_rpc_output(out_rx: &Mutex<Receiver<String>>) -> Vec<String> {
+    let Ok(rx) = out_rx.lock() else {
+        panic!("RPC output receiver mutex poisoned");
+    };
+    rx.try_iter().collect()
+}
+
 async fn recv_raw_line(out_rx: &Arc<Mutex<Receiver<String>>>, label: &str) -> String {
     let start = Instant::now();
     let mut disconnected = false;
@@ -1095,6 +1104,311 @@ fn spawn_rpc_session(
         out_rx: Arc::new(Mutex::new(out_rx)),
         emitted: Vec::new(),
     }
+}
+
+struct FoldAuthorityRpc {
+    rpc: RpcSession,
+    replay: Arc<ProjectionReplayProvider>,
+    store: Arc<asupersync::sync::Mutex<Session>>,
+    file: PathBuf,
+    fold_id: String,
+}
+
+async fn fold_authority_rpc(
+    handle: &asupersync::runtime::RuntimeHandle,
+    harness: &TestHarness,
+) -> FoldAuthorityRpc {
+    let project = harness.temp_path("authority-project");
+    let sessions = harness.temp_path("authority-sessions");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&sessions).unwrap();
+    let name = "authority.jsonl";
+    let config = fold_config(Some(ReductionPolicy::LosslessFold));
+    seed_session(
+        sessions.clone(),
+        project.clone(),
+        name.to_string(),
+        config.clone(),
+        "fold-replay".to_string(),
+        2,
+    )
+    .await;
+    let session = open_session(sessions.clone(), name.to_string(), config.clone()).await;
+    let replay = Arc::new(ProjectionReplayProvider::new(
+        "fold-replay",
+        "authority reply",
+    ));
+    let agent_session = build_agent_session(
+        session,
+        Arc::clone(&replay) as Arc<dyn Provider>,
+        &project,
+        true,
+    );
+    let store = Arc::clone(&agent_session.session);
+    let options = build_options(
+        handle,
+        harness.temp_path("auth.json"),
+        config,
+        project,
+        vec![replay_model_entry("fold-replay")],
+    );
+    let mut rpc = spawn_rpc_session(handle, agent_session, options);
+    let folded = request(
+        &rpc.in_tx,
+        &rpc.out_rx,
+        &mut rpc.emitted,
+        json!({"id":"authority-fold", "type":"compact", "keepRecentTokens":KEEP_RECENT_TOKENS}),
+        "compact",
+        "authority fold",
+    )
+    .await;
+    assert_ok(&folded, "compact");
+    FoldAuthorityRpc {
+        rpc,
+        replay,
+        store,
+        file: sessions.join(name),
+        fold_id: require_data_str(&folded, "foldId", "compact").to_string(),
+    }
+}
+
+async fn authority_projection(store: &Arc<asupersync::sync::Mutex<Session>>) -> Value {
+    let cx = asupersync::Cx::for_testing();
+    let session = store.lock(&cx).await.unwrap();
+    serde_json::to_value(session.to_messages_for_current_path()).unwrap()
+}
+
+async fn authority_snapshot(store: &Arc<asupersync::sync::Mutex<Session>>) -> Value {
+    let cx = asupersync::Cx::for_testing();
+    let session = store.lock(&cx).await.unwrap();
+    serde_json::to_value((&session.header, &session.entries, session.leaf_id())).unwrap()
+}
+
+#[test]
+fn rpc_retry_cannot_drop_an_active_fold_but_newer_turn_keeps_it() {
+    let harness = TestHarness::new("rpc_retry_fold_authority");
+    let runtime = build_runtime();
+    let handle = runtime.handle();
+    runtime.block_on(async {
+        let mut fixture = fold_authority_rpc(&handle, &harness).await;
+        let rpc = &mut fixture.rpc;
+        let original = std::fs::read(&fixture.file).unwrap();
+        let before = authority_snapshot(&fixture.store).await;
+        let refused = request(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            json!({"id":"retry-cross-fold", "type":"retry"}),
+            "retry",
+            "retry across fold",
+        )
+        .await;
+        assert_err(&refused, "retry");
+        assert!(error_text(&refused).contains("PI_FOLD_CONTEXT"));
+        assert_eq!(fixture.replay.captured().len(), 0);
+        assert!(
+            authority_snapshot(&fixture.store).await == before,
+            "refusal changed live session"
+        );
+        assert!(
+            std::fs::read(&fixture.file).unwrap() == original,
+            "refusal changed source"
+        );
+
+        prompt(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            "newer",
+            "genuinely newer post-fold input",
+        )
+        .await;
+        let retried = request(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            json!({"id":"retry-newer", "type":"retry"}),
+            "retry",
+            "retry newer turn",
+        )
+        .await;
+        assert_ok(&retried, "retry");
+        wait_until_idle(&rpc.in_tx, &rpc.out_rx, &mut rpc.emitted).await;
+        let capture = serde_json::to_string(&fixture.replay.last_capture()).unwrap();
+        assert!(capture.contains(FOLD_MARKER));
+        assert!(!capture.contains("authored turn 0"));
+        assert_eq!(
+            capture.matches("genuinely newer post-fold input").count(),
+            1
+        );
+        let live = authority_projection(&fixture.store).await;
+        fixture.rpc.shutdown().await;
+        let reopened = Session::open(fixture.file.to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            reopened.newest_active_fold_id().as_deref(),
+            Some(fixture.fold_id.as_str())
+        );
+        assert_eq!(
+            serde_json::to_value(reopened.to_messages_for_current_path()).unwrap(),
+            live
+        );
+    });
+}
+
+#[test]
+fn rpc_rewind_refuses_checkpoint_invalidated_by_unfold_before_summarizing() {
+    let harness = TestHarness::new("rpc_rewind_fold_checkpoint_authority");
+    let runtime = build_runtime();
+    let handle = runtime.handle();
+    runtime.block_on(async {
+        let mut fixture = fold_authority_rpc(&handle, &harness).await;
+        let rpc = &mut fixture.rpc;
+        let marked = request(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            json!({"id":"mark", "type":"checkpoint", "name":"after-fold"}),
+            "checkpoint",
+            "mark checkpoint",
+        )
+        .await;
+        assert_ok(&marked, "checkpoint");
+        prompt(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            "later",
+            "more turns after the folded checkpoint",
+        )
+        .await;
+        let unfolded = request(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            json!({"id":"unfold", "type":"unfold", "foldId":fixture.fold_id}),
+            "unfold",
+            "unfold",
+        )
+        .await;
+        assert_ok(&unfolded, "unfold");
+        let original = std::fs::read(&fixture.file).unwrap();
+        let before = authority_snapshot(&fixture.store).await;
+        let projection = authority_projection(&fixture.store).await;
+        let calls = fixture.replay.captured().len();
+        let refused = request(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            json!({"id":"rewind-invalid", "type":"rewind", "name":"after-fold"}),
+            "rewind",
+            "rewind invalid checkpoint",
+        )
+        .await;
+        assert_err(&refused, "rewind");
+        assert!(error_text(&refused).contains("no longer"));
+        assert_eq!(
+            fixture.replay.captured().len(),
+            calls,
+            "invalid identity reached summarizer"
+        );
+        assert!(
+            authority_snapshot(&fixture.store).await == before,
+            "refusal changed live session"
+        );
+        assert!(
+            std::fs::read(&fixture.file).unwrap() == original,
+            "refusal changed source"
+        );
+        prompt(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            "probe",
+            "probe after refused rewind",
+        )
+        .await;
+        let capture = fixture.replay.last_capture();
+        let expected = projection.as_array().unwrap();
+        assert_eq!(&capture[..expected.len()], expected.as_slice());
+        let live = authority_projection(&fixture.store).await;
+        fixture.rpc.shutdown().await;
+        let reopened = Session::open(fixture.file.to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(reopened.to_messages_for_current_path()).unwrap(),
+            live
+        );
+    });
+}
+
+#[test]
+fn rpc_valid_checkpoint_rewind_retains_fold_and_reopens_identically() {
+    let harness = TestHarness::new("rpc_valid_rewind_fold_authority");
+    let runtime = build_runtime();
+    let handle = runtime.handle();
+    runtime.block_on(async {
+        let mut fixture = fold_authority_rpc(&handle, &harness).await;
+        let rpc = &mut fixture.rpc;
+        let marked = request(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            json!({"id":"mark", "type":"checkpoint", "name":"current"}),
+            "checkpoint",
+            "mark checkpoint",
+        )
+        .await;
+        assert_ok(&marked, "checkpoint");
+        prompt(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            "later",
+            "summarize this newer span",
+        )
+        .await;
+        let rewound = request(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            json!({"id":"rewind-valid", "type":"rewind", "name":"current"}),
+            "rewind",
+            "rewind valid checkpoint",
+        )
+        .await;
+        assert_ok(&rewound, "rewind");
+        assert_eq!(
+            fixture.replay.captured().len(),
+            2,
+            "one authored turn and one summary request"
+        );
+        let projection = authority_projection(&fixture.store).await;
+        let text = projection.to_string();
+        assert!(text.contains(FOLD_MARKER));
+        assert!(text.contains("REWIND REPORT: current"));
+        assert!(!text.contains("authored turn 0"));
+        prompt(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            "probe",
+            "probe after valid rewind",
+        )
+        .await;
+        let capture = fixture.replay.last_capture();
+        let expected = projection.as_array().unwrap();
+        assert_eq!(&capture[..expected.len()], expected.as_slice());
+        let live = authority_projection(&fixture.store).await;
+        fixture.rpc.shutdown().await;
+        let reopened = Session::open(fixture.file.to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            reopened.newest_active_fold_id().as_deref(),
+            Some(fixture.fold_id.as_str())
+        );
+        assert_eq!(
+            serde_json::to_value(reopened.to_messages_for_current_path()).unwrap(),
+            live
+        );
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2945,4 +3259,340 @@ fn assert_frame_panics(raw: &str, digest: &str, encoded: &str, label: &str) {
         outcome.is_err(),
         "the detector must reject a frame leaking {label}"
     );
+}
+
+/// `bd-8pz88`: an enabled auto-compaction turn that cannot fold (retention
+/// budget `u32::MAX` keeps every turn, so no older complete turn qualifies)
+/// must emit `auto_compaction_end` with the `PI_FOLD_NO_PREFIX` refusal and
+/// no reduction applied, persist nothing, and let a later turn succeed.
+#[test]
+fn rpc_auto_compaction_refuses_with_pi_fold_no_prefix_and_persists_nothing() {
+    let harness =
+        TestHarness::new("rpc_auto_compaction_refuses_with_pi_fold_no_prefix_and_persists_nothing");
+    let project_dir = harness.temp_path("project");
+    let sessions_root = harness.temp_path("sessions");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    std::fs::create_dir_all(&sessions_root).expect("create session root");
+    let session_name = "auto-refusal-session.jsonl";
+    let session_file = sessions_root.join(session_name);
+    let policy = fold_config(Some(ReductionPolicy::LosslessFold));
+
+    let (_, ids) = common::run_async(seed_session(
+        sessions_root.clone(),
+        project_dir.clone(),
+        session_name.to_string(),
+        policy.clone(),
+        "fold-replay".to_string(),
+        2,
+    ));
+    assert_eq!(ids.len(), 6);
+
+    let runtime = build_runtime();
+    let handle = runtime.handle();
+    let replay = Arc::new(ProjectionReplayProvider::new(
+        "fold-replay",
+        "auto-refusal acknowledgement",
+    ));
+
+    runtime.block_on(async move {
+        let session = open_session(
+            sessions_root.clone(),
+            session_name.to_string(),
+            policy.clone(),
+        )
+        .await;
+        let tools = ToolRegistry::new(&[], &project_dir, None);
+        let agent = Agent::new(
+            replay.clone() as Arc<dyn Provider>,
+            tools,
+            AgentConfig::default(),
+        );
+        let session = Arc::new(asupersync::sync::Mutex::new(session));
+        // Test-specific settings: enabled, a tiny window with zero reserve so
+        // the auto-compaction gate opens deterministically, and a retention
+        // budget larger than the transcript so the fold planner cannot pick a
+        // prefix.
+        let agent_session = AgentSession::new(
+            agent,
+            session,
+            true,
+            ResolvedCompactionSettings {
+                enabled: true,
+                context_window_tokens: 1,
+                reserve_tokens: 0,
+                keep_recent_tokens: u32::MAX,
+                ..ResolvedCompactionSettings::default()
+            },
+        );
+        let options = build_options(
+            &handle,
+            harness.temp_path("auth.json"),
+            policy.clone(),
+            project_dir.clone(),
+            vec![replay_model_entry("fold-replay")],
+        );
+        let mut rpc = spawn_rpc_session(&handle, agent_session, options);
+
+        let resp = request(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            json!({ "id": "turn-1", "type": "prompt", "message": "turn before auto-compaction" }),
+            "prompt",
+            "prompt(start)",
+        )
+        .await;
+        assert_ok(&resp, "prompt");
+
+        // Deterministically wait for the auto_compaction_start/end pair. The
+        // isStreaming flag clears before the compaction phase runs, so
+        // idle polling alone cannot order this against the end event.
+        // Deterministic wait: poll the raw output channel until the
+        // auto_compaction_end frame arrives.
+        let mut start_seen = false;
+        let mut end_seen: Option<Value> = None;
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < FOLD_WAIT {
+            let lines = drain_rpc_output(&rpc.out_rx);
+            for line in lines {
+                let value = parse_frame(&line);
+                match value["type"].as_str() {
+                    Some("auto_compaction_start") => start_seen = true,
+                    Some("auto_compaction_end") => {
+                        end_seen = Some(value);
+                        break;
+                    }
+                    _ => {}
+                }
+                if end_seen.is_some() {
+                    break;
+                }
+            }
+            if end_seen.is_some() {
+                break;
+            }
+            asupersync::time::sleep(asupersync::time::wall_now(), Duration::from_millis(10)).await;
+        }
+        let end = end_seen.unwrap_or_else(|| {
+            panic!(
+                "auto_compaction_end never arrived; emitted={:?}",
+                rpc.emitted
+            )
+        });
+        assert!(
+            start_seen,
+            "auto_compaction_start must precede the end event"
+        );
+        assert_eq!(end["aborted"].as_bool(), Some(false), "aborted: {end}");
+        assert_eq!(end["willRetry"].as_bool(), Some(false), "willRetry: {end}");
+        assert!(
+            end.get("result").is_none_or(Value::is_null),
+            "a refused fold must not report a result: {end}"
+        );
+        let error = end["errorMessage"].as_str().unwrap_or("");
+        assert!(
+            error.contains("PI_FOLD_NO_PREFIX") && error.contains("no reduction applied"),
+            "auto_compaction_end must carry the refusal reason: {end}"
+        );
+
+        // AgentSession can emit the refusal before the provider turn starts;
+        // wait for BOTH phases to settle rather than treating that first event
+        // as proof the whole RPC turn has already finished.
+        let settle_start = Instant::now();
+        loop {
+            let state = get_state(&rpc.in_tx, &rpc.out_rx, &mut rpc.emitted).await;
+            let idle = data_field(&state, "isStreaming").and_then(Value::as_bool) == Some(false)
+                && data_field(&state, "isCompacting").and_then(Value::as_bool) == Some(false);
+            if idle {
+                break;
+            }
+            assert!(
+                settle_start.elapsed() < FOLD_WAIT,
+                "refusal left RPC busy: {state}"
+            );
+            asupersync::time::sleep(asupersync::time::wall_now(), Duration::from_millis(10)).await;
+        }
+        // Exercise the original admission state, not a fresh AgentSession that
+        // could hide a leaked quarantine/compacting flag after refusal.
+        prompt(
+            &rpc.in_tx,
+            &rpc.out_rx,
+            &mut rpc.emitted,
+            "same-live-turn",
+            "same live turn after PI_FOLD_NO_PREFIX",
+        )
+        .await;
+        let captured = serde_json::to_string(&replay.last_capture()).expect("captured request");
+        assert!(captured.contains("same live turn after PI_FOLD_NO_PREFIX"));
+        rpc.shutdown().await;
+        assert!(
+            fold_rows(&session_file).is_empty(),
+            "no fold row may persist on refusal"
+        );
+        assert!(
+            compaction_rows(&session_file).is_empty(),
+            "no compaction row may persist on refusal"
+        );
+
+        // Reopening remains a separate durability check after live continuation.
+        let runtime2 = build_runtime();
+        let handle2 = runtime2.handle();
+        let session2 = open_session(
+            sessions_root.clone(),
+            session_name.to_string(),
+            policy.clone(),
+        )
+        .await;
+        let tools2 = ToolRegistry::new(&[], &project_dir, None);
+        let agent2 = Agent::new(
+            replay.clone() as Arc<dyn Provider>,
+            tools2,
+            AgentConfig::default(),
+        );
+        let session2 = Arc::new(asupersync::sync::Mutex::new(session2));
+        let agent_session2 = AgentSession::new(
+            agent2,
+            session2,
+            true,
+            ResolvedCompactionSettings {
+                enabled: true,
+                context_window_tokens: 1,
+                reserve_tokens: 0,
+                keep_recent_tokens: u32::MAX,
+                ..ResolvedCompactionSettings::default()
+            },
+        );
+        let options2 = build_options(
+            &handle2,
+            harness.temp_path("auth2.json"),
+            policy.clone(),
+            project_dir.clone(),
+            vec![replay_model_entry("fold-replay")],
+        );
+        let mut rpc2 = spawn_rpc_session(&handle2, agent_session2, options2);
+        prompt(
+            &rpc2.in_tx,
+            &rpc2.out_rx,
+            &mut rpc2.emitted,
+            "later-turn",
+            "a later turn",
+        )
+        .await;
+        let state = get_state(&rpc2.in_tx, &rpc2.out_rx, &mut rpc2.emitted).await;
+        assert_eq!(
+            data_field(&state, "isStreaming").and_then(Value::as_bool),
+            Some(false)
+        );
+        rpc2.shutdown().await;
+    });
+}
+
+#[test]
+fn rpc_automatic_fold_repeats_on_the_same_live_instance() {
+    let harness = TestHarness::new("rpc_automatic_fold_repeats_on_the_same_live_instance");
+    let project_dir = harness.temp_path("project");
+    let sessions_root = harness.temp_path("sessions");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    std::fs::create_dir_all(&sessions_root).expect("sessions dir");
+    let session_name = "repeated-auto.jsonl";
+    let session_file = sessions_root.join(session_name);
+    let policy = fold_config(Some(ReductionPolicy::LosslessFold));
+    common::run_async(seed_session(
+        sessions_root.clone(),
+        project_dir.clone(),
+        session_name.to_string(),
+        policy.clone(),
+        "fold-replay".to_string(),
+        1,
+    ));
+    let runtime = build_runtime();
+    let handle = runtime.handle();
+    runtime.block_on(async {
+        let session = open_session(
+            sessions_root.clone(),
+            session_name.to_string(),
+            policy.clone(),
+        )
+        .await;
+        let replay = Arc::new(ProjectionReplayProvider::new("fold-replay", "acknowledged"));
+        let agent = Agent::new(
+            replay.clone() as Arc<dyn Provider>,
+            ToolRegistry::new(&[], &project_dir, None),
+            AgentConfig::default(),
+        );
+        let agent_session = AgentSession::new(
+            agent,
+            Arc::new(asupersync::sync::Mutex::new(session)),
+            true,
+            ResolvedCompactionSettings {
+                enabled: true,
+                context_window_tokens: 1,
+                reserve_tokens: 0,
+                keep_recent_tokens: 1,
+                ..ResolvedCompactionSettings::default()
+            },
+        );
+        let options = build_options(
+            &handle,
+            harness.temp_path("auth.json"),
+            policy.clone(),
+            project_dir.clone(),
+            vec![replay_model_entry("fold-replay")],
+        );
+        let mut rpc = spawn_rpc_session(&handle, agent_session, options);
+        for depth in 1..=2 {
+            let response = request(
+                &rpc.in_tx,
+                &rpc.out_rx,
+                &mut rpc.emitted,
+                json!({"id": format!("turn-{depth}"), "type": "prompt",
+                    "message": format!("new turn {depth} {}", filler_words(100))}),
+                "prompt",
+                "repeated automatic fold",
+            )
+            .await;
+            assert_ok(&response, "prompt");
+            let started = Instant::now();
+            loop {
+                let completed = rpc
+                    .emitted
+                    .iter()
+                    .map(|line| parse_frame(line))
+                    .any(|frame| {
+                        frame["type"] == "auto_compaction_end"
+                            && frame["result"]["operation"] == "fold"
+                            && frame["result"]["depth"] == depth
+                    });
+                if completed {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < FOLD_WAIT,
+                    "no automatic fold at depth {depth}"
+                );
+                request(
+                    &rpc.in_tx,
+                    &rpc.out_rx,
+                    &mut rpc.emitted,
+                    json!({"id": "auto-state", "type": "get_state"}),
+                    "get_state",
+                    "wait for durable fold",
+                )
+                .await;
+                asupersync::time::sleep(asupersync::time::wall_now(), Duration::from_millis(10))
+                    .await;
+            }
+        }
+        let frames = rpc.emitted.clone();
+        rpc.shutdown().await;
+        assert_eq!(fold_rows(&session_file).len(), 2);
+        assert!(compaction_rows(&session_file).is_empty());
+        for row in fold_rows(&session_file) {
+            let digest = row["archive"]["sha256"].as_str().expect("digest");
+            let encoded = row["archive"]["encoded"].as_str().expect("archive");
+            assert_no_archive_leak(&frames, digest, encoded);
+        }
+        let reopened = open_session(sessions_root, session_name.to_string(), policy).await;
+        assert_eq!(reopened.fold_replay_failure(), None);
+    });
 }

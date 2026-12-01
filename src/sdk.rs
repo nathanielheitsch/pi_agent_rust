@@ -724,6 +724,135 @@ impl SessionEditSnapshot {
     }
 }
 
+/// Preserve each surface's empty-span behavior without inspecting error strings.
+pub(crate) enum CheckpointRewindResult {
+    Rewound(crate::checkpoint::RewindOutcome),
+    AtCheckpoint { name: String },
+}
+
+/// Borrow the existing session; runtime, MCP and recovery ownership stay with
+/// its caller. No Session or Session-action lock spans the provider callback.
+pub(crate) async fn rewind_checkpoint_context(
+    session: &mut AgentSession,
+    name: Option<&str>,
+) -> Result<CheckpointRewindResult> {
+    let cx = crate::agent_cx::AgentCx::for_current_or_request();
+    let admission = session.provider_admission_gate();
+    let _provider_authority = admission.acquire_transition_authority(cx.cx()).await?;
+    let session_actions = session.session_action_admission_gate();
+    let store = Arc::clone(&session.session);
+    let (snapshot, mut candidate, checkpoint, span) = {
+        let _session_action_permit = session_actions.acquire(cx.cx()).await?;
+        let guard = asupersync::sync::OwnedMutexGuard::lock(Arc::clone(&store), cx.cx())
+            .await
+            .map_err(|e| Error::session(e.to_string()))?;
+        let snapshot = SessionEditSnapshot::capture(&guard)?;
+        let mut candidate = guard.clone();
+        candidate.ensure_full_v2_hydration_before_save()?;
+        let checkpoint = crate::checkpoint::find_checkpoint(&candidate, name).ok_or_else(|| {
+            Error::session(name.map_or_else(
+                || String::from("No checkpoints yet — mark one with /checkpoint"),
+                |name| format!("No checkpoint named '{name}'"),
+            ))
+        })?;
+        let (messages, boundary) = checkpoint.entry_id.as_deref()
+            .and_then(|id| candidate.context_for_checkpoint(id))
+            .ok_or_else(|| Error::session(format!(
+                "Checkpoint '{}' is no longer in the active context after compaction or rewind; restore its branch or mark a new checkpoint",
+                checkpoint.name
+            )))?;
+        let span = messages[boundary..].to_vec();
+        (snapshot, candidate, checkpoint, span)
+    };
+    if span.is_empty() {
+        return Ok(CheckpointRewindResult::AtCheckpoint {
+            name: checkpoint.name,
+        });
+    }
+    let settings = crate::compaction::ResolvedCompactionSettings {
+        enabled: true,
+        ..Default::default()
+    };
+    let privacy = session.agent.compaction_privacy();
+    let summary = crate::checkpoint::summarize_span(
+        &span,
+        session.agent.provider(),
+        session.agent.stream_options(),
+        &settings,
+        &privacy,
+    )
+    .await?;
+    let outcome = crate::checkpoint::RewindOutcome {
+        schema: crate::checkpoint::CHECKPOINT_SCHEMA.to_string(),
+        checkpoint: checkpoint.name,
+        checkpoint_entry_id: checkpoint.entry_id,
+        collapsed_messages: span.len(),
+        summary_tokens_estimate: (summary.len() / 4) as u64,
+        summary,
+        tree_preserved: true,
+    };
+    candidate.append_custom_entry("rewind".to_string(), Some(serde_json::to_value(&outcome)?));
+    let _session_action_permit = session_actions.acquire(cx.cx()).await?;
+    let mut guard = asupersync::sync::OwnedMutexGuard::lock(store, cx.cx())
+        .await
+        .map_err(|e| Error::session(e.to_string()))?;
+    admission.ensure_allowed()?;
+    if SessionEditSnapshot::capture(&guard)? != snapshot {
+        return Err(Error::session(
+            "Session changed while the rewind summary was running; the result was not applied",
+        ));
+    }
+    install_context_candidate(
+        session,
+        &mut guard,
+        candidate,
+        true,
+        &admission,
+        "checkpoint rewind",
+    )
+    .await?;
+    Ok(CheckpointRewindResult::Rewound(outcome))
+}
+
+/// Caller owns provider authority, Session actions and the live store lock.
+/// Persist privately, then install the accepted candidate's actual projection.
+pub(crate) async fn install_context_candidate(
+    session: &mut AgentSession,
+    live: &mut Session,
+    mut candidate: Session,
+    replace_context: bool,
+    admission: &crate::agent::ProviderAdmissionGate,
+    operation: &str,
+) -> Result<()> {
+    admission.ensure_allowed()?;
+    let save_enabled = session.save_enabled();
+    if save_enabled {
+        admission.block(format!(
+            "SDK {operation} persistence was interrupted before live installation completed"
+        ));
+        if let Err(first_error) = candidate.save().await
+            && let Err(retry_error) = candidate.save().await
+        {
+            let reason = format!(
+                "SDK {operation} persistence remained indeterminate after an idempotent retry: first failure: {first_error}; retry failure: {retry_error}"
+            );
+            admission.block(reason.clone());
+            return Err(Error::session_persistence(reason));
+        }
+    }
+    // Save reconciles IDs, navigation and the persisted header.
+    let messages = replace_context.then(|| candidate.to_messages_for_current_path());
+    *live = candidate;
+    if let Some(messages) = messages {
+        session.invalidate_background_compaction();
+        session.agent.replace_messages(messages);
+    }
+    if save_enabled {
+        admission.clear();
+    }
+    Ok(())
+}
+
 /// Snapshot of the current agent session state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSessionState {
@@ -2797,8 +2926,15 @@ impl AgentSessionHandle {
         candidate.ensure_full_v2_hydration_before_save()?;
         let messages = candidate.to_messages_for_current_path();
         let checkpoint = crate::checkpoint::mark_checkpoint(&mut candidate, name, note, &messages);
-        self.install_context_candidate(&mut guard, candidate, false, &admission, "checkpoint")
-            .await?;
+        install_context_candidate(
+            &mut self.session,
+            &mut guard,
+            candidate,
+            false,
+            &admission,
+            "checkpoint",
+        )
+        .await?;
         Ok(checkpoint)
     }
 
@@ -2812,133 +2948,7 @@ impl AgentSessionHandle {
         &mut self,
         name: Option<&str>,
     ) -> Result<crate::checkpoint::RewindOutcome> {
-        let cx = crate::agent_cx::AgentCx::for_current_or_request();
-        let admission = self.session.provider_admission_gate();
-        // Match compaction's provider-permit contract. Do not hold Session or
-        // Session-action authority across provider callbacks: extensions may
-        // read or mutate that store while producing the summary.
-        let _provider_authority = admission.acquire_transition_authority(cx.cx()).await?;
-        let session_actions = self.session.session_action_admission_gate();
-        let store = self.session_store();
-        let (snapshot, mut candidate, checkpoint, span) = {
-            let _session_action_permit = session_actions.acquire(cx.cx()).await?;
-            let guard = asupersync::sync::OwnedMutexGuard::lock(Arc::clone(&store), cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
-            let snapshot = SessionEditSnapshot::capture(&guard)?;
-            let mut candidate = guard.clone();
-            candidate.ensure_full_v2_hydration_before_save()?;
-            let checkpoint =
-                crate::checkpoint::find_checkpoint(&candidate, name).ok_or_else(|| {
-                    Error::session(name.map_or_else(
-                        || String::from("No checkpoints yet — mark one with /checkpoint"),
-                        |name| format!("No checkpoint named '{name}'"),
-                    ))
-                })?;
-            let (messages, boundary) = checkpoint
-                .entry_id
-                .as_deref()
-                .and_then(|id| candidate.context_for_checkpoint(id))
-                .ok_or_else(|| {
-                    Error::session(format!(
-                        "Checkpoint '{}' is no longer in the active context after compaction or rewind; restore its branch or mark a new checkpoint",
-                        checkpoint.name
-                    ))
-                })?;
-            let span = messages[boundary..].to_vec();
-            (snapshot, candidate, checkpoint, span)
-        };
-        let agent = &self.session.agent;
-        if span.is_empty() {
-            return Err(Error::session(format!(
-                "Nothing to rewind — the active context is already at '{}'.",
-                checkpoint.name
-            )));
-        }
-        let privacy = agent.compaction_privacy();
-        let settings = crate::compaction::ResolvedCompactionSettings {
-            enabled: true,
-            ..Default::default()
-        };
-        let summary = crate::checkpoint::summarize_span(
-            &span,
-            agent.provider(),
-            agent.stream_options(),
-            &settings,
-            &privacy,
-        )
-        .await?;
-        let outcome = crate::checkpoint::RewindOutcome {
-            schema: crate::checkpoint::CHECKPOINT_SCHEMA.to_string(),
-            checkpoint: checkpoint.name,
-            checkpoint_entry_id: checkpoint.entry_id,
-            collapsed_messages: span.len(),
-            summary_tokens_estimate: (summary.len() / 4) as u64,
-            summary,
-            tree_preserved: true,
-        };
-        candidate.append_custom_entry("rewind".to_string(), Some(serde_json::to_value(&outcome)?));
-        let _session_action_permit = session_actions.acquire(cx.cx()).await?;
-        let mut guard = asupersync::sync::OwnedMutexGuard::lock(store, cx.cx())
-            .await
-            .map_err(|e| Error::session(e.to_string()))?;
-        admission.ensure_allowed()?;
-        if SessionEditSnapshot::capture(&guard)? != snapshot {
-            return Err(Error::session(
-                "Session changed while the rewind summary was running; the result was not applied",
-            ));
-        }
-        self.install_context_candidate(
-            &mut guard,
-            candidate,
-            true,
-            &admission,
-            "checkpoint rewind",
-        )
-        .await?;
-        Ok(outcome)
-    }
-
-    /// The caller owns provider and Session-action authority plus the live
-    /// Session lock. Persist a private candidate, then install its context
-    /// without another await. An interrupted or failed save keeps admission
-    /// quarantined even though the original live view remains intact.
-    async fn install_context_candidate(
-        &mut self,
-        live: &mut Session,
-        mut candidate: Session,
-        replace_context: bool,
-        admission: &crate::agent::ProviderAdmissionGate,
-        operation: &str,
-    ) -> Result<()> {
-        admission.ensure_allowed()?;
-        let save_enabled = self.session.save_enabled();
-        if save_enabled {
-            admission.block(format!(
-                "SDK {operation} persistence was interrupted before live installation completed"
-            ));
-            if let Err(first_error) = candidate.save().await
-                && let Err(retry_error) = candidate.save().await
-            {
-                let reason = format!(
-                    "SDK {operation} persistence remained indeterminate after an idempotent retry: first failure: {first_error}; retry failure: {retry_error}"
-                );
-                admission.block(reason.clone());
-                return Err(Error::session_persistence(reason));
-            }
-        }
-        // Save reconciles IDs, navigation and the persisted header. Project
-        // from the accepted candidate, not the view prepared before that I/O.
-        let messages = replace_context.then(|| candidate.to_messages_for_current_path());
-        *live = candidate;
-        if let Some(messages) = messages {
-            self.session.invalidate_background_compaction();
-            self.session.agent.replace_messages(messages);
-        }
-        if save_enabled {
-            admission.clear();
-        }
-        Ok(())
+        crate::checkpoint::apply_rewind_to_active(&mut self.session, name).await
     }
 
     /// OMP `/retry`: move the session leaf to the parent of the last
@@ -2995,8 +3005,15 @@ impl AgentSessionHandle {
         let mut candidate = guard.clone();
         crate::checkpoint::apply_retry_content_plan(&mut candidate, &plan)
             .map_err(|error| Error::session(error.to_string()))?;
-        self.install_context_candidate(&mut guard, candidate, true, &admission, "retry rewind")
-            .await?;
+        install_context_candidate(
+            &mut self.session,
+            &mut guard,
+            candidate,
+            true,
+            &admission,
+            "retry rewind",
+        )
+        .await?;
         Ok(plan.content)
     }
 
@@ -3022,8 +3039,15 @@ impl AgentSessionHandle {
         candidate.ensure_full_v2_hydration_before_save()?;
         let prepared = crate::checkpoint::rewind_to_user_entry(&mut candidate, entry_id)
             .ok_or_else(|| Error::session(format!("No user message {entry_id} on this branch")))?;
-        self.install_context_candidate(&mut guard, candidate, true, &admission, "branch rewind")
-            .await?;
+        install_context_candidate(
+            &mut self.session,
+            &mut guard,
+            candidate,
+            true,
+            &admission,
+            "branch rewind",
+        )
+        .await?;
         Ok(prepared)
     }
 
@@ -3084,7 +3108,8 @@ impl AgentSessionHandle {
             roots.push(canonical.clone());
         }
         candidate.set_additional_roots(&roots);
-        self.install_context_candidate(
+        install_context_candidate(
+            &mut self.session,
             &mut guard,
             candidate,
             false,
@@ -3154,7 +3179,8 @@ impl AgentSessionHandle {
         // restore access, including through a later flush of the live Session.
         guard.set_additional_roots(&roots);
         candidate.set_additional_roots(&roots);
-        self.install_context_candidate(
+        install_context_candidate(
+            &mut self.session,
             &mut guard,
             candidate,
             false,

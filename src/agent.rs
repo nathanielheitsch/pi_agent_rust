@@ -17429,6 +17429,21 @@ impl AgentSession {
         Ok(session.uses_lossless_folding())
     }
 
+    /// Whether a lossless fold is standing in for real context on the current
+    /// path right now. Lossy reduction must never run over an active fold,
+    /// whatever the configured policy says: a compaction row appended after a
+    /// fold row truncates the rebuild walk past the archive, so the fold stops
+    /// replaying and its `/unfold` can no longer restore what it holds.
+    pub(crate) async fn has_active_fold(&self) -> Result<bool> {
+        let cx = crate::agent_cx::AgentCx::for_current_or_request();
+        let session = self
+            .session
+            .lock(cx.cx())
+            .await
+            .map_err(|error| Error::session(error.to_string()))?;
+        Ok(session.has_active_fold())
+    }
+
     /// Shared fold/unfold persistence-install transaction. Public results and
     /// lifecycle events contain only status and boundaries, never archives.
     pub(crate) async fn reduce_lossless_context(
@@ -17458,6 +17473,9 @@ impl AgentSession {
         // the durable file) untouched and the provider admission unblocked: the
         // block below is only ever taken once a reduction actually exists.
         let status = status?;
+        // Appending even a valid overlay can cross the aggregate validation cap.
+        // Refuse before projection, quarantine, persistence, or live installation.
+        candidate.validate_staged_fold_projection()?;
         let messages = candidate.try_to_messages_for_current_path()?;
         if require_reduction
             && compaction::estimate_model_context_tokens(&messages)
@@ -17626,6 +17644,11 @@ impl AgentSession {
                 self.compact_synchronous(on_event, false, None, true)
                     .await?;
             }
+            return Ok(());
+        }
+        // Only the remaining background path is lossy. Existing folds may nest
+        // under the lossless policy, but must survive a policy-off resume.
+        if self.has_active_fold().await? {
             return Ok(());
         }
 
@@ -18082,6 +18105,19 @@ impl AgentSession {
             from_hook,
         );
 
+        // Validate the STAGED graph, after the row exists and before anything is
+        // saved or installed: a cut that resumes after a fold row omits the
+        // archive from the rebuild walk entirely, so the candidate would load as
+        // a session whose projection cannot replay its own fold.
+        if crate::session::context_fold::compaction_cut_skips_a_fold(
+            &candidate.entries_for_current_path(),
+        ) {
+            return Err(Error::session(
+                "PI_FOLD_LOSSY_CONFLICT: the compaction cut resumes after an active lossless fold and would omit its archive",
+            ));
+        }
+        candidate.validate_staged_fold_projection()?;
+
         // Count the context actually sent next, not the archived tree entries
         // or pre-compaction usage. Refuse a no-progress overflow recovery
         // before writing or installing its candidate.
@@ -18226,6 +18262,35 @@ impl AgentSession {
             return Err(Error::Aborted);
         }
         let overflow = overflow_abort.is_some();
+        // A lossless fold holds context a lossy summarizer cannot account for,
+        // so no lossy reduction runs over an active fold under ANY policy: a
+        // compaction row appended after a fold row truncates the rebuild walk
+        // past the archive, which would silently destroy the fold's exact replay
+        // and its `/unfold`. Checked before the policy routing below so a
+        // policy-off resume of a folded v4 session is covered too.
+        if self.has_active_fold().await? && !self.fold_capability().await? {
+            let reason = Error::session(
+                "PI_FOLD_LOSSY_CONFLICT: an active lossless fold holds the context; lossy compaction would break its exact replay. Unfold it first (/unfold)",
+            );
+            if automatic {
+                // The fold is still usable and the turn stays usable: this is a
+                // recorded no-op, never a silent lossy summary.
+                on_event(AgentEvent::AutoCompactionEnd {
+                    result: None,
+                    aborted: false,
+                    will_retry: false,
+                    error_message: Some(format!("{reason}; no reduction applied")),
+                });
+                return Ok(false);
+            }
+            on_event(AgentEvent::AutoCompactionEnd {
+                result: None,
+                aborted: false,
+                will_retry: false,
+                error_message: Some(reason.to_string()),
+            });
+            return Err(reason);
+        }
         // A session that selected the lossless policy but cannot honor it (a
         // resumed v3 file is never upgraded) refuses an EXPLICIT reduction with
         // the reason instead of quietly running the lossy summarizer the user
@@ -19247,20 +19312,31 @@ impl AgentSession {
         .await
     }
 
+    /// Prepare a durable sibling retry without silently abandoning fold authority.
     pub async fn revert_last_user_message(&mut self) -> Result<bool> {
         let cx = crate::agent_cx::AgentCx::for_request();
-        let mut session = self
-            .session
-            .lock(cx.cx())
+        let admission = self.provider_admission_gate();
+        let _provider_authority = admission.acquire_transition_authority(cx.cx()).await?;
+        let actions = self.session_action_admission_gate();
+        let _action_permit = actions.acquire(cx.cx()).await?;
+        let mut live = OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
             .await
             .map_err(|e| Error::session(e.to_string()))?;
-
-        let reverted = session.revert_last_user_message();
-        if reverted {
-            let messages = session.to_messages_for_current_path();
-            self.agent.replace_messages(messages);
+        let mut candidate = live.clone();
+        candidate.ensure_full_v2_hydration_before_save()?;
+        if !candidate.revert_last_user_message()? {
+            return Ok(false);
         }
-        Ok(reverted)
+        crate::sdk::install_context_candidate(
+            self,
+            &mut live,
+            candidate,
+            true,
+            &admission,
+            "retry rewind",
+        )
+        .await?;
+        Ok(true)
     }
 
     /// Revert only the incomplete trailing assistant output of a failed request
@@ -21279,6 +21355,240 @@ mod fold_gate_tests {
             let (folds, compactions) = fold_state(&session_ref).await;
             assert_eq!(folds, 0);
             assert_eq!(compactions, 0, "no lossy fallback on the explicit path");
+        });
+    }
+
+    #[test]
+    fn automatic_fold_repeats_on_the_same_live_agent() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let session = policy_session(Some(FOLD_SESSION_VERSION), 3);
+            let mut agent_session = agent_session(session, settings(200));
+            let (on_event, _) = capture();
+            agent_session
+                .maybe_compact(Arc::clone(&on_event))
+                .await
+                .expect("first automatic fold");
+            assert_eq!(fold_state(&agent_session.session).await, (1, 0));
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let restored = {
+                let mut session = agent_session.session.lock(cx.cx()).await.expect("lock");
+                for index in 3..5 {
+                    session.append_message(SessionMessage::User {
+                        content: UserContent::Text(format!(
+                            "turn {index} {}",
+                            "context filler ".repeat(60)
+                        )),
+                        timestamp: Some(0),
+                    });
+                }
+                session
+                    .entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        SessionEntry::Message(entry) => {
+                            crate::session::session_message_to_model(&entry.message)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            agent_session
+                .maybe_compact(on_event)
+                .await
+                .expect("second automatic fold");
+            assert_eq!(fold_state(&agent_session.session).await, (2, 0));
+            let mut session = agent_session.session.lock(cx.cx()).await.expect("lock");
+            session
+                .validate_staged_fold_projection()
+                .expect("valid nested folds");
+            let newest = session.newest_active_fold_id().expect("nested fold");
+            let status = session.unfold_latest(&newest).expect("unfold newest");
+            assert_eq!(status["depth"], 2);
+            let oldest = session.newest_active_fold_id().expect("oldest fold");
+            session.unfold_latest(&oldest).expect("unfold oldest");
+            assert_eq!(
+                serde_json::to_value(session.try_to_messages_for_current_path().expect("project"))
+                    .expect("serialize"),
+                serde_json::to_value(restored).expect("serialize"),
+            );
+        });
+    }
+
+    #[test]
+    fn fold_append_crossing_validation_budget_is_not_saved_or_installed() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let temp = tempfile::TempDir::new().expect("tempdir");
+            let path = temp.path().join("near-validation-cap.jsonl");
+            let mut session = policy_session(Some(FOLD_SESSION_VERSION), 3);
+            let privacy = compaction::CompactionPrivacy::from_settings(None);
+            session.fold_oldest(1, &privacy).expect("initial fold");
+            for index in 0..256 {
+                session.append_message(SessionMessage::User {
+                    content: UserContent::Text(format!("shared suffix {index}")),
+                    timestamp: Some(0),
+                });
+            }
+            let fork = session.leaf_id().expect("fork").to_string();
+            for index in 0..318 {
+                assert!(session.navigate_to(&fork));
+                session.append_message(SessionMessage::User {
+                    content: UserContent::Text(format!("terminal {index}")),
+                    timestamp: Some(0),
+                });
+            }
+            session
+                .validate_staged_fold_projection()
+                .expect("baseline below cap");
+            session.path = Some(path.clone());
+            session.save().await.expect("save valid baseline");
+            let disk_before = std::fs::read(&path).expect("baseline bytes");
+            let graph_before = serde_json::to_vec(&session.entries).expect("baseline graph");
+            let active_before = session.newest_active_fold_id();
+            let mut candidate = session.clone();
+            candidate
+                .fold_oldest(1, &privacy)
+                .expect("append passes original precheck");
+            candidate
+                .try_to_messages_for_current_path()
+                .expect("current projection is valid");
+            let error = candidate
+                .validate_staged_fold_projection()
+                .expect_err("new row crosses cap");
+            assert!(error.to_string().contains("PI_FOLD_LIMIT"), "{error}");
+
+            let mut agent_session = agent_session(session, settings(200));
+            agent_session.save_enabled = true;
+            let error = agent_session
+                .compact_now(|_| {})
+                .await
+                .expect_err("post-append refusal must precede save/install");
+            assert!(error.to_string().contains("PI_FOLD_LIMIT"), "{error}");
+            agent_session
+                .ensure_provider_reentry_allowed()
+                .expect("refusal never quarantines");
+            assert!(
+                std::fs::read(&path).expect("read after refusal") == disk_before,
+                "file changed"
+            );
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let live = agent_session.session.lock(cx.cx()).await.expect("lock");
+            assert!(
+                serde_json::to_vec(&live.entries).expect("live graph") == graph_before,
+                "refused candidate was installed"
+            );
+            assert_eq!(live.newest_active_fold_id(), active_before);
+            drop(live);
+            let reopened = Session::open(path.to_string_lossy().as_ref())
+                .await
+                .expect("reopen baseline");
+            assert!(serde_json::to_vec(&reopened.entries).expect("reopened graph") == graph_before);
+        });
+    }
+
+    /// A folded v4 session resumed with the reduction policy UNSET: the fold is
+    /// a property of the file, so the loader replays it and an explicit lossy
+    /// reduction over it must be refused rather than silently truncating the
+    /// archive out of the projection.
+    fn policy_off_folded_session() -> Session {
+        let mut session = Session::in_memory();
+        session.header.version = Some(FOLD_SESSION_VERSION);
+        for index in 0..3 {
+            session.append_message(SessionMessage::User {
+                content: UserContent::Text(format!(
+                    "turn {index} {}",
+                    "context filler ".repeat(60)
+                )),
+                timestamp: Some(0),
+            });
+        }
+        session
+            .fold_oldest(1, &compaction::CompactionPrivacy::from_settings(None))
+            .expect("fold before the policy is dropped");
+        session.configure_fold_policy(&crate::config::Config::default(), false);
+        assert!(!session.fold_capability(), "the policy is genuinely unset");
+        assert!(session.has_active_fold(), "the fold survives the resume");
+        session
+    }
+
+    /// bd-ypckp: an explicit lossy reduction over an active fold is refused with
+    /// the policy unset, and nothing is written.
+    #[test]
+    fn explicit_lossy_compaction_over_an_active_fold_is_refused_with_policy_unset() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let temp = tempfile::TempDir::new().expect("tempdir");
+            let path = temp.path().join("policy-off.jsonl");
+            let mut session = policy_off_folded_session();
+            session.path = Some(path.clone());
+            session.save().await.expect("persist active fold");
+            let before = std::fs::read(&path).expect("baseline file");
+            let mut agent_session = agent_session(session, settings(200));
+            agent_session.save_enabled = true;
+            let session_ref = Arc::clone(&agent_session.session);
+            let error = agent_session
+                .compact_now(|_| {})
+                .await
+                .expect_err("lossy reduction must not run over an active fold");
+            assert!(
+                error.to_string().contains("PI_FOLD_LOSSY_CONFLICT"),
+                "got: {error}"
+            );
+            let (folds, compactions) = fold_state(&session_ref).await;
+            assert_eq!(folds, 1, "the active fold survives the refusal");
+            assert_eq!(compactions, 0, "no compaction row is written");
+            assert_eq!(std::fs::read(&path).expect("after refusal"), before);
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let guard = session_ref.lock(cx.cx()).await.expect("lock session");
+            assert!(
+                guard.newest_active_fold_id().is_some(),
+                "/unfold stays available after the refusal"
+            );
+        });
+    }
+
+    /// The same conflict on the automatic path is a silent no-op: the fold and
+    /// the turn both stay usable.
+    #[test]
+    fn automatic_reduction_is_a_no_op_over_an_active_fold_with_policy_unset() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let session = policy_off_folded_session();
+            let mut agent_session = done_agent_session(session);
+            let session_ref = Arc::clone(&agent_session.session);
+            let (on_event, _events) = capture();
+            agent_session
+                .maybe_compact(on_event)
+                .await
+                .expect("a fold conflict must not fail the automatic path");
+            let (folds, compactions) = fold_state(&session_ref).await;
+            assert_eq!(folds, 1, "the archive stays in place");
+            assert_eq!(compactions, 0, "no lossy summary is written");
+            agent_session
+                .run_text("later live turn remains usable".to_string(), |_| {})
+                .await
+                .expect("same live instance remains usable");
+            assert_eq!(fold_state(&session_ref).await, (1, 0));
+            let fold_id = {
+                let cx = crate::agent_cx::AgentCx::for_request();
+                let session = session_ref.lock(cx.cx()).await.expect("lock");
+                session
+                    .newest_active_fold_id()
+                    .expect("archive still active")
+            };
+            agent_session
+                .unfold_now(&fold_id)
+                .await
+                .expect("restore archive");
         });
     }
 

@@ -4499,7 +4499,7 @@ impl Session {
         let mut diagnostics = SessionOpenDiagnostics::default();
         let mut entries = Vec::with_capacity(frames.len());
         for frame in &frames {
-            context_fold::preflight(header.version, frame.payload.get())?;
+            context_fold::admit_fold_entry(header.version, frame.payload.get())?;
             match session_store_v2::frame_to_session_entry_with_source(frame, jsonl_source) {
                 Ok(entry) => entries.push(entry),
                 Err(error) if attachments::is_attachment_error(&error) => return Err(error),
@@ -4546,36 +4546,37 @@ impl Session {
             resolve_loaded_leaf_id(&header, natural_leaf_id.clone(), &finalized.entry_index);
         let source_integrity_failed = !diagnostics.skipped_entries.is_empty()
             || !diagnostics.orphaned_parent_links.is_empty();
-        Ok((
-            Self {
-                header,
-                entries,
-                path: None,
-                leaf_id: leaf_id.clone(),
-                session_dir: None,
-                store_kind: SessionStoreKind::Jsonl,
-                entry_ids: finalized.entry_ids,
-                is_linear: finalized.is_linear && leaf_id.eq(&natural_leaf_id),
-                entry_index: finalized.entry_index,
-                cached_message_count: finalized
-                    .message_count
-                    .saturating_add(v2_message_count_offset),
-                cached_name: finalized.name,
-                autosave_queue: AutosaveQueue::new(),
-                autosave_durability: AutosaveDurabilityMode::from_env(),
-                persisted_entry_count: Arc::new(AtomicUsize::new(entry_count)),
-                source_integrity_failed,
-                header_dirty: normalized_header_dirty,
-                appends_since_checkpoint: 0,
-                v2_sidecar_root: None,
-                v2_partial_hydration: !matches!(mode, V2OpenMode::Full),
-                v2_resume_mode: Some(mode),
-                v2_sidecar_stale: false,
-                v2_message_count_offset,
-                lossless_fold_policy: false,
-            },
-            diagnostics,
-        ))
+        let session = Self {
+            header,
+            entries,
+            path: None,
+            leaf_id: leaf_id.clone(),
+            session_dir: None,
+            store_kind: SessionStoreKind::Jsonl,
+            entry_ids: finalized.entry_ids,
+            is_linear: finalized.is_linear && leaf_id.eq(&natural_leaf_id),
+            entry_index: finalized.entry_index,
+            cached_message_count: finalized
+                .message_count
+                .saturating_add(v2_message_count_offset),
+            cached_name: finalized.name,
+            autosave_queue: AutosaveQueue::new(),
+            autosave_durability: AutosaveDurabilityMode::from_env(),
+            persisted_entry_count: Arc::new(AtomicUsize::new(entry_count)),
+            source_integrity_failed,
+            header_dirty: normalized_header_dirty,
+            appends_since_checkpoint: 0,
+            v2_sidecar_root: None,
+            v2_partial_hydration: !matches!(mode, V2OpenMode::Full),
+            v2_resume_mode: Some(mode),
+            v2_sidecar_stale: false,
+            v2_message_count_offset,
+            lossless_fold_policy: false,
+        };
+        // Admitted graphs must also project: validation sees a fold's ancestors,
+        // not a reduction appended after the fold row.
+        context_fold::reject_unprojectable_fold_graph(&session)?;
+        Ok((session, diagnostics))
     }
 
     /// Open using the V2 sidecar store (async wrapper around blocking read).
@@ -4620,7 +4621,7 @@ impl Session {
         let leaf_id =
             resolve_loaded_leaf_id(&header, natural_leaf_id.clone(), &finalized.entry_index);
 
-        Ok(Self {
+        let session = Self {
             header,
             entries,
             path: Some(path.to_path_buf()),
@@ -4644,7 +4645,11 @@ impl Session {
             v2_resume_mode: None,
             v2_sidecar_stale: false,
             v2_message_count_offset: 0,
-        })
+        };
+        // Admitted graphs must also project: validation sees a fold's ancestors,
+        // not a reduction appended after the fold row.
+        context_fold::reject_unprojectable_fold_graph(&session)?;
+        Ok(session)
     }
 
     /// Continue the most recent session, or start a new one when there is
@@ -6297,39 +6302,17 @@ impl Session {
         self.sync_navigation_state_to_header();
     }
 
-    /// Revert the last user message on the current path, effectively abandoning it.
-    /// This is used during API retries to prevent duplicating the user prompt in the session history.
-    pub fn revert_last_user_message(&mut self) -> bool {
-        let mut current_id = self.leaf_id.clone();
-        let mut reverted_any = false;
-
-        while let Some(id) = current_id {
-            if let Some(entry) = self.get_entry(&id) {
-                let parent_id = entry.base().parent_id.clone();
-                let is_user = if let SessionEntry::Message(msg_entry) = entry {
-                    matches!(msg_entry.message, SessionMessage::User { .. })
-                } else {
-                    false
-                };
-
-                self.leaf_id.clone_from(&parent_id);
-                self.is_linear = false;
-                reverted_any = true;
-
-                if is_user {
-                    // We found and reverted the user message, we can stop walking back.
-                    break;
-                }
-
-                current_id = parent_id;
-            } else {
-                break;
-            }
-        }
-        if reverted_any {
-            self.sync_navigation_state_to_header();
-        }
-        reverted_any
+    /// Abandon the last projected authored user turn for a sibling retry.
+    /// Refuses before navigation if that would discard an active fold; native
+    /// summaries and missing provenance are barriers, not older input.
+    /// Does not persist. Explicit branch navigation remains available separately.
+    pub fn revert_last_user_message(&mut self) -> Result<bool> {
+        let Some(plan) = crate::checkpoint::plan_retry_content(self) else {
+            return Ok(false);
+        };
+        crate::checkpoint::apply_retry_content_plan(self, &plan)
+            .map_err(|error| Error::session(error.to_string()))?;
+        Ok(true)
     }
 
     /// Revert only the *incomplete* trailing assistant output of a failed
@@ -6523,6 +6506,9 @@ impl Session {
         checkpoint_entry_id: &str,
     ) -> Option<(Vec<Message>, usize)> {
         let rebuild = self.rebuild_current_path();
+        if rebuild.replay_failure.is_some() {
+            return None;
+        }
         let boundary = *rebuild.checkpoint_positions.get(checkpoint_entry_id)?;
         Some((
             rebuild
@@ -6532,6 +6518,34 @@ impl Session {
                 .collect(),
             boundary,
         ))
+    }
+
+    /// Retry may abandon a newer turn, but must not implicitly unfold by
+    /// navigating behind any archive currently active on this branch.
+    pub(crate) fn ensure_retry_preserves_active_fold(&self, user_entry_id: &str) -> Result<()> {
+        let path = self.entries_for_current_path();
+        let mut active = Vec::new();
+        for (index, entry) in path.iter().enumerate() {
+            if let SessionEntry::ContextFold(fold) = entry {
+                match fold.operation {
+                    FoldOperation::Fold => active.push(index),
+                    FoldOperation::Unfold => {
+                        active.pop();
+                    }
+                }
+            }
+        }
+        if let Some(fold_index) = active.last()
+            && path
+                .iter()
+                .position(|entry| entry.base_id().map(String::as_str) == Some(user_entry_id))
+                .is_none_or(|user_index| user_index <= *fold_index)
+        {
+            return Err(Error::session(
+                "PI_FOLD_CONTEXT: retry would drop an active context fold; unfold first or retry a newer turn",
+            ));
+        }
+        Ok(())
     }
 
     fn rebuild_current_path(&self) -> PathRebuildState {
@@ -8312,7 +8326,7 @@ fn open_jsonl_blocking_with_entry_limit(
                                 let mut ok = Vec::with_capacity(chunk.len());
                                 let mut skip = Vec::new();
                                 for (line_num, line) in chunk {
-                                    context_fold::preflight(session_version, line)?;
+                                    context_fold::admit_fold_entry(session_version, line)?;
                                     match attachments::decode_entry(Some(path), line) {
                                         Ok(entry) => ok.push(entry),
                                         Err(Error::Json(e)) => {
@@ -8357,7 +8371,7 @@ fn open_jsonl_blocking_with_entry_limit(
         } else {
             // Sequential path
             for (line_num, line) in &line_batch {
-                context_fold::preflight(session_version, line)?;
+                context_fold::admit_fold_entry(session_version, line)?;
                 match attachments::decode_entry(Some(path), line) {
                     Ok(entry) => entries.push(entry),
                     Err(Error::Json(e)) => {
@@ -8398,34 +8412,35 @@ fn open_jsonl_blocking_with_entry_limit(
     let source_integrity_failed =
         !diagnostics.skipped_entries.is_empty() || !diagnostics.orphaned_parent_links.is_empty();
 
-    Ok((
-        Session {
-            header,
-            entries,
-            path: Some(path_buf),
-            leaf_id: leaf_id.clone(),
-            session_dir: None,
-            store_kind: SessionStoreKind::Jsonl,
-            lossless_fold_policy: false,
-            entry_ids: finalized.entry_ids,
-            is_linear: finalized.is_linear && leaf_id.eq(&natural_leaf_id),
-            entry_index: finalized.entry_index,
-            cached_message_count: finalized.message_count,
-            cached_name: finalized.name,
-            autosave_queue: AutosaveQueue::new(),
-            autosave_durability: AutosaveDurabilityMode::from_env(),
-            persisted_entry_count: Arc::new(AtomicUsize::new(entry_count)),
-            source_integrity_failed,
-            header_dirty: normalized_header_dirty,
-            appends_since_checkpoint: 0,
-            v2_sidecar_root: None,
-            v2_partial_hydration: false,
-            v2_resume_mode: None,
-            v2_sidecar_stale: false,
-            v2_message_count_offset: 0,
-        },
-        diagnostics,
-    ))
+    let session = Session {
+        header,
+        entries,
+        path: Some(path_buf),
+        leaf_id: leaf_id.clone(),
+        session_dir: None,
+        store_kind: SessionStoreKind::Jsonl,
+        lossless_fold_policy: false,
+        entry_ids: finalized.entry_ids,
+        is_linear: finalized.is_linear && leaf_id.eq(&natural_leaf_id),
+        entry_index: finalized.entry_index,
+        cached_message_count: finalized.message_count,
+        cached_name: finalized.name,
+        autosave_queue: AutosaveQueue::new(),
+        autosave_durability: AutosaveDurabilityMode::from_env(),
+        persisted_entry_count: Arc::new(AtomicUsize::new(entry_count)),
+        source_integrity_failed,
+        header_dirty: normalized_header_dirty,
+        appends_since_checkpoint: 0,
+        v2_sidecar_root: None,
+        v2_partial_hydration: false,
+        v2_resume_mode: None,
+        v2_sidecar_stale: false,
+        v2_message_count_offset: 0,
+    };
+    // Admitted graphs must also project: validation sees a fold's ancestors,
+    // not a reduction appended after the fold row.
+    context_fold::reject_unprojectable_fold_graph(&session)?;
+    Ok((session, diagnostics))
 }
 
 struct V2ResumeHydration {
@@ -8805,7 +8820,9 @@ fn build_v2_sidecar_from_jsonl_into(jsonl_path: &Path, v2_root: &Path) -> Result
         }
         let mut store = SessionStoreV2::create(v2_root, 64 * 1024 * 1024)?;
 
-        for entry in read_jsonl_entries_for_v2(&mut reader, jsonl_path)? {
+        for entry in
+            read_jsonl_entries_for_v2_with_version(&mut reader, jsonl_path, header.version)?
+        {
             let (entry_id, parent_entry_id, entry_type, payload) = entry.frame_args()?;
             store.append_entry(entry_id, parent_entry_id, entry_type, payload)?;
         }
@@ -8829,6 +8846,14 @@ fn read_jsonl_entries_for_v2<R: std::io::BufRead>(
     reader: &mut R,
     jsonl_source: &Path,
 ) -> Result<Vec<attachments::StoredEntry>> {
+    read_jsonl_entries_for_v2_with_version(reader, jsonl_source, None)
+}
+
+fn read_jsonl_entries_for_v2_with_version<R: std::io::BufRead>(
+    reader: &mut R,
+    jsonl_source: &Path,
+    header_version: Option<u8>,
+) -> Result<Vec<attachments::StoredEntry>> {
     let mut entries = Vec::new();
     while let Some(line) =
         read_capped_utf8_line(reader).map_err(|err| crate::Error::Io(Box::new(err)))?
@@ -8846,6 +8871,13 @@ fn read_jsonl_entries_for_v2<R: std::io::BufRead>(
             }
             Err(other) => return Err(other),
         };
+        // Header-derived fold admission, before any sidecar is written or
+        // verified: a context_fold row is legal only under a v4 header. The
+        // frame validators stay structural; loaders keep their independent
+        // check (`context_fold::admit_fold_entry`).
+        if header_version.is_some() {
+            context_fold::admit_fold_entry(header_version, line.as_str())?;
+        }
         entries.push(entry);
     }
     // Legacy rows without IDs must be normalized before validating the graph,
@@ -9065,7 +9097,7 @@ pub fn verify_v2_against_jsonl(
         crate::Error::session(format!("Invalid session header in JSONL: {reason}"))
     })?;
 
-    let entries = read_jsonl_entries_for_v2(&mut reader, jsonl_path)?;
+    let entries = read_jsonl_entries_for_v2_with_version(&mut reader, jsonl_path, header.version)?;
     let mut jsonl_ids: Vec<String> = Vec::with_capacity(entries.len());
     let mut jsonl_chain_hash = V2_CHAIN_HASH_GENESIS.to_string();
 
@@ -9403,7 +9435,7 @@ pub fn migrate_dry_run(jsonl_path: &Path) -> Result<session_store_v2::MigrationV
 
     // Exercise the exact entry-normalization contract used by a real
     // migration, including deterministic IDs for legacy ID-less rows.
-    for entry in read_jsonl_entries_for_v2(&mut reader, jsonl_path)? {
+    for entry in read_jsonl_entries_for_v2_with_version(&mut reader, jsonl_path, header.version)? {
         let (entry_id, parent_entry_id, entry_type, payload) = entry.frame_args()?;
         store.append_entry(entry_id, parent_entry_id, entry_type, payload)?;
     }
@@ -19815,7 +19847,9 @@ mod tests {
             "disguised as a custom entry"
         );
         assert!(!row.contains("\"firstKeptEntryId\":null"));
-        assert!(context_fold::preflight(Some(context_fold::FOLD_SESSION_VERSION), &row).is_ok());
+        assert!(
+            context_fold::admit_fold_entry(Some(context_fold::FOLD_SESSION_VERSION), &row).is_ok()
+        );
     }
 
     #[test]
@@ -19972,9 +20006,11 @@ mod tests {
                 .chain(std::iter::once(row.to_string()))
                 .collect::<Vec<_>>(),
         );
-        let error =
-            context_fold::preflight(Some(context_fold::FOLD_SESSION_VERSION), &row.to_string())
-                .expect_err("an unknown operation is rejected at admission");
+        let error = context_fold::admit_fold_entry(
+            Some(context_fold::FOLD_SESSION_VERSION),
+            &row.to_string(),
+        )
+        .expect_err("an unknown operation is rejected at admission");
         assert!(
             error.to_string().contains("PI_FOLD_INTEGRITY"),
             "got: {error}"
@@ -20389,6 +20425,634 @@ mod tests {
             .expect("the refusal leaves the file openable");
         assert_eq!(reopened.fold_replay_failure(), None);
     }
+    // ── persisted archive-boundary admission (bd-a95g6) ──────────────────────
+    //
+    // A fold archive claims to hold the exact native span it replaced. A
+    // lossy compaction row or a checkpoint/rewind collapse inside that span
+    // cannot be accounted for by the archive, so such a graph must be refused
+    // at the loader instead of opening with an empty projection. The rows are
+    // re-parented, never rewritten: the archive digest and encoded body stay
+    // byte-identical, so only the boundary rule can refuse them.
+    //
+    // `foldable_session()` folds native rows 0..2 and keeps row 3, so the
+    // archived span is the first two message rows and every path step below
+    // the retained message row is inside the archive.
+    fn re_parent(entries: &mut [SessionEntry], entry_id: &str, parent_id: &str) {
+        let index = entries
+            .iter()
+            .position(|entry| entry.base_id().map(String::as_str) == Some(entry_id))
+            .unwrap_or_else(|| panic!("no entry with id {entry_id}"));
+        entries[index].base_mut().parent_id = Some(parent_id.to_string());
+    }
+
+    /// A digest-clean fold with a marker immediately before its retained row.
+    /// Only the retained row's parent changes; every archived native field stays
+    /// exact, so source comparison cannot mask a missing archive-boundary check.
+    fn malformed_archive_file(
+        temp: &std::path::Path,
+        name: &str,
+        mut marker: SessionEntry,
+        marker_id: &str,
+    ) -> (PathBuf, String) {
+        let mut session = foldable_session();
+        session.fold_oldest(1, &fold_privacy()).expect("fold");
+        let fold_line = fold_row(&session);
+        let boundary = fold_entry(&session).source_message_count;
+        let kept_id = fold_entry(&session).first_kept_entry_id.clone();
+        let mut malformed = session.entries.clone();
+        marker.base_mut().id = Some(marker_id.to_string());
+        marker.base_mut().parent_id = malformed[boundary - 1].base_id().cloned();
+        malformed.insert(boundary, marker);
+        re_parent(&mut malformed, &kept_id, marker_id);
+
+        let path = temp.join(name);
+        write_lines(
+            &path,
+            &std::iter::once(serde_json::to_string(&session.header).expect("header"))
+                .chain(malformed.iter().map(serialize))
+                .collect::<Vec<_>>(),
+        );
+        (path, fold_line)
+    }
+
+    /// Claims and archive material a fold row asserts, normalized so a row may
+    /// be re-parented or followed by an unfold row without masking tampering.
+    fn fold_claims(line: &str) -> Value {
+        let row: Value = serde_json::from_str(line).expect("fold row json");
+        serde_json::json!({
+            "operation": row.get("operation"),
+            "foldId": row.get("foldId"),
+            "firstEntryId": row.get("firstEntryId"),
+            "firstKeptEntryId": row.get("firstKeptEntryId"),
+            "sourceMessageCount": row.get("sourceMessageCount"),
+            "prefixMessageCount": row.get("prefixMessageCount"),
+            "depth": row.get("depth"),
+            "archive": row.get("archive"),
+        })
+    }
+
+    fn assert_archive_untouched(path: &std::path::Path, fold_line: &str) {
+        let rows = std::fs::read_to_string(path)
+            .expect("read malformed session")
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let expected = fold_claims(fold_line);
+        assert!(
+            rows.iter()
+                .filter(|line| line.contains("\"type\":\"context_fold\""))
+                .any(|line| fold_claims(line) == expected),
+            "a fold row's archive, digest and claims must be byte-identical"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|line| {
+                    line.contains("\"type\":\"context_fold\"")
+                        && line.contains("\"operation\":\"fold\"")
+                        && line.contains("\"archive\"")
+                })
+                .count(),
+            1,
+            "exactly one fold row carries an archive"
+        );
+    }
+
+    /// Variant A: an ordinary lossy compaction row inside the archived prefix
+    /// truncates the rebuild walk to its summary, so the archive can never match
+    /// the projection a replay produces. It must be refused fatally, not opened
+    /// as a session whose projection is empty.
+    #[test]
+    fn persisted_compaction_inside_the_archived_prefix_is_fatal() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let (path, fold_line) = malformed_archive_file(
+            temp.path(),
+            "compaction-inside-prefix.jsonl",
+            SessionEntry::Compaction(CompactionEntry {
+                base: EntryBase::new(None, "comp-inside".to_string()),
+                summary: "lossy summary".to_string(),
+                first_kept_entry_id: "unused".to_string(),
+                tokens_before: 10,
+                details: None,
+                from_hook: None,
+            }),
+            "comp-inside",
+        );
+
+        let error = run_async(Session::open(path.to_string_lossy().as_ref()))
+            .expect_err("a compaction row inside the archived span is not a valid archive");
+        assert!(
+            error.to_string().contains("PI_FOLD_INTEGRITY"),
+            "got: {error}"
+        );
+        assert_archive_untouched(&path, &fold_line);
+    }
+
+    /// Variant B: a checkpoint/rewind pair inside the archived prefix collapses
+    /// rows the archive claims to hold verbatim.
+    #[test]
+    fn persisted_collapse_inside_the_archived_prefix_is_fatal() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let (path, fold_line) = malformed_archive_file(
+            temp.path(),
+            "collapse-inside-prefix.jsonl",
+            SessionEntry::Custom(CustomEntry {
+                base: EntryBase::new(None, "checkpoint-inside".to_string()),
+                custom_type: "checkpoint".to_string(),
+                data: Some(serde_json::json!({ "name": "inside-prefix" })),
+            }),
+            "checkpoint-inside",
+        );
+
+        let error = run_async(Session::open(path.to_string_lossy().as_ref()))
+            .expect_err("a collapse inside the archived span is not a valid archive");
+        assert!(
+            error.to_string().contains("PI_FOLD_INTEGRITY"),
+            "got: {error}"
+        );
+        assert_archive_untouched(&path, &fold_line);
+    }
+
+    /// Variant C (bd-a95g6): nested folds plus markers appended AFTER the outer
+    /// fold stay openable and unfoldable. The `max()` floor aggregation must not
+    /// over-reject a marker lying outside every archived span.
+    #[test]
+    fn nested_folds_with_markers_after_the_outer_fold_stay_unfoldable() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut session = Session::create_with_dir_and_store(
+            Some(temp.path().to_path_buf()),
+            SessionStoreKind::Jsonl,
+        );
+        session.header.version = Some(context_fold::FOLD_SESSION_VERSION);
+        session.lossless_fold_policy = true;
+        session.append_message(make_test_message(&format!(
+            "oldest turn {}",
+            "filler ".repeat(200)
+        )));
+        session.append_message(make_test_message(&format!(
+            "middle turn {}",
+            "filler ".repeat(200)
+        )));
+        session.append_message(make_test_message(&format!(
+            "newer turn {}",
+            "filler ".repeat(200)
+        )));
+        session.append_message(make_test_message(&format!(
+            "recent turn {}",
+            "filler ".repeat(200)
+        )));
+        session
+            .fold_oldest(1, &fold_privacy())
+            .expect("first fold of the oldest prefix");
+        session.append_message(make_test_message(&format!(
+            "later turn {}",
+            "filler ".repeat(200)
+        )));
+        let second = session
+            .fold_oldest(1, &fold_privacy())
+            .expect("nested fold one level deeper");
+        assert_eq!(second["depth"], serde_json::json!(2), "the fold nests");
+
+        // Both markers are appended after the outer (deepest) fold row, so they
+        // lie outside every archived span.
+        session.append_custom_entry(
+            "checkpoint".to_string(),
+            Some(serde_json::json!({ "name": "after-nested-folds" })),
+        );
+        session.append_branch_summary(
+            session.leaf_id.clone().expect("leaf"),
+            "returned from a side branch".to_string(),
+            None,
+            None,
+        );
+        run_async(session.save()).expect("save nested folds with post-fold markers");
+        let path = session.path.clone().expect("saved session path");
+
+        let mut reopened = run_async(Session::open(path.to_string_lossy().as_ref()))
+            .expect("markers after the outer fold must not brick the session");
+        assert_eq!(reopened.fold_replay_failure(), None);
+        let newest = reopened
+            .newest_active_fold_id()
+            .expect("both folds stay active");
+        reopened
+            .unfold_latest(&newest)
+            .expect("unfold the nested fold");
+        let outer = reopened
+            .newest_active_fold_id()
+            .expect("the outer fold stays active");
+        reopened
+            .unfold_latest(&outer)
+            .expect("unfold the outer fold");
+        let restored = flat_text(&reopened.to_messages_for_current_path());
+        assert!(restored.contains("oldest turn"), "{restored}");
+        assert!(restored.contains("later turn"), "{restored}");
+        assert!(
+            !restored.contains("Context folded losslessly"),
+            "{restored}"
+        );
+        run_async(reopened.save()).expect("the unfolded session stays savable");
+        let reopened = run_async(Session::open(path.to_string_lossy().as_ref()))
+            .expect("the LIFO unfolds leave the file openable");
+        assert_eq!(reopened.fold_replay_failure(), None);
+        assert_eq!(reopened.newest_active_fold_id(), None);
+    }
+
+    /// Variant D: a marker in the RETAINED suffix of an existing fold, and a
+    /// marker on a sibling branch, are both outside the archived span. The floor
+    /// rule is ancestor-scoped, so neither may refuse.
+    #[test]
+    fn markers_outside_the_archived_span_stay_openable() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut session = foldable_session();
+        session.fold_oldest(1, &fold_privacy()).expect("fold");
+        let fold_line = fold_row(&session);
+        let kept_id = fold_entry(&session).first_kept_entry_id.clone();
+
+        // Branching means the natural leaf is the last row in storage order, so
+        // the fold row must be written last. Native rows first, then a sibling
+        // branch carrying its own collapse marker, then a checkpoint in the
+        // RETAINED suffix on the fold's own ancestor path, then the fold row
+        // re-parented onto that checkpoint.
+        let mut entries = session.entries[..session.entries.len() - 1].to_vec();
+
+        let sibling_id = "sibling-branch-message".to_string();
+        entries.push(SessionEntry::Message(MessageEntry {
+            base: EntryBase::new(Some(kept_id.clone()), sibling_id.clone()),
+            message: make_test_message("sibling branch turn"),
+        }));
+        entries.push(SessionEntry::Custom(CustomEntry {
+            base: EntryBase::new(Some(sibling_id), "checkpoint-on-sibling".to_string()),
+            custom_type: "checkpoint".to_string(),
+            data: Some(serde_json::json!({ "name": "on-sibling" })),
+        }));
+
+        let suffix_checkpoint_id = "checkpoint-in-suffix".to_string();
+        entries.push(SessionEntry::Custom(CustomEntry {
+            base: EntryBase::new(Some(kept_id), suffix_checkpoint_id.clone()),
+            custom_type: "checkpoint".to_string(),
+            data: Some(serde_json::json!({ "name": "in-suffix" })),
+        }));
+        let mut fold_row_entry = session
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| matches!(entry, SessionEntry::ContextFold(_)))
+            .expect("fold row entry")
+            .clone();
+        fold_row_entry.base_mut().parent_id = Some(suffix_checkpoint_id);
+        entries.push(fold_row_entry);
+
+        let path = temp.path().join("markers-outside-span.jsonl");
+        write_lines(
+            &path,
+            &std::iter::once(serde_json::to_string(&session.header).expect("header"))
+                .chain(entries.iter().map(serialize))
+                .collect::<Vec<_>>(),
+        );
+        assert_archive_untouched(&path, &fold_line);
+
+        let mut reopened = run_async(Session::open(path.to_string_lossy().as_ref()))
+            .expect("a marker outside the archived span is legal");
+        assert_eq!(reopened.fold_replay_failure(), None);
+        let fold_id = reopened
+            .newest_active_fold_id()
+            .expect("the fold stays active");
+        reopened.unfold_latest(&fold_id).expect("unfold");
+        assert!(
+            flat_text(&reopened.to_messages_for_current_path()).contains("oldest turn"),
+            "the archive still restores its prefix"
+        );
+    }
+
+    // ── policy-off resume of a folded session (bd-ypckp) ────────────────────
+
+    /// Resume a folded v4 session with the reduction policy unset: the exact
+    /// replay and `/unfold` must keep working, because folding is a property of
+    /// the durable file, not of the current config.
+    #[test]
+    fn policy_off_resume_replays_the_fold_and_unfolds_it() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut session = Session::create_with_dir_and_store(
+            Some(temp.path().to_path_buf()),
+            SessionStoreKind::Jsonl,
+        );
+        session.header.version = Some(context_fold::FOLD_SESSION_VERSION);
+        session.lossless_fold_policy = true;
+        session.append_message(make_test_message(&format!(
+            "oldest turn {}",
+            "filler ".repeat(200)
+        )));
+        session.append_message(make_test_message("recent turn"));
+        let status = session
+            .fold_oldest(1, &fold_privacy())
+            .expect("fold under the policy");
+        let fold_id = status["foldId"].as_str().expect("fold id").to_string();
+        run_async(session.save()).expect("save the folded session");
+        let path = session.path.clone().expect("saved session path");
+
+        let mut reopened = run_async(Session::open(path.to_string_lossy().as_ref()))
+            .expect("a folded v4 file opens with the policy unset");
+        reopened.configure_fold_policy(&fold_config(None), false);
+        assert_eq!(
+            reopened.header.version,
+            Some(context_fold::FOLD_SESSION_VERSION),
+            "resume never downgrades a folded file"
+        );
+        assert!(!reopened.fold_capability(), "the policy is genuinely unset");
+        assert!(!reopened.uses_lossless_folding());
+        assert_eq!(reopened.fold_replay_failure(), None);
+        assert_eq!(
+            reopened.newest_active_fold_id().as_deref(),
+            Some(fold_id.as_str()),
+            "the fold stays active with the policy unset"
+        );
+        let folded = flat_text(&reopened.to_messages_for_current_path());
+        assert!(folded.contains("Context folded losslessly"), "{folded}");
+        assert!(!folded.contains("oldest turn"), "the archive stays hidden");
+        reopened
+            .unfold_latest(&fold_id)
+            .expect("/unfold works with the policy unset");
+        assert!(
+            flat_text(&reopened.to_messages_for_current_path()).contains("oldest turn"),
+            "the archived prefix is restored"
+        );
+    }
+
+    /// A compaction row appended after a fold row truncates the retained walk
+    /// past the fold, so the fold never replays and the later unfold row pops an
+    /// empty stack. The graph validates and then projects as an empty context:
+    /// the loader must refuse it rather than admit a file whose projection is
+    /// invalid.
+    #[test]
+    fn persisted_fold_compaction_unfold_is_refused_not_an_empty_context() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut session = foldable_session();
+        session.path = Some(temp.path().join("fold-compaction-unfold.jsonl"));
+        session.fold_oldest(1, &fold_privacy()).expect("fold");
+        let fold_line = fold_row(&session);
+
+        // A row appended after the fold, then an ordinary compaction row keeping
+        // only that row: its kept boundary sits strictly after the fold row, so
+        // the fold falls out of the retained window entirely. This is exactly
+        // what a lossy `/compact` writes on a folded session.
+        let appended_id = session.append_message(make_test_message("turn after the fold"));
+        session.append_compaction("lossy summary".to_string(), appended_id, 10_000, None, None);
+        // Construct the malformed historical row directly: public unfold now
+        // refuses this poisoned graph before mutation, as it should.
+        let mut unfold: Value = serde_json::from_str(&fold_line).expect("fold json");
+        unfold["id"] = serde_json::json!("historical-unfold");
+        unfold["parentId"] = serde_json::json!(session.leaf_id());
+        unfold["operation"] = serde_json::json!("unfold");
+        unfold
+            .as_object_mut()
+            .expect("row object")
+            .remove("archive");
+        let path = session.path.clone().expect("fixture path");
+        let mut lines = vec![serde_json::to_string(&session.header).expect("header")];
+        lines.extend(session.entries.iter().map(serialize));
+        lines.push(unfold.to_string());
+        write_lines(&path, &lines);
+
+        assert_archive_untouched(&path, &fold_line);
+
+        let opened = run_async(Session::open(path.to_string_lossy().as_ref()));
+        match opened {
+            Err(error) => assert!(
+                error.to_string().contains("PI_FOLD_INTEGRITY"),
+                "got: {error}"
+            ),
+            Ok(session) => panic!(
+                "a graph whose projection is empty must not open successfully: {:?}",
+                session.fold_replay_failure()
+            ),
+        }
+    }
+
+    /// The staged mirror of the loader rule: a reduction whose kept boundary
+    /// resumes after a fold row is rejected before anything is saved, so no
+    /// writer can install or persist a graph whose projection omits its archive.
+    #[test]
+    fn staged_compaction_cut_after_a_fold_is_rejected_before_persistence() {
+        let mut session = foldable_session();
+        session.fold_oldest(1, &fold_privacy()).expect("fold");
+        let appended = session.append_message(make_test_message("turn after the fold"));
+        session
+            .validate_staged_fold_projection()
+            .expect("a folded session projects on its own");
+
+        session.append_compaction("lossy summary".to_string(), appended, 10_000, None, None);
+        assert!(
+            crate::session::context_fold::compaction_cut_skips_a_fold(
+                &session.entries_for_current_path()
+            ),
+            "the kept boundary sits after the fold row"
+        );
+        let error = session
+            .validate_staged_fold_projection()
+            .expect_err("the staged graph omits the archive");
+        assert!(
+            error.to_string().contains("PI_FOLD_INTEGRITY"),
+            "got: {error}"
+        );
+
+        // A cut before the fold retains the overlay row, but real replay must
+        // still reject the summary replacing its exact archived prefix.
+        let mut session = foldable_session();
+        session.fold_oldest(1, &fold_privacy()).expect("fold");
+        let kept = fold_entry(&session).first_kept_entry_id.clone();
+        session.append_compaction("summary".to_string(), kept, 10_000, None, None);
+        assert!(
+            !crate::session::context_fold::compaction_cut_skips_a_fold(
+                &session.entries_for_current_path()
+            ),
+            "a cut at the fold's own kept boundary keeps the fold row in the window"
+        );
+        let error = session
+            .validate_staged_fold_projection()
+            .expect_err("the fold row survives but cannot replay inside a truncated prefix");
+        assert!(
+            error.to_string().contains("PI_FOLD_INTEGRITY"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn fold_admission_regression_closed_pair_cut_shapes() {
+        for shape in ["after-both", "between", "native-kept"] {
+            let temp = tempfile::TempDir::new().expect("tempdir");
+            let mut session = foldable_session();
+            session.path = Some(temp.path().join("closed-pair.jsonl"));
+            let folded = session.fold_oldest(1, &fold_privacy()).expect("fold");
+            let archive = fold_row(&session);
+            let native_kept = fold_entry(&session).first_kept_entry_id.clone();
+            let between = session.append_message(make_test_message("between overlays"));
+            session
+                .unfold_latest(folded["foldId"].as_str().expect("id"))
+                .expect("unfold");
+            session.configure_fold_policy(&fold_config(None), false);
+            let after = session.append_message(make_test_message("retained after both overlays"));
+            run_async(session.save()).expect("save valid closed pair");
+            let path = session.path.clone().expect("path");
+            let bytes_before = std::fs::read(&path).expect("read baseline");
+            let live_before = serialize(session.entries.last().expect("live leaf"));
+            let mut candidate = session.clone();
+            let kept = match shape {
+                "after-both" => after,
+                "between" => between,
+                _ => native_kept,
+            };
+            candidate.append_compaction("ordinary summary".to_string(), kept, 1000, None, None);
+            assert_eq!(fold_row(&candidate), archive, "archive stays immutable");
+            if shape == "after-both" {
+                assert!(!context_fold::compaction_cut_skips_a_fold(
+                    &candidate.entries_for_current_path()
+                ));
+                candidate
+                    .validate_staged_fold_projection()
+                    .expect("closed pair is outside cut");
+                let projected = candidate
+                    .try_to_messages_for_current_path()
+                    .expect("valid replay");
+                let text = flat_text(&projected);
+                assert!(text.contains("ordinary summary") && text.contains("retained after both"));
+                assert!(
+                    !text.contains("Context folded losslessly") && !text.contains("oldest turn")
+                );
+                run_async(candidate.save()).expect("persist admissible reduction");
+                let reopened =
+                    run_async(Session::open(path.to_string_lossy().as_ref())).expect("reopen");
+                assert_eq!(reopened.fold_replay_failure(), None);
+                assert!(!reopened.has_active_fold());
+                assert_eq!(fold_row(&reopened), archive);
+                assert_eq!(flat_text(&reopened.to_messages_for_current_path()), text);
+            } else {
+                candidate
+                    .try_to_messages_for_current_path()
+                    .expect_err("actual replay fails");
+                let error = candidate
+                    .validate_staged_fold_projection()
+                    .expect_err("refuse cut");
+                assert!(error.to_string().contains("PI_FOLD_INTEGRITY"), "{error}");
+                assert_eq!(std::fs::read(&path).expect("unchanged file"), bytes_before);
+                assert_eq!(
+                    serialize(session.entries.last().expect("unchanged live leaf")),
+                    live_before
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fold_admission_regression_all_terminal_branches_and_selected_ancestor() {
+        for shape in ["active-skipped", "replay-fails", "closed-pair"] {
+            for selected_ancestor in [false, true] {
+                let temp = tempfile::TempDir::new().expect("tempdir");
+                let mut session = foldable_session();
+                let root = session.entries[0].base_id().cloned().expect("root");
+                let folded = session.fold_oldest(1, &fold_privacy()).expect("fold");
+                let archive = fold_row(&session);
+                let native_kept = fold_entry(&session).first_kept_entry_id.clone();
+                if shape == "closed-pair" {
+                    session
+                        .unfold_latest(folded["foldId"].as_str().expect("id"))
+                        .expect("unfold");
+                }
+                let later = session.append_message(make_test_message("sibling retained turn"));
+                let kept = if shape == "replay-fails" {
+                    native_kept
+                } else {
+                    later
+                };
+                session.append_compaction("sibling summary".to_string(), kept, 1000, None, None);
+                assert!(session.navigate_to(&root));
+                let safe = session.append_message(make_test_message("valid selected sibling"));
+                session.append_message(make_test_message("safe terminal descendant"));
+                if selected_ancestor {
+                    assert!(session.navigate_to(&safe));
+                }
+                session.sync_navigation_state_to_header();
+                let path = temp.path().join("branches.jsonl");
+                write_lines(
+                    &path,
+                    &std::iter::once(serde_json::to_string(&session.header).expect("header"))
+                        .chain(session.entries.iter().map(serialize))
+                        .collect::<Vec<_>>(),
+                );
+                let original = std::fs::read(&path).expect("read fixture");
+                let admitted =
+                    context_fold::validate_entries(session.header.version, &session.entries);
+                let opened = run_async(Session::open(path.to_string_lossy().as_ref()));
+                if shape == "closed-pair" {
+                    admitted.expect("valid closed-pair sibling");
+                    let reopened = opened.expect("valid graph opens regardless of selection");
+                    assert_eq!(fold_row(&reopened), archive);
+                } else {
+                    assert!(
+                        admitted
+                            .expect_err("invalid sibling")
+                            .to_string()
+                            .contains("PI_FOLD_INTEGRITY")
+                    );
+                    assert!(
+                        opened
+                            .expect_err("loader refuses sibling")
+                            .to_string()
+                            .contains("PI_FOLD_INTEGRITY")
+                    );
+                }
+                assert_eq!(
+                    std::fs::read(&path).expect("read after admission"),
+                    original
+                );
+                assert_eq!(fold_row(&session), archive);
+            }
+        }
+    }
+
+    #[test]
+    fn fold_admission_regression_selected_nonterminal_uses_its_own_window() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut session = foldable_session();
+        let folded = session.fold_oldest(1, &fold_privacy()).expect("fold");
+        let archive = fold_row(&session);
+        let later = session.append_message(make_test_message("after fold"));
+        let bad = session.append_compaction("bad cut".to_string(), later, 1000, None, None);
+        let mut unfold: Value = serde_json::from_str(&archive).expect("fold json");
+        unfold["id"] = serde_json::json!("historical-unfold");
+        unfold["parentId"] = serde_json::json!(bad);
+        unfold["operation"] = serde_json::json!("unfold");
+        unfold
+            .as_object_mut()
+            .expect("row object")
+            .remove("archive");
+        session
+            .entries
+            .push(serde_json::from_value(unfold).expect("unfold row"));
+        session.leaf_id = Some("historical-unfold".to_string());
+        session.rebuild_all_caches();
+        let retained = session.append_message(make_test_message("after closed pair"));
+        session.append_compaction("valid terminal cut".to_string(), retained, 1000, None, None);
+        context_fold::validate_entries(session.header.version, &session.entries)
+            .expect("terminal window excludes the closed pair");
+        session
+            .try_to_messages_for_current_path()
+            .expect("terminal replay");
+        assert!(session.navigate_to(&bad));
+        session.sync_navigation_state_to_header();
+        let path = temp.path().join("selected-ancestor.jsonl");
+        write_lines(
+            &path,
+            &std::iter::once(serde_json::to_string(&session.header).expect("header"))
+                .chain(session.entries.iter().map(serialize))
+                .collect::<Vec<_>>(),
+        );
+        let before = std::fs::read(&path).expect("fixture");
+        let error = run_async(Session::open(path.to_string_lossy().as_ref()))
+            .expect_err("selected nonterminal has a different, invalid retained window");
+        assert!(error.to_string().contains("PI_FOLD_INTEGRITY"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("unchanged fixture"), before);
+        assert_eq!(fold_row(&session), archive);
+        assert_eq!(folded["operation"], "fold");
+    }
 
     /// The mirror rule: a checkpoint inside the candidate archived prefix still
     /// refuses, because the archive cannot account for a collapsed span.
@@ -20607,7 +21271,7 @@ mod tests {
             1,
             "the fold row is a durable V2 segment frame"
         );
-        context_fold::preflight(
+        context_fold::admit_fold_entry(
             Some(context_fold::FOLD_SESSION_VERSION),
             fold_frames[0].payload.get(),
         )
@@ -20780,8 +21444,9 @@ mod tests {
             .expect("write the tampered session");
 
         // Frame-level admission refuses it.
-        let error = context_fold::preflight(Some(context_fold::FOLD_SESSION_VERSION), &tampered)
-            .expect_err("a tampered archive is refused at frame admission");
+        let error =
+            context_fold::admit_fold_entry(Some(context_fold::FOLD_SESSION_VERSION), &tampered)
+                .expect_err("a tampered archive is refused at frame admission");
         assert!(error.to_string().contains("PI_FOLD_INTEGRITY"), "{error}");
 
         // The sidecar build and/or the V2 loader must refuse it fatally.
@@ -20931,10 +21596,10 @@ mod tests {
         // Frame-level admission knows nothing about the header: v4 admits it and
         // anything else refuses. This is why the store's frame validators cannot
         // express a v3 rejection on their own.
-        context_fold::preflight(Some(context_fold::FOLD_SESSION_VERSION), &fold_row)
+        context_fold::admit_fold_entry(Some(context_fold::FOLD_SESSION_VERSION), &fold_row)
             .expect("the frame is admissible under v4");
         for version in [Some(SESSION_VERSION), Some(5), None] {
-            let error = context_fold::preflight(version, &fold_row)
+            let error = context_fold::admit_fold_entry(version, &fold_row)
                 .expect_err("a fold frame is not admissible under a non-v4 version");
             assert!(
                 error.to_string().contains("PI_FOLD_VERSION"),
@@ -20996,6 +21661,101 @@ mod tests {
         let good_path = temp.path().join("v4-header-with-fold.jsonl");
         run_async(Session::open(good_path.to_string_lossy().as_ref()))
             .expect("a v4 header must admit its fold row");
+    }
+
+    /// A v3 header carrying a context_fold row must be refused with
+    /// PI_FOLD_VERSION before any sidecar output is visible — no staging
+    /// root, no installed store, no source bytes. This is the V2 sidecar-build
+    /// surface that the header-derived check in `read_jsonl_entries_for_v2_with_version`
+    /// defends.
+    #[test]
+    fn v3_header_with_fold_row_is_refused_before_any_sidecar_output() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut session = foldable_session_with_durable_timestamp(temp.path());
+        session
+            .fold_oldest(1, &fold_privacy())
+            .expect("fold to get a real fold row");
+        let entries: Vec<String> = session.entries.iter().map(serialize).collect();
+        let mut v3_header = SessionHeader::new();
+        v3_header.version = Some(SESSION_VERSION);
+        let header_line = serde_json::to_string(&v3_header).expect("v3 header");
+        let jsonl_path = temp.path().join("v3-fold-before-output.jsonl");
+        let original = {
+            let mut lines = vec![header_line];
+            lines.extend(entries);
+            lines.join("\n") + "\n"
+        };
+        std::fs::write(&jsonl_path, &original).expect("write v3 header + fold row");
+
+        let before: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("read temp dir")
+            .collect::<std::io::Result<Vec<_>>>()
+            .expect("collect entries");
+        assert_eq!(before.len(), 1, "only the source file exists");
+
+        let error = create_v2_sidecar_from_jsonl(&jsonl_path)
+            .expect_err("a v3 header with a fold row must refuse the sidecar build");
+        assert!(
+            error.to_string().contains("PI_FOLD_VERSION"),
+            "got: {error}"
+        );
+
+        assert_eq!(
+            std::fs::read(&jsonl_path).expect("read source after refusal"),
+            original.as_bytes(),
+            "source must be unchanged"
+        );
+        let after: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("read temp dir")
+            .collect::<std::io::Result<Vec<_>>>()
+            .expect("collect entries");
+        assert!(
+            after.iter().all(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                name == "v3-fold-before-output.jsonl" || name == "v3-fold-before-output.jsonl.lock"
+            }),
+            "no staging debris, no installed sidecar: {after:?}"
+        );
+        assert!(
+            !temp.path().join("v3-fold-before-output.jsonl.v2").exists(),
+            "no installed sidecar"
+        );
+    }
+
+    /// The structural frame validator is header-independent: a tampered fold
+    /// archive is still caught by `check_frame_integrity` even without a v4
+    /// header, while `admit_fold_entry` refuses it under a v3 header.
+    #[test]
+    fn structural_frame_validator_is_header_independent_and_admission_is_not() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut session = foldable_session_with_durable_timestamp(temp.path());
+        session.fold_oldest(1, &fold_privacy()).expect("fold");
+        let fold_row = fold_row(&session);
+        let mut row = serde_json::from_str::<Value>(&fold_row).expect("fold row json");
+        let encoded = row["archive"]["encoded"]
+            .as_str()
+            .expect("encoded")
+            .to_string();
+        row["archive"]["encoded"] = serde_json::json!(format!("{encoded}="));
+        let tampered = row.to_string();
+
+        // Structural check ignores any version.
+        let error = context_fold::check_frame_integrity(&tampered)
+            .expect_err("structural validator catches tampering");
+        assert!(error.to_string().contains("PI_FOLD_INTEGRITY"), "{error}");
+
+        // Version-independent structural check also admits a well-formed row.
+        context_fold::check_frame_integrity(&fold_row).expect("well-formed frame passes");
+
+        // Admission refuses on version grounds before integrity.
+        let error = context_fold::admit_fold_entry(Some(SESSION_VERSION), &fold_row)
+            .expect_err("v3 admission refuses a fold row");
+        assert!(error.to_string().contains("PI_FOLD_VERSION"), "{error}");
+
+        // Non-context_fold rows pass both unchanged.
+        assert!(context_fold::check_frame_integrity(
+            r#"{"type":"message","id":"x","parentId":null,"timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"hi","timestamp":0}}"#
+        ).is_ok());
     }
 
     /// Timestamp of a projected model message, for the durable-timestamp case.

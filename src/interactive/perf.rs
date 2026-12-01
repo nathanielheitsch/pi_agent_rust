@@ -115,6 +115,12 @@ async fn stage_and_commit_compaction_session(
     }
 
     let mut candidate = live.clone();
+    if candidate.has_active_fold() {
+        return Err(crate::error::Error::session(
+            "PI_FOLD_LOSSY_CONFLICT: an active lossless fold holds the context; lossy compaction would break its exact replay. Unfold it first (/unfold)"
+                .to_string(),
+        ));
+    }
     let entry_id = candidate.append_compaction(
         summary,
         first_kept_entry_id,
@@ -122,6 +128,17 @@ async fn stage_and_commit_compaction_session(
         details,
         from_hook,
     );
+    // Validate the staged graph before saving or installing: a cut resuming
+    // after a fold row omits the archive from the rebuild walk entirely.
+    if crate::session::context_fold::compaction_cut_skips_a_fold(
+        &candidate.entries_for_current_path(),
+    ) {
+        return Err(crate::error::Error::session(
+            "PI_FOLD_LOSSY_CONFLICT: the compaction cut resumes after an active lossless fold and would omit its archive"
+                .to_string(),
+        ));
+    }
+    candidate.validate_staged_fold_projection()?;
     let compaction_entry = candidate
         .get_entry(&entry_id)
         .and_then(|entry| match entry {
@@ -902,143 +919,37 @@ impl PiApp {
 
     /// `/rewind [name]` (bd-cv653.3.7): collapse the span from a checkpoint
     /// to now into a concise report (tree keeps everything).
-    #[allow(clippy::too_many_lines)]
     pub(super) fn handle_slash_rewind(&mut self, args: &str) -> Option<Cmd> {
         if self.agent_state != AgentState::Idle {
             self.status_message = Some("Cannot rewind while processing".to_string());
             return None;
         }
-        let Ok(agent_guard) = self.agent.try_lock() else {
+        if self.agent.try_lock().is_err() {
             self.status_message = Some("Agent busy; try again".to_string());
             return None;
-        };
-        let provider = agent_guard.provider();
-        let stream_options = agent_guard.stream_options().clone();
-        let privacy = agent_guard.compaction_privacy();
-        drop(agent_guard);
-
+        }
         let name = args.trim().to_string();
-        let session = Arc::clone(&self.session);
         let agent = Arc::clone(&self.agent);
         let event_tx = self.event_tx.clone();
-        let runtime_handle = self.runtime_handle.clone();
         self.agent_state = AgentState::Processing;
         self.status_message = Some("Rewinding...".to_string());
-        runtime_handle.spawn(async move {
-            let cx = asupersync::Cx::for_request();
-            let checkpoint = {
-                let Ok(guard) = OwnedMutexGuard::lock(Arc::clone(&session), &cx).await else {
-                    let _ = crate::interactive::enqueue_pi_event(
-                        &event_tx,
-                        &cx,
-                        PiMsg::AgentError("Failed to lock session".to_string()),
-                    )
-                    .await;
-                    return;
-                };
-                crate::checkpoint::find_checkpoint(
-                    &guard,
-                    if name.is_empty() {
-                        None
-                    } else {
-                        Some(name.as_str())
-                    },
-                )
-            };
-            let Some(checkpoint) = checkpoint else {
-                let _ = crate::interactive::enqueue_pi_event(
-                    &event_tx,
-                    &cx,
-                    PiMsg::System(if name.is_empty() {
-                        "No checkpoints yet — mark one with /checkpoint".to_string()
-                    } else {
-                        format!("No checkpoint named '{name}'")
-                    }),
-                )
-                .await;
-                return;
-            };
-
-            let span: Vec<crate::model::Message> = {
-                let Ok(agent_guard) = OwnedMutexGuard::lock(Arc::clone(&agent), &cx).await else {
-                    let _ = crate::interactive::enqueue_pi_event(
-                        &event_tx,
-                        &cx,
-                        PiMsg::AgentError("Failed to lock agent".to_string()),
-                    )
-                    .await;
-                    return;
-                };
-                agent_guard.messages()
-                    [checkpoint.message_count.min(agent_guard.messages().len())..]
-                    .to_vec()
-            };
-            if span.is_empty() {
-                let _ = crate::interactive::enqueue_pi_event(
-                    &event_tx,
-                    &cx,
-                    PiMsg::System(format!(
-                        "Nothing to rewind — the active context is already at '{}'.",
-                        checkpoint.name
-                    )),
-                )
-                .await;
-                return;
-            }
-
-            let settings = crate::compaction::ResolvedCompactionSettings {
-                enabled: true,
-                ..Default::default()
-            };
-            let summary = crate::checkpoint::summarize_span(
-                &span,
-                provider,
-                &stream_options,
-                &settings,
-                &privacy,
-            )
-            .await
-            .unwrap_or_else(|err| {
-                format!("(summarization failed: {err}; the span was collapsed without a report)")
-            });
-
-            let outcome = {
-                let Ok(mut agent_guard) = OwnedMutexGuard::lock(Arc::clone(&agent), &cx).await
-                else {
-                    let _ = crate::interactive::enqueue_pi_event(
-                        &event_tx,
-                        &cx,
-                        PiMsg::AgentError("Failed to lock agent".to_string()),
-                    )
-                    .await;
-                    return;
-                };
-                crate::checkpoint::apply_rewind_to_active(&mut agent_guard, &checkpoint, summary)
-            };
-            {
-                let Ok(mut guard) = OwnedMutexGuard::lock(Arc::clone(&session), &cx).await else {
-                    let _ = crate::interactive::enqueue_pi_event(
-                        &event_tx,
-                        &cx,
-                        PiMsg::AgentError("Failed to lock session".to_string()),
-                    )
-                    .await;
-                    return;
-                };
-                guard.append_custom_entry(
-                    "rewind".to_string(),
-                    Some(serde_json::to_value(&outcome).unwrap_or_default()),
-                );
-            }
-            let _ = crate::interactive::enqueue_pi_event(
-                &event_tx,
-                &cx,
-                PiMsg::System(format!(
+        self.runtime_handle.spawn_with_cx(move |cx| async move {
+            // Reuse the SDK's identity-based, provider-authorized transaction:
+            // resolve before summarizing, persist a candidate, then install its
+            // durable projection. No Session lock spans provider callbacks.
+            let result = async {
+                let mut guard = OwnedMutexGuard::lock(agent, &cx).await
+                    .map_err(|err| crate::error::Error::session(format!("Failed to lock agent: {err}")))?;
+                guard.handle.rewind_to_checkpoint((!name.is_empty()).then_some(name.as_str())).await
+            }.await;
+            let message = match result {
+                Ok(outcome) => PiMsg::System(format!(
                     "Rewound to '{}': {} messages collapsed into a report (~{} tokens). The tree kept everything.",
                     outcome.checkpoint, outcome.collapsed_messages, outcome.summary_tokens_estimate
                 )),
-            )
-            .await;
+                Err(error) => PiMsg::AgentError(format!("Rewind refused: {error}")),
+            };
+            let _ = crate::interactive::enqueue_pi_event(&event_tx, &cx, message).await;
         });
         None
     }
@@ -1209,8 +1120,14 @@ impl PiApp {
                 self.status_message = Some("Session busy; try again".to_string());
                 return None;
             };
-            if crate::checkpoint::plan_retry(&session_guard).is_none() {
+            let Some(plan) = crate::checkpoint::plan_retry(&session_guard) else {
                 self.status_message = Some("No user turn to retry".to_string());
+                return None;
+            };
+            if let Err(error) =
+                session_guard.ensure_retry_preserves_active_fold(&plan.abandoned_entry_id)
+            {
+                self.status_message = Some(error.to_string());
                 return None;
             }
             (
@@ -1359,15 +1276,29 @@ impl PiApp {
                     return;
                 }
             };
-            // Fold capability means the policy AND a v4 header. A v3 session is
-            // never upgraded, so an explicit `/compact` or `/unfold` on one gets
-            // a clear refusal here rather than a fold attempt that would fail as
-            // a turn error.
-            if !guard.fold_capability() {
+            // Folding needs capability: the policy AND a v4 header. Unfolding
+            // needs only the durable v4 format, because a fold is a property of
+            // the file: resuming it with the policy unset must still restore the
+            // archived prefix.
+            if fold_id.is_none() && !guard.fold_capability() {
                 finish(PiMsg::AgentError(
                     "lossless-fold requires a newly created session (existing v3 sessions are never upgraded)"
                         .to_string(),
                 ));
+                return;
+            }
+            if fold_id.is_some()
+                && guard.header.version != Some(crate::session::context_fold::FOLD_SESSION_VERSION)
+            {
+                // A fold is a property of the durable file, so `/unfold` needs only
+                // v4 — never the policy. A v3 session holds no folds at all; under
+                // the policy the reason names the version it was created with.
+                let reason = if guard.uses_lossless_folding() {
+                    "lossless-fold requires a newly created session (existing v3 sessions are never upgraded)"
+                } else {
+                    "unfolding requires a session written in format v4"
+                };
+                finish(PiMsg::AgentError(reason.to_string()));
                 return;
             }
             let mut candidate = guard.clone();
@@ -1382,6 +1313,13 @@ impl PiApp {
                     return;
                 }
             };
+            // Validate the staged graph before saving or installing anything.
+            if let Err(err) = candidate.validate_staged_fold_projection() {
+                finish(PiMsg::AgentError(format!(
+                    "Context fold could not be projected, session left unchanged: {err}"
+                )));
+                return;
+            }
             if save_enabled && let Err(err) = candidate.save().await {
                 finish(PiMsg::AgentError(format!(
                     "Context fold not persisted, session left unchanged: {err}"
@@ -1455,6 +1393,18 @@ impl PiApp {
         guard.fold_capability()
     }
 
+    /// Whether the live session holds an active lossless fold. Lossy reduction
+    /// is refused over one regardless of the configured policy, because the
+    /// archive would fall outside the retained projection.
+    fn active_fold_for_session(&self) -> bool {
+        let Ok(guard) = self.session.try_lock() else {
+            // Busy or contended: the staged commit re-checks the live session
+            // before it writes anything.
+            return false;
+        };
+        guard.has_active_fold()
+    }
+
     fn handle_fold_command(&mut self, args: &str) -> Option<Cmd> {
         let trimmed = args.trim();
         if matches!(
@@ -1486,6 +1436,16 @@ impl PiApp {
         // a v3 session under the policy takes the ordinary compaction path.
         if self.fold_capability_for_session() {
             return self.handle_fold_command(args);
+        }
+        // A lossless fold holds context a lossy summarizer cannot account for,
+        // and a compaction row appended after a fold row truncates the rebuild
+        // walk past the archive. Refuse without writing, under any policy.
+        if self.active_fold_for_session() {
+            self.status_message = Some(
+                "an active lossless fold holds the context; lossy compaction would break its exact replay. Unfold it first (/unfold)"
+                    .to_string(),
+            );
+            return None;
         }
         // A session that selected the lossless policy but cannot honor it (a
         // resumed v3 file is never upgraded) gets a clear refusal instead of a
@@ -2460,6 +2420,226 @@ mod tests {
             while stream.next().await.is_some() {}
         });
         serde_json::to_string(&provider.last_capture()).expect("serialize captured context")
+    }
+
+    fn folded_authority_app() -> (
+        TempDir,
+        Arc<FoldReplayProvider>,
+        PiApp,
+        asupersync::channel::mpsc::Receiver<PiMsg>,
+    ) {
+        let temp = TempDir::new().unwrap();
+        let provider = FoldReplayProvider::new();
+        let (mut app, mut events) = build_classic_fold_app(
+            Arc::clone(&provider) as Arc<dyn crate::provider::Provider>,
+            temp.path(),
+            Some(crate::compaction::ReductionPolicy::LosslessFold),
+            Some(crate::session::context_fold::FOLD_SESSION_VERSION),
+        );
+        app.handle_slash_compact("");
+        assert!(deliver_classic_terminal(&mut app, &mut events).starts_with("reset:"));
+        (temp, provider, app, events)
+    }
+
+    fn authority_session_snapshot(app: &PiApp) -> (std::path::PathBuf, Value) {
+        let session = app.session.try_lock().unwrap();
+        (
+            session.path.clone().unwrap(),
+            serde_json::to_value((&session.header, &session.entries)).unwrap(),
+        )
+    }
+
+    fn assert_authority_projection_reopens(app: &PiApp) {
+        let (path, durable) = {
+            let session = app.session.try_lock().unwrap();
+            assert!(session.has_active_fold());
+            (
+                session.path.clone().unwrap(),
+                serde_json::to_value(session.to_messages_for_current_path()).unwrap(),
+            )
+        };
+        let installed = serde_json::to_value(app.agent.try_lock().unwrap().messages()).unwrap();
+        assert_eq!(
+            installed, durable,
+            "live context must equal the durable projection"
+        );
+        let reopened = runtime()
+            .block_on(Session::open(path.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(reopened.to_messages_for_current_path()).unwrap(),
+            installed
+        );
+    }
+
+    #[test]
+    fn classic_rewind_refuses_checkpoint_invalidated_by_unfold_before_summary() {
+        let (_temp, provider, mut app, mut events) = folded_authority_app();
+        app.handle_slash_checkpoint("after-fold");
+        assert!(deliver_classic_terminal(&mut app, &mut events).starts_with("system:"));
+        app.session
+            .try_lock()
+            .unwrap()
+            .append_message(session_user("more turns after checkpoint"));
+        seed_agent_from_session(&app);
+        let fold_id = app
+            .session
+            .try_lock()
+            .unwrap()
+            .newest_active_fold_id()
+            .unwrap();
+        app.handle_slash_unfold(&fold_id);
+        assert!(deliver_classic_terminal(&mut app, &mut events).starts_with("reset:"));
+        {
+            let session = app.session.try_lock().unwrap();
+            let checkpoint =
+                crate::checkpoint::find_checkpoint(&session, Some("after-fold")).unwrap();
+            assert!(
+                session
+                    .context_for_checkpoint(&checkpoint.entry_id.unwrap())
+                    .is_none()
+            );
+        }
+        let (path, before) = authority_session_snapshot(&app);
+        let original = std::fs::read(&path).unwrap();
+        let agent_before = serde_json::to_value(app.agent.try_lock().unwrap().messages()).unwrap();
+        app.handle_slash_rewind("after-fold");
+        let terminal = deliver_classic_terminal(&mut app, &mut events);
+        assert!(
+            terminal.starts_with("error:") && terminal.contains("no longer"),
+            "{terminal}"
+        );
+        assert_eq!(
+            provider.requests.lock().unwrap().len(),
+            0,
+            "invalid identity must not reach summarizer"
+        );
+        assert_eq!(authority_session_snapshot(&app).1, before);
+        assert_eq!(
+            serde_json::to_value(app.agent.try_lock().unwrap().messages()).unwrap(),
+            agent_before
+        );
+        assert!(std::fs::read(path).unwrap() == original);
+    }
+
+    #[test]
+    fn classic_valid_checkpoint_rewind_installs_the_durable_projection() {
+        let (_temp, provider, mut app, mut events) = folded_authority_app();
+        app.handle_slash_checkpoint("current");
+        deliver_classic_terminal(&mut app, &mut events);
+        app.session
+            .try_lock()
+            .unwrap()
+            .append_message(session_user("summarize only this newer span"));
+        seed_agent_from_session(&app);
+        app.handle_slash_rewind("current");
+        let terminal = deliver_classic_terminal(&mut app, &mut events);
+        assert!(terminal.starts_with("system:Rewound"), "{terminal}");
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert_authority_projection_reopens(&app);
+        let request = capture_provider_request(&app, &provider);
+        assert!(request.contains("Context folded losslessly"));
+        assert!(!request.contains("classic authored turn 0"));
+    }
+
+    #[test]
+    fn classic_and_sdk_retry_refuse_crossing_fold_without_provider_or_mutation() {
+        let (_temp, provider, mut app, _events) = folded_authority_app();
+        let (path, before) = authority_session_snapshot(&app);
+        let original = std::fs::read(&path).unwrap();
+        let agent_before = serde_json::to_value(app.agent.try_lock().unwrap().messages()).unwrap();
+        let error = runtime()
+            .block_on(async {
+                app.agent
+                    .try_lock()
+                    .unwrap()
+                    .handle
+                    .prepare_retry_content()
+                    .await
+            })
+            .expect_err("SDK retry must not silently unfold");
+        assert!(error.to_string().contains("PI_FOLD_CONTEXT"));
+        app.handle_slash_retry();
+        assert_eq!(app.agent_state, AgentState::Idle);
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("PI_FOLD_CONTEXT")
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), 0);
+        assert_eq!(authority_session_snapshot(&app).1, before);
+        assert_eq!(
+            serde_json::to_value(app.agent.try_lock().unwrap().messages()).unwrap(),
+            agent_before
+        );
+        assert!(std::fs::read(path).unwrap() == original);
+    }
+
+    #[test]
+    fn classic_and_sdk_retry_of_newer_turn_keep_fold_and_reopen_projection() {
+        for sdk in [false, true] {
+            let (_temp, provider, app, _events) = folded_authority_app();
+            let fold_id = app
+                .session
+                .try_lock()
+                .unwrap()
+                .newest_active_fold_id()
+                .unwrap();
+            app.session
+                .try_lock()
+                .unwrap()
+                .append_message(session_user("newer retry input"));
+            seed_agent_from_session(&app);
+            if sdk {
+                let content = runtime()
+                    .block_on(async {
+                        app.agent
+                            .try_lock()
+                            .unwrap()
+                            .handle
+                            .prepare_retry_content()
+                            .await
+                    })
+                    .expect("SDK newer turn retry");
+                assert!(
+                    matches!(content, crate::model::UserContent::Text(text) if text == "newer retry input")
+                );
+            } else {
+                let (session_id, leaf) = {
+                    let session = app.session.try_lock().unwrap();
+                    (
+                        session.header.id.clone(),
+                        session.leaf_id().map(str::to_string),
+                    )
+                };
+                let commit = runtime()
+                    .block_on(stage_and_commit_retry(
+                        Arc::clone(&app.session),
+                        &session_id,
+                        leaf.as_deref(),
+                        true,
+                        &Cx::for_testing(),
+                    ))
+                    .expect("classic newer turn retry");
+                app.agent
+                    .try_lock()
+                    .unwrap()
+                    .replace_messages(commit.messages_for_agent);
+            }
+            assert_eq!(
+                app.session
+                    .try_lock()
+                    .unwrap()
+                    .newest_active_fold_id()
+                    .as_deref(),
+                Some(fold_id.as_str())
+            );
+            assert_authority_projection_reopens(&app);
+            let request = capture_provider_request(&app, &provider);
+            assert!(request.contains("Context folded losslessly"));
+            assert!(!request.contains("classic authored turn 0"));
+        }
     }
 
     #[test]

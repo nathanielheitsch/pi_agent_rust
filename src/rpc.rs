@@ -398,143 +398,17 @@ fn command_payload_can_advance_rpc_session(
 /// fork.
 type ForkCompletion = Option<(String, Option<String>, String, String)>;
 
-fn select_rpc_user_turn_for_retry<'a>(
-    session: &'a Session,
-) -> Result<Option<(&'a str, &'a UserContent)>> {
-    // Use the durable projection for both read-only command admission and the
-    // later rewind. Compaction and rewind markers must select the same user
-    // turn at both boundaries, without treating generated summaries as input.
-    #[derive(Debug)]
-    enum ProjectedUserTurn<'a> {
-        Input {
-            entry_id: &'a str,
-            content: &'a UserContent,
-        },
-        Other,
-        NotUser,
-    }
-
-    let selected = {
-        let path = session.entries_for_current_path();
-        let last_compaction = path
-            .iter()
-            .rposition(|entry| matches!(entry, SessionEntry::Compaction(_)));
-        let mut projected = if last_compaction.is_some() {
-            vec![ProjectedUserTurn::Other]
-        } else {
-            Vec::new()
-        };
-        let mut checkpoint_positions = HashMap::<String, usize>::new();
-
-        let mut append_entry = |entry: &'a SessionEntry| match entry {
-            SessionEntry::Message(message_entry) => {
-                let projected_turn = match &message_entry.message {
-                    SessionMessage::User { content, .. } => message_entry
-                        .base
-                        .id
-                        .as_deref()
-                        .map_or(ProjectedUserTurn::NotUser, |entry_id| {
-                            ProjectedUserTurn::Input { entry_id, content }
-                        }),
-                    SessionMessage::BashExecution { extra, .. }
-                        if !extra
-                            .get("excludeFromContext")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false) =>
-                    {
-                        ProjectedUserTurn::Other
-                    }
-                    SessionMessage::BranchSummary { .. }
-                    | SessionMessage::CompactionSummary { .. } => ProjectedUserTurn::Other,
-                    _ => ProjectedUserTurn::NotUser,
-                };
-                projected.push(projected_turn);
-            }
-            SessionEntry::BranchSummary(_) => projected.push(ProjectedUserTurn::Other),
-            SessionEntry::Custom(custom) if custom.custom_type == "checkpoint" => {
-                if let Some(id) = &custom.base.id {
-                    checkpoint_positions.insert(id.clone(), projected.len());
-                }
-            }
-            SessionEntry::Custom(custom) if custom.custom_type == "rewind" => {
-                let checkpoint_entry_id = custom
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("checkpointEntryId"))
-                    .and_then(Value::as_str);
-                let Some(boundary) = checkpoint_entry_id
-                    .and_then(|id| checkpoint_positions.get(id))
-                    .copied()
-                else {
-                    return;
-                };
-                projected.truncate(boundary);
-                checkpoint_positions.retain(|_, position| *position <= boundary);
-                let has_report = custom
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("summary"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|summary| !summary.is_empty());
-                if has_report {
-                    projected.push(ProjectedUserTurn::NotUser);
-                }
-            }
-            _ => {}
-        };
-
-        if let Some(compaction_index) = last_compaction {
-            let SessionEntry::Compaction(compaction) = path[compaction_index] else {
-                return Err(Error::session("RPC retry compaction projection drifted"));
-            };
-            let has_kept_entry = path.iter().any(|entry| {
-                entry
-                    .base_id()
-                    .is_some_and(|id| id == &compaction.first_kept_entry_id)
-            });
-            let mut keep = false;
-            let mut past_compaction = false;
-            for (index, entry) in path.iter().enumerate() {
-                if index == compaction_index {
-                    past_compaction = true;
-                }
-                if !keep {
-                    if has_kept_entry {
-                        if entry
-                            .base_id()
-                            .is_some_and(|id| id == &compaction.first_kept_entry_id)
-                        {
-                            keep = true;
-                        } else {
-                            continue;
-                        }
-                    } else if past_compaction {
-                        keep = true;
-                    } else {
-                        continue;
-                    }
-                }
-                append_entry(entry);
-            }
-        } else {
-            for entry in path {
-                append_entry(entry);
-            }
-        }
-
-        projected
-            .into_iter()
-            .rev()
-            .find(|turn| !matches!(turn, ProjectedUserTurn::NotUser))
-    };
-
-    let Some(ProjectedUserTurn::Input { entry_id, content }) = selected else {
+fn select_rpc_user_turn_for_retry(
+    session: &Session,
+) -> Result<Option<crate::checkpoint::RetryContentPlan>> {
+    let Some(plan) = crate::checkpoint::plan_retry_content(session) else {
         return Ok(None);
     };
-    if let UserContent::Blocks(blocks) = content {
+    session.ensure_retry_preserves_active_fold(&plan.abandoned_entry_id)?;
+    if let UserContent::Blocks(blocks) = &plan.content {
         AgentSession::validate_user_content_blocks(blocks)?;
     }
-    Ok(Some((entry_id, content)))
+    Ok(Some(plan))
 }
 
 async fn take_last_rpc_user_turn_for_retry(
@@ -544,56 +418,33 @@ async fn take_last_rpc_user_turn_for_retry(
     // against current durable state, retaining the abandoned original branch.
     let provider_admission = session.provider_admission_gate();
     provider_admission.ensure_allowed()?;
-    let save_enabled = session.save_enabled();
     let cx = AgentCx::for_request();
-    // Provider callbacks may acquire Session actions and the store. Reserve
-    // their outer authority first, without quarantining a read-only plan.
     let _provider_authority = provider_admission
         .acquire_transition_authority(cx.cx())
         .await?;
     let session_actions = session.session_action_admission_gate();
     let _session_action_permit = session_actions.acquire(cx.cx()).await?;
-    let (content, messages) = {
-        let session_store = Arc::clone(&session.session);
-        let mut inner = OwnedMutexGuard::lock(session_store, cx.cx())
-            .await
-            .map_err(|err| Error::session(format!("inner session lock failed: {err}")))?;
-        let mut candidate = inner.clone();
-        let Some((entry_id, content)) = select_rpc_user_turn_for_retry(&candidate)? else {
-            return Ok(None);
-        };
-        let entry_id = entry_id.to_string();
-        let content = content.clone();
-
-        if !candidate.navigate_to(&entry_id) || !candidate.revert_last_user_message() {
-            return Err(Error::session(
-                "RPC retry found a projected user turn but could not rewind to its durable entry",
-            ));
-        }
-        let messages = candidate.to_messages_for_current_path();
-        provider_admission.ensure_allowed()?;
-        provider_admission.block(
-            "retry rewind persistence was interrupted before live installation completed"
-                .to_string(),
-        );
-        if save_enabled
-            && let Err(first_err) = candidate.save().await
-            && let Err(retry_err) = candidate.save().await
-        {
-            let reason = format!(
-                "retry rewind persistence remained indeterminate after an idempotent retry: first failure: {first_err}; retry failure: {retry_err}"
-            );
-            provider_admission.block(reason.clone());
-            return Err(Error::session_persistence(reason));
-        }
-        session.invalidate_background_compaction();
-        *inner = candidate;
-        (content, messages)
+    let session_store = Arc::clone(&session.session);
+    let mut inner = OwnedMutexGuard::lock(session_store, cx.cx())
+        .await
+        .map_err(|err| Error::session(format!("inner session lock failed: {err}")))?;
+    let mut candidate = inner.clone();
+    candidate.ensure_full_v2_hydration_before_save()?;
+    let Some(plan) = select_rpc_user_turn_for_retry(&candidate)? else {
+        return Ok(None);
     };
-
-    session.agent.replace_messages(messages);
-    provider_admission.clear();
-    Ok(Some(content))
+    crate::checkpoint::apply_retry_content_plan(&mut candidate, &plan)
+        .map_err(|error| Error::session(error.to_string()))?;
+    crate::sdk::install_context_candidate(
+        session,
+        &mut inner,
+        candidate,
+        true,
+        &provider_admission,
+        "retry rewind",
+    )
+    .await?;
+    Ok(Some(plan.content))
 }
 
 fn build_user_message(text: &str, attachments: &[ContentBlock]) -> Message {
@@ -4100,6 +3951,15 @@ pub async fn run(
                             .reduce_lossless_context(None, keep_recent_tokens_override, false)
                             .await;
                     }
+                    // An active lossless fold holds context a lossy summarizer
+                    // cannot account for, and a compaction row appended after a
+                    // fold row truncates the rebuild walk past the archive. No
+                    // lossy compact runs over an active fold under any policy.
+                    if guard.has_active_fold().await? {
+                        return Err(Error::session(
+                            "PI_FOLD_LOSSY_CONFLICT: an active lossless fold holds the context; lossy compaction would break its exact replay. Unfold it first (/unfold)",
+                        ));
+                    }
                     // An explicit compact on a session that selected the lossless
                     // policy but cannot fold (a resumed v3 file is never upgraded)
                     // refuses with the reason rather than quietly running the lossy
@@ -4172,6 +4032,17 @@ pub async fn run(
                         Some(details_value.clone()),
                         None,
                     );
+                    // Validate the STAGED graph before anything is saved or
+                    // installed: a cut resuming after a fold row omits the
+                    // archive from the rebuild walk entirely.
+                    if crate::session::context_fold::compaction_cut_skips_a_fold(
+                        &candidate.entries_for_current_path(),
+                    ) {
+                        return Err(Error::session(
+                            "PI_FOLD_LOSSY_CONFLICT: the compaction cut resumes after an active lossless fold and would omit its archive",
+                        ));
+                    }
+                    candidate.validate_staged_fold_projection()?;
                     // Post-compaction context estimate (heuristic, ignores usage).
                     let tokens_after = crate::compaction::estimate_entries_context_tokens(
                         &candidate.entries_for_current_path(),
@@ -4269,105 +4140,26 @@ pub async fn run(
                     let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &cx)
                         .await
                         .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
-                    let mut state = OwnedMutexGuard::lock(Arc::clone(&shared_state), &cx)
-                        .await
-                        .map_err(|err| Error::session(format!("state lock failed: {err}")))?;
-                    state.bind_provider_admission(guard.provider_admission_gate());
-                    state.ensure_session_advancement_allowed()?;
-                    let session_store = Arc::clone(&guard.session);
-                    let mut inner = OwnedMutexGuard::lock(session_store, &cx)
-                        .await
-                        .map_err(|err| {
-                            Error::session(format!("inner session lock failed: {err}"))
-                        })?;
-                    let checkpoint = crate::checkpoint::find_checkpoint(&inner, name.as_deref());
-                    let Some(checkpoint) = checkpoint else {
-                        return Err(Error::validation(name.as_ref().map_or_else(
-                            || "No checkpoints yet".to_string(),
-                            |name| format!("No checkpoint named '{name}'"),
-                        )));
-                    };
-                    let messages = guard.agent.messages().to_vec();
-                    let span: Vec<Message> =
-                        messages[checkpoint.message_count.min(messages.len())..].to_vec();
-                    if span.is_empty() {
-                        return Ok(json!({
-                            "checkpoint": checkpoint.name,
+                    {
+                        let mut state = OwnedMutexGuard::lock(Arc::clone(&shared_state), &cx)
+                            .await
+                            .map_err(|err| Error::session(format!("state lock failed: {err}")))?;
+                        state.bind_provider_admission(guard.provider_admission_gate());
+                        state.ensure_session_advancement_allowed()?;
+                    }
+                    // The shared transaction acquires provider authority before
+                    // Session actions/store, and releases both for callbacks.
+                    match crate::sdk::rewind_checkpoint_context(&mut guard, name.as_deref()).await?
+                    {
+                        crate::sdk::CheckpointRewindResult::Rewound(outcome) => {
+                            Ok(serde_json::to_value(outcome)?)
+                        }
+                        crate::sdk::CheckpointRewindResult::AtCheckpoint { name } => Ok(json!({
+                            "checkpoint": name,
                             "collapsedMessages": 0,
                             "note": "active context already at checkpoint"
-                        }));
+                        })),
                     }
-                    guard.invalidate_background_compaction();
-                    let _provider_transition = state.provider_admission.acquire(&cx).await?;
-                    state.provider_admission.ensure_allowed()?;
-                    let provider = guard.agent.provider();
-                    let stream_options = guard.agent.stream_options().clone();
-                    let settings = crate::compaction::ResolvedCompactionSettings {
-                        enabled: true,
-                        ..Default::default()
-                    };
-                    let privacy = guard.agent.compaction_privacy();
-                    let summary = crate::checkpoint::summarize_span(
-                        &span,
-                        provider,
-                        &stream_options,
-                        &settings,
-                        &privacy,
-                    )
-                    .await
-                    .unwrap_or_else(|err| {
-                        format!("(summarization failed: {err}; collapsed without a report)")
-                    });
-                    let mut agent_messages = messages;
-                    agent_messages.truncate(checkpoint.message_count.min(agent_messages.len()));
-                    let collapsed = span.len();
-                    if !summary.is_empty() {
-                        agent_messages.push(Message::User(UserMessage {
-                            content: UserContent::Text(crate::checkpoint::rewind_report_text(
-                                &checkpoint.name,
-                                &summary,
-                            )),
-                            timestamp: 0,
-                        }));
-                    }
-                    let outcome = crate::checkpoint::RewindOutcome {
-                        schema: crate::checkpoint::CHECKPOINT_SCHEMA.to_string(),
-                        checkpoint: checkpoint.name.clone(),
-                        checkpoint_entry_id: checkpoint.entry_id.clone(),
-                        collapsed_messages: collapsed,
-                        summary: summary.clone(),
-                        summary_tokens_estimate: (summary.len() / 4) as u64,
-                        tree_preserved: true,
-                    };
-                    let mut candidate = inner.clone();
-                    candidate.append_custom_entry(
-                        "rewind".to_string(),
-                        Some(serde_json::to_value(&outcome).unwrap_or_default()),
-                    );
-                    let save_enabled = guard.save_enabled();
-                    if save_enabled {
-                        state.provider_admission.block(
-                            "rewind persistence was interrupted before live installation completed"
-                                .to_string(),
-                        );
-                    }
-                    if save_enabled
-                        && let Err(first_err) = candidate.save().await
-                            && let Err(retry_err) = candidate.save().await
-                        {
-                            let reason = format!(
-                                "rewind persistence remained indeterminate after an idempotent retry: first failure: {first_err}; retry failure: {retry_err}"
-                            );
-                            state.provider_admission.block(reason.clone());
-                            return Err(Error::session_persistence(reason));
-                        }
-                    guard.invalidate_background_compaction();
-                    *inner = candidate;
-                    guard.agent.replace_messages(agent_messages);
-                    if save_enabled {
-                        state.provider_admission.clear();
-                    }
-                    Ok(serde_json::to_value(&outcome)?)
                 }
                 .await;
                 match result {
@@ -14502,7 +14294,7 @@ async fn maybe_auto_compact(
     // fold. A policy-selected v3 session falls through to ordinary automatic
     // compaction below, exactly as it did before the fold policy existed.
     let fold_capable = async {
-        let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), cx.cx())
+        let guard = OwnedMutexGuard::lock(Arc::clone(&session), cx.cx())
             .await
             .ok()?;
         guard.fold_capability().await.ok()
@@ -14545,6 +14337,19 @@ async fn maybe_auto_compact(
                 .err()
                 .map(|error| format!("{error}; no reduction applied")),
         }));
+        return;
+    }
+    let fold_active = async {
+        let guard = OwnedMutexGuard::lock(Arc::clone(&session), cx.cx())
+            .await
+            .ok()?;
+        guard.has_active_fold().await.ok()
+    }
+    .await
+    .unwrap_or(false);
+    if fold_active {
+        // Only the remaining path is lossy. Never discard an active archive
+        // when a folded session resumes with the policy unset.
         return;
     }
     let (origin_session_id, path_entries, context_window, reserve_tokens, settings) = {
@@ -14695,6 +14500,20 @@ async fn maybe_auto_compact(
                     Some(details_value.clone()),
                     None,
                 );
+                // Validate the staged graph before anything is saved or installed.
+                if crate::session::context_fold::compaction_cut_skips_a_fold(
+                    &candidate.entries_for_current_path(),
+                ) {
+                    emit_auto_compaction_error(
+                        &out_tx,
+                        "PI_FOLD_LOSSY_CONFLICT: the compaction cut resumes after an active lossless fold and would omit its archive",
+                    );
+                    return;
+                }
+                if let Err(error) = candidate.validate_staged_fold_projection() {
+                    emit_auto_compaction_error(&out_tx, error.to_string());
+                    return;
+                }
                 // Post-compaction context estimate (heuristic, ignores usage).
                 let tokens_after = crate::compaction::estimate_entries_context_tokens(
                     &candidate.entries_for_current_path(),
@@ -17389,6 +17208,522 @@ mod tests {
     fn build_test_agent_session(session: Session) -> AgentSession {
         let provider: Arc<dyn Provider> = Arc::new(NoopProvider);
         build_test_agent_session_with_provider(session, provider)
+    }
+
+    #[derive(Clone, Copy)]
+    enum RewindProbeAction {
+        Read,
+        Append,
+        Header,
+        Pending,
+    }
+
+    type RewindAuthorityProbes = Arc<std::sync::Mutex<Vec<(bool, bool)>>>;
+
+    struct RewindAuthorityProbe {
+        store: Arc<asupersync::sync::Mutex<Session>>,
+        actions: SessionActionAdmissionGate,
+        action: RewindProbeAction,
+        probes: RewindAuthorityProbes,
+    }
+
+    #[async_trait]
+    impl Provider for RewindAuthorityProbe {
+        fn name(&self) -> &'static str {
+            "test-provider"
+        }
+        fn api(&self) -> &'static str {
+            "test-api"
+        }
+        fn model_id(&self) -> &'static str {
+            "test-model"
+        }
+
+        async fn stream(
+            &self,
+            _context: &crate::provider::Context<'_>,
+            _options: &crate::provider::StreamOptions,
+        ) -> Result<Pin<Box<dyn futures::Stream<Item = Result<crate::model::StreamEvent>> + Send>>>
+        {
+            let cx = AgentCx::for_current_or_request();
+            let mut action = Box::pin(self.actions.acquire(cx.cx()));
+            let action_permit = match futures::poll!(action.as_mut()) {
+                std::task::Poll::Ready(Ok(permit)) => Some(permit),
+                _ => None,
+            };
+            {
+                let mut session = self.store.try_lock().ok();
+                self.probes
+                    .lock()
+                    .unwrap()
+                    .push((session.is_some(), action_permit.is_some()));
+                if let Some(session) = session.as_mut() {
+                    match self.action {
+                        RewindProbeAction::Append => {
+                            session.append_custom_entry("rewind-callback".to_string(), None);
+                        }
+                        RewindProbeAction::Header => {
+                            session.header.additional_roots =
+                                Some(vec!["/rewind-callback".to_string()]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            drop(action_permit);
+            drop(action);
+            if matches!(self.action, RewindProbeAction::Pending) {
+                return futures::future::pending().await;
+            }
+            let message = (*rpc_test_assistant_message("authority summary")).clone();
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                crate::model::StreamEvent::Done {
+                    reason: StopReason::Stop,
+                    message,
+                },
+            )])))
+        }
+    }
+
+    fn rewind_authority_fixture(
+        dir: &Path,
+        action: RewindProbeAction,
+    ) -> (AgentSession, RewindAuthorityProbes) {
+        let mut inner = Session::create_with_dir(Some(dir.to_path_buf()));
+        let messages = inner.to_messages_for_current_path();
+        crate::checkpoint::mark_checkpoint(&mut inner, "start", None, &messages);
+        inner.append_model_message(build_user_message("summarize this authored turn", &[]));
+        let tools = ToolRegistry::new(&[], dir, None);
+        let mut session = AgentSession::new(
+            Agent::new(Arc::new(NoopProvider), tools, AgentConfig::default()),
+            Arc::new(asupersync::sync::Mutex::new(inner)),
+            true,
+            ResolvedCompactionSettings::default(),
+        );
+        let probes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        session.agent.set_provider(Arc::new(RewindAuthorityProbe {
+            store: Arc::clone(&session.session),
+            actions: session.session_action_admission_gate(),
+            action,
+            probes: Arc::clone(&probes),
+        }));
+        let messages = session
+            .session
+            .try_lock()
+            .unwrap()
+            .to_messages_for_current_path();
+        session.agent.replace_messages(messages);
+        (session, probes)
+    }
+
+    async fn queue_rewind_request() -> (mpsc::Sender<String>, mpsc::Receiver<String>) {
+        let (sender, receiver) = mpsc::channel(4);
+        sender
+            .send(
+                &asupersync::Cx::for_testing(),
+                json!({"id":"rewind-probe", "type":"rewind", "name":"start"}).to_string(),
+            )
+            .await
+            .unwrap();
+        (sender, receiver)
+    }
+
+    async fn drive_rewind_response(
+        mut server: Pin<&mut impl std::future::Future<Output = Result<()>>>,
+        output: &Receiver<String>,
+    ) -> Value {
+        futures::future::poll_fn(|cx| {
+            assert!(server.as_mut().poll(cx).is_pending(), "stdin is still open");
+            for line in output.try_iter() {
+                let value: Value = serde_json::from_str(&line).unwrap();
+                if value["id"] == "rewind-probe" {
+                    return std::task::Poll::Ready(value);
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    #[test]
+    fn rpc_rewind_callback_has_store_and_action_authority_without_locks() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        runtime.block_on(async {
+            for action in [
+                RewindProbeAction::Read,
+                RewindProbeAction::Append,
+                RewindProbeAction::Header,
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut session, probes) = rewind_authority_fixture(dir.path(), action);
+                session.persist_session().await.unwrap();
+                let store = Arc::clone(&session.session);
+                let admission = session.provider_admission_gate();
+                let path = store.try_lock().unwrap().path.clone().unwrap();
+                let before_file = std::fs::read(&path).unwrap();
+                let before_context = serde_json::to_value(session.agent.messages()).unwrap();
+                let options = build_test_rpc_options(&handle, dir.path().join("auth.json"));
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel(32);
+                let (sender, receiver) = queue_rewind_request().await;
+                let mut server = Box::pin(run(session, options, receiver, out_tx));
+                let response = drive_rewind_response(server.as_mut(), &out_rx).await;
+                assert_eq!(
+                    *probes.lock().unwrap(),
+                    vec![(true, true)],
+                    "actual RPC summary must call once without holding Session/actions"
+                );
+                let live = store.try_lock().unwrap();
+                if matches!(action, RewindProbeAction::Read) {
+                    assert_eq!(response["success"], true, "{response}");
+                    assert!(live.entries.iter().any(
+                        |e| matches!(e, SessionEntry::Custom(c) if c.custom_type == "rewind")
+                    ));
+                } else {
+                    assert_eq!(response["success"], false, "{response}");
+                    assert!(
+                        response["error"].as_str().unwrap().contains("Session changed while"),
+                        "{response}"
+                    );
+                    // Inspect before EOF: graceful RPC shutdown may legitimately
+                    // flush the callback's own accepted edits later.
+                    assert_eq!(std::fs::read(&path).unwrap(), before_file);
+                    assert_eq!(
+                        serde_json::to_value(live.to_messages_for_current_path()).unwrap(),
+                        before_context
+                    );
+                    match action {
+                        RewindProbeAction::Append => assert!(live.entries.iter().any(
+                            |e| matches!(e, SessionEntry::Custom(c) if c.custom_type == "rewind-callback")
+                        )),
+                        RewindProbeAction::Header => assert_eq!(
+                            live.header.additional_roots.as_deref(),
+                            Some(["/rewind-callback".to_string()].as_slice())
+                        ),
+                        _ => unreachable!(),
+                    }
+                }
+                admission.ensure_allowed().unwrap();
+                drop(live);
+                drop(sender);
+                server.await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn rpc_rewind_waiting_on_provider_keeps_store_and_actions_available() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, probes) =
+                rewind_authority_fixture(dir.path(), RewindProbeAction::Read);
+            session.persist_session().await.unwrap();
+            let store = Arc::clone(&session.session);
+            let actions = session.session_action_admission_gate();
+            let admission = session.provider_admission_gate();
+            let cx = AgentCx::for_request();
+            let provider_permit = admission.acquire(cx.cx()).await.unwrap();
+            let options = build_test_rpc_options(&handle, dir.path().join("auth.json"));
+            let (out_tx, _out_rx) = std::sync::mpsc::sync_channel(32);
+            let (_sender, receiver) = queue_rewind_request().await;
+            let mut rewind = Box::pin(run(session, options, receiver, out_tx));
+            assert!(futures::poll!(rewind.as_mut()).is_pending());
+            assert!(
+                store.try_lock().is_ok(),
+                "waiting rewind held Session before provider authority"
+            );
+            let mut acquire = Box::pin(actions.acquire(cx.cx()));
+            assert!(matches!(
+                futures::poll!(acquire.as_mut()),
+                std::task::Poll::Ready(Ok(_))
+            ));
+            assert!(probes.lock().unwrap().is_empty());
+            drop(rewind);
+            admission.ensure_allowed().unwrap();
+            drop(provider_permit);
+        });
+    }
+
+    #[test]
+    fn rpc_cancelled_pending_rewind_summary_preserves_live_disk_and_admission() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, probes) =
+                rewind_authority_fixture(dir.path(), RewindProbeAction::Pending);
+            session.persist_session().await.unwrap();
+            let store = Arc::clone(&session.session);
+            let admission = session.provider_admission_gate();
+            let snapshot = {
+                let inner = store.try_lock().unwrap();
+                serde_json::to_value((&inner.header, &inner.entries, inner.leaf_id())).unwrap()
+            };
+            let path = store.try_lock().unwrap().path.clone().unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let options = build_test_rpc_options(&handle, dir.path().join("auth.json"));
+            let (out_tx, _out_rx) = std::sync::mpsc::sync_channel(32);
+            let (_sender, receiver) = queue_rewind_request().await;
+            let mut rewind = Box::pin(run(session, options, receiver, out_tx));
+            assert!(futures::poll!(rewind.as_mut()).is_pending());
+            assert_eq!(*probes.lock().unwrap(), vec![(true, true)]);
+            drop(rewind);
+            let inner = store.try_lock().unwrap();
+            assert_eq!(
+                serde_json::to_value((&inner.header, &inner.entries, inner.leaf_id())).unwrap(),
+                snapshot
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            admission.ensure_allowed().unwrap();
+        });
+    }
+
+    fn direct_folded_retry_session() -> Session {
+        let mut inner = Session::in_memory();
+        inner.header.version = Some(crate::session::context_fold::FOLD_SESSION_VERSION);
+        inner.append_model_message(build_user_message(&"prefix ".repeat(200), &[]));
+        inner.append_model_message(build_user_message("retained user", &[]));
+        inner
+            .fold_oldest(
+                1,
+                &crate::compaction::CompactionPrivacy::from_settings(None),
+            )
+            .unwrap();
+        inner
+    }
+
+    #[test]
+    fn direct_retry_apis_refuse_crossing_fold_before_mutation() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for direct_agent in [false, true] {
+                let mut inner = direct_folded_retry_session();
+                let before =
+                    serde_json::to_value((&inner.header, &inner.entries, inner.leaf_id())).unwrap();
+                if direct_agent {
+                    let mut session = build_test_agent_session(inner);
+                    let messages = session
+                        .session
+                        .try_lock()
+                        .unwrap()
+                        .to_messages_for_current_path();
+                    session.agent.replace_messages(messages);
+                    let context = serde_json::to_value(session.agent.messages()).unwrap();
+                    let error = session.revert_last_user_message().await.unwrap_err();
+                    assert!(error.to_string().contains("PI_FOLD_CONTEXT"));
+                    assert_eq!(
+                        serde_json::to_value(session.agent.messages()).unwrap(),
+                        context
+                    );
+                    let inner = session.session.try_lock().unwrap();
+                    assert_eq!(
+                        serde_json::to_value((&inner.header, &inner.entries, inner.leaf_id()))
+                            .unwrap(),
+                        before
+                    );
+                } else {
+                    let error = inner.revert_last_user_message().unwrap_err();
+                    assert!(error.to_string().contains("PI_FOLD_CONTEXT"));
+                    assert_eq!(
+                        serde_json::to_value((&inner.header, &inner.entries, inner.leaf_id()))
+                            .unwrap(),
+                        before,
+                        "public Session retry silently unfolded"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn direct_retry_newer_native_turn_preserves_fold_and_durable_projection() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let mut inner = direct_folded_retry_session();
+            let fold_id = inner.newest_active_fold_id().unwrap();
+            let content =
+                UserContent::Blocks(vec![ContentBlock::Text(TextContent::new("native input"))]);
+            let user_id = inner.append_message(SessionMessage::User {
+                content,
+                timestamp: Some(123),
+            });
+            let mut raw = inner.clone();
+            assert!(raw.revert_last_user_message().unwrap());
+            assert_eq!(
+                raw.newest_active_fold_id().as_deref(),
+                Some(fold_id.as_str())
+            );
+            let tools = ToolRegistry::new(&[], dir.path(), None);
+            inner.session_dir = Some(dir.path().to_path_buf());
+            let mut session = AgentSession::new(
+                Agent::new(Arc::new(NoopProvider), tools, AgentConfig::default()),
+                Arc::new(asupersync::sync::Mutex::new(inner)),
+                true,
+                ResolvedCompactionSettings::default(),
+            );
+            assert!(session.revert_last_user_message().await.unwrap());
+            let inner = session.session.try_lock().unwrap();
+            assert!(inner.get_entry(&user_id).is_some());
+            assert_eq!(
+                inner.newest_active_fold_id().as_deref(),
+                Some(fold_id.as_str())
+            );
+            let installed = serde_json::to_value(session.agent.messages()).unwrap();
+            assert_eq!(
+                serde_json::to_value(inner.to_messages_for_current_path()).unwrap(),
+                installed
+            );
+            let path = inner.path.clone().unwrap();
+            drop(inner);
+            let reopened = Session::open(path.to_str().unwrap()).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(reopened.to_messages_for_current_path()).unwrap(),
+                installed
+            );
+            let bytes = std::fs::read(&path).unwrap();
+            let before = {
+                let inner = session.session.try_lock().unwrap();
+                serde_json::to_value((&inner.header, &inner.entries, inner.leaf_id())).unwrap()
+            };
+            let error = session.revert_last_user_message().await.unwrap_err();
+            assert!(error.to_string().contains("PI_FOLD_CONTEXT"));
+            assert_eq!(
+                serde_json::to_value(session.agent.messages()).unwrap(),
+                installed
+            );
+            let inner = session.session.try_lock().unwrap();
+            assert_eq!(
+                serde_json::to_value((&inner.header, &inner.entries, inner.leaf_id())).unwrap(),
+                before
+            );
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            session.ensure_provider_reentry_allowed().unwrap();
+        });
+    }
+
+    #[test]
+    fn public_rewind_refuses_invalidated_fold_checkpoint_before_provider() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, probes) =
+                rewind_authority_fixture(dir.path(), RewindProbeAction::Read);
+            {
+                let mut inner = session.session.try_lock().unwrap();
+                *inner = direct_folded_retry_session();
+                inner.session_dir = Some(dir.path().to_path_buf());
+                let messages = inner.to_messages_for_current_path();
+                crate::checkpoint::mark_checkpoint(&mut inner, "folded", None, &messages);
+                inner.append_model_message(build_user_message("newer turn", &[]));
+                inner.unfold_latest("").unwrap();
+                session
+                    .agent
+                    .replace_messages(inner.to_messages_for_current_path());
+            }
+            session.persist_session().await.unwrap();
+            let store = Arc::clone(&session.session);
+            let before = {
+                let inner = store.try_lock().unwrap();
+                serde_json::to_value((&inner.header, &inner.entries, inner.leaf_id())).unwrap()
+            };
+            let path = store.try_lock().unwrap().path.clone().unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let context = serde_json::to_value(session.agent.messages()).unwrap();
+            let error = crate::checkpoint::apply_rewind_to_active(&mut session, Some("folded"))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("no longer"));
+            assert!(probes.lock().unwrap().is_empty());
+            assert_eq!(
+                serde_json::to_value(session.agent.messages()).unwrap(),
+                context
+            );
+            let inner = store.try_lock().unwrap();
+            assert_eq!(
+                serde_json::to_value((&inner.header, &inner.entries, inner.leaf_id())).unwrap(),
+                before
+            );
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            session.ensure_provider_reentry_allowed().unwrap();
+        });
+    }
+
+    #[test]
+    fn retry_selectors_share_missing_identity_and_native_summary_barriers() {
+        for barrier in [
+            SessionMessage::User {
+                content: UserContent::Text("missing provenance".to_string()),
+                timestamp: Some(1),
+            },
+            SessionMessage::BranchSummary {
+                summary: "branch authority".to_string(),
+                from_id: "branch".to_string(),
+            },
+            SessionMessage::CompactionSummary {
+                summary: "compaction authority".to_string(),
+                tokens_before: 100,
+            },
+        ] {
+            let mut inner = Session::in_memory();
+            inner.append_model_message(build_user_message("older authored input", &[]));
+            inner.append_message(barrier);
+            if let Some(SessionEntry::Message(entry)) = inner.entries.last_mut()
+                && matches!(entry.message, SessionMessage::User { .. })
+            {
+                entry.base.id = None;
+            }
+            assert!(crate::checkpoint::plan_retry_content(&inner).is_none());
+            assert!(select_rpc_user_turn_for_retry(&inner).unwrap().is_none());
+            assert!(!inner.revert_last_user_message().unwrap());
+        }
+    }
+
+    #[test]
+    fn rpc_empty_checkpoint_rewind_is_success_without_provider_request() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, probes) =
+                rewind_authority_fixture(dir.path(), RewindProbeAction::Read);
+            {
+                let mut inner = session.session.try_lock().unwrap();
+                let messages = inner.to_messages_for_current_path();
+                crate::checkpoint::mark_checkpoint(&mut inner, "start", None, &messages);
+            }
+            session.persist_session().await.unwrap();
+            let store = Arc::clone(&session.session);
+            let path = store.try_lock().unwrap().path.clone().unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let options = build_test_rpc_options(&handle, dir.path().join("auth.json"));
+            let (out_tx, out_rx) = std::sync::mpsc::sync_channel(32);
+            let (sender, receiver) = queue_rewind_request().await;
+            let mut server = Box::pin(run(session, options, receiver, out_tx));
+            let response = drive_rewind_response(server.as_mut(), &out_rx).await;
+            assert_eq!(response["success"], true);
+            assert_eq!(response["data"]["collapsedMessages"], 0);
+            assert!(probes.lock().unwrap().is_empty());
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            drop(sender);
+            server.await.unwrap();
+        });
     }
 
     fn rpc_test_assistant_message(text: &str) -> Arc<AssistantMessage> {
@@ -20435,8 +20770,9 @@ export default function init(pi) {
                         .expect("retry selection session"); // ubs:ignore[rust.ownership.unwrap-expect] -- Inspect original retry ownership.
                     let retry_target = select_rpc_user_turn_for_retry(&inner) // ubs:ignore[rust.ownership.unwrap-expect] -- Capped authored request remains retryable.
                         .expect("retry target selection")
-                        .expect("authored retry target");
-                    assert!(matches!(retry_target.1, UserContent::Text(text) if text == prompt)); // ubs:ignore[rust.panic.assert-macros] -- Queued controls must not become the retry target.
+                        .expect("authored retry target")
+                        .content;
+                    assert!(matches!(retry_target, UserContent::Text(text) if text == prompt)); // ubs:ignore[rust.panic.assert-macros] -- Queued controls must not become the retry target.
                     let entries = inner
                         .entries_for_current_path()
                         .into_iter()

@@ -118,89 +118,88 @@ fn mark_twenty_turns_rewind_tree_preserved() {
     let harness = TestHarness::new(case);
     let root = harness.temp_path(".");
     let mut agent = build_agent(&root);
-    let mut session = Session::in_memory();
+    let mut session = Session::create_with_dir(Some(harness.temp_path("sessions")));
 
-    // Pre-checkpoint context: 2 messages.
-    agent.add_message(user_text("foundation one"));
-    agent.add_message(user_text("foundation two"));
+    // Author the durable tree, not an unrelated live-only Agent transcript.
+    session.append_model_message(user_text("foundation one"));
+    session.append_model_message(user_text("foundation two"));
+    let messages = session.to_messages_for_current_path();
     let checkpoint = pi::checkpoint::mark_checkpoint(
         &mut session,
         "alpha",
         Some("before exploration"),
-        agent.messages(),
+        &messages,
     );
+    assert_eq!(checkpoint.message_count, 2);
+    let turns: [(Message, Message); 20] = std::array::from_fn(|index| {
+        (
+            user_text(&format!("exploration turn {index}")),
+            assistant_text(&format!("assistant reply {index}")),
+        )
+    });
+    for (user, assistant) in turns {
+        session.append_model_message(user);
+        session.append_model_message(assistant);
+    }
+    assert_eq!(session.to_messages_for_current_path().len(), 42);
+    let original_ids: Vec<_> = session
+        .entries
+        .iter()
+        .filter_map(|entry| entry.base_id().cloned())
+        .collect();
+    agent.replace_messages(session.to_messages_for_current_path());
+    let store = Arc::new(asupersync::sync::Mutex::new(session));
+    let mut session = pi::agent::AgentSession::new(
+        agent,
+        Arc::clone(&store),
+        true,
+        pi::compaction::ResolvedCompactionSettings::default(),
+    );
+    let outcome = block_on_local(pi::checkpoint::apply_rewind_to_active(
+        &mut session,
+        Some("alpha"),
+    ))
+    .expect("identity-authorized durable rewind");
     harness
         .log()
-        .info("verify", format!("checkpoint: {checkpoint:?}"));
-    assert_eq!(checkpoint.message_count, 2);
-
-    // 20 more turns (40 messages: user + assistant pairs).
-    for index in 0..20 {
-        agent.add_message(user_text(&format!("exploration turn {index}")));
-        agent.add_message(user_text(&format!("assistant reply {index}")));
-    }
-    assert_eq!(agent.messages().len(), 42);
-
-    // Rewind: summarize the span (messages 2..42) and collapse it.
-    let span: Vec<Message> = agent.messages()[checkpoint.message_count..].to_vec(); // ubs:ignore bounded by construction
-    let settings = pi::compaction::ResolvedCompactionSettings {
-        enabled: true,
-        ..Default::default()
-    };
-    let summary = block_on_local(pi::checkpoint::summarize_span(
-        &span,
-        Arc::new(SummaryProvider),
-        &StreamOptions {
-            api_key: Some("test-key".to_string()),
-            ..StreamOptions::default()
-        },
-        &settings,
-        &agent.compaction_privacy(),
-    ))
-    .expect("summarize");
-    assert!(summary.contains("REPORT"));
-
-    let outcome = pi::checkpoint::apply_rewind_to_active(&mut agent, &checkpoint, summary);
-    harness.log().info(
-        "verify",
-        format!(
-            "rewind outcome: collapsed={} tokens={}",
-            outcome.collapsed_messages, outcome.summary_tokens_estimate
-        ),
-    );
+        .info("verify", format!("rewind outcome: {outcome:?}"));
     assert_eq!(outcome.collapsed_messages, 40);
-    // Active context: 2 foundation + 1 report.
-    assert_eq!(agent.messages().len(), 3);
-    let report = &agent.messages()[2]; // ubs:ignore length asserted above
-    let report_text = match report {
-        Message::User(user) => match &user.content {
-            UserContent::Text(text) => text.clone(),
-            UserContent::Blocks(_) => String::new(),
-        },
-        _ => String::new(),
+    assert_eq!(session.agent.messages().len(), 3);
+    let report = &session.agent.messages()[2]; // ubs:ignore length asserted above
+    let Message::User(UserMessage {
+        content: UserContent::Text(report),
+        ..
+    }) = report
+    else {
+        panic!("expected a rewind report");
     };
-    assert!(
-        report_text.contains("[REWIND REPORT: alpha]"),
-        "{report_text}"
+    assert!(report.contains("[REWIND REPORT: alpha]"), "{report}");
+    assert!(report.contains("REPORT"), "{report}");
+    let durable = store.try_lock().unwrap();
+    for id in original_ids {
+        assert!(
+            durable.get_entry(&id).is_some(),
+            "rewind lost original entry {id}"
+        );
+    }
+    let checkpoint_found = pi::checkpoint::find_checkpoint(&durable, Some("alpha")).unwrap();
+    assert_eq!(checkpoint_found.entry_id, checkpoint.entry_id);
+    assert_eq!(
+        durable.entries.len(),
+        44,
+        "42 messages + checkpoint + rewind"
     );
-    assert!(report_text.contains("REPORT"), "{report_text}");
-
-    // The tree kept everything: session entries still include originals.
-    let checkpoint_found = pi::checkpoint::find_checkpoint(&session, Some("alpha")).expect("find");
-    assert_eq!(checkpoint_found.name, "alpha");
-    session.append_custom_entry(
-        "rewind".to_string(),
-        Some(serde_json::to_value(&outcome).expect("outcome json")),
+    let installed = serde_json::to_value(session.agent.messages()).unwrap();
+    assert_eq!(
+        serde_json::to_value(durable.to_messages_for_current_path()).unwrap(),
+        installed
     );
-    let entries = session.entries_for_current_path();
-    harness.log().info(
-        "verify",
-        format!("tree entries after rewind: {}", entries.len()),
-    );
-    assert!(
-        entries.len() >= 2,
-        "tree retains entries (append-only): {}",
-        entries.len()
+    let path = durable.path.clone().unwrap();
+    drop(durable);
+    let reopened = block_on_local(Session::open(path.to_str().unwrap())).unwrap();
+    assert_eq!(
+        serde_json::to_value(reopened.to_messages_for_current_path()).unwrap(),
+        installed
     );
     finish_case(&harness, case);
 }

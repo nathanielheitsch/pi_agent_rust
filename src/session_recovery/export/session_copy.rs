@@ -22,7 +22,7 @@ const NOTICE: &str = "This is an explicitly requested text-only recovery copy, n
     Reattach the original media before relying on it. No historical tool was executed by recovery.";
 
 impl Session {
-    /// Create a NEW version-3 JSONL session from a strictly recovered transcript.
+    /// Create a NEW JSONL session, preserving the source's version (3 or 4).
     ///
     /// This is an explicit lossy fork, never a fallback in `open` or `save`.
     /// Every original branch and session-wide record is retained, with the
@@ -247,7 +247,8 @@ impl PreparedCopy {
         // Check the exact native schema before creating any destination. The
         // inspection envelope itself is never written as a session transcript.
         let _ = SessionHeader::deserialize(&header)?;
-        let _ = SessionEntry::deserialize(&notice)?;
+        let native_notice = SessionEntry::deserialize(&notice)?;
+        report.validate_folds(&path, Some(&native_notice), owner)?;
         let prepared = Self {
             session_id,
             header,

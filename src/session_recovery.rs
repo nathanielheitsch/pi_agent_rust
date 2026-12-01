@@ -3,7 +3,7 @@
 //! This is not a degraded `Session::open`: the result has no persistence or
 //! provider operations. Native image/media blocks are omitted without opening
 //! their data or sidecars. Normal session loading keeps its integrity checks.
-//! Only version-3 transcripts with explicit, unambiguous entry IDs are accepted.
+//! Only version-3/4 transcripts with explicit, unambiguous entry IDs are accepted.
 //! The source is read twice and compared by digest and file identity; this
 //! detects observed changes, not an atomic snapshot against a hostile writer.
 
@@ -65,13 +65,24 @@ fn check_owner(owner: &AgentCx) -> Result<()> {
 
 /// One validated native record, with only native image/media content replaced.
 /// The original line number and graph identities are retained for inspection.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveredEntry {
     line: usize,
     id: String,
     parent_id: Option<String>,
     record: Value,
+}
+
+impl std::fmt::Debug for RecoveredEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RecoveredEntry")
+            .field("line", &self.line)
+            .field("id", &self.id)
+            .field("parent_id", &self.parent_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RecoveredEntry {
@@ -149,6 +160,70 @@ impl RecoveryReport {
     pub fn source_sha256(&self) -> &str {
         &self.source_sha256
     }
+
+    /// Validate the exact omission-adjusted graph and selected provider path.
+    /// Archives stay opaque durable records: recovery never repairs their bytes.
+    fn validate_folds(
+        &self,
+        path: &[usize],
+        trailing: Option<&SessionEntry>,
+        owner: &AgentCx,
+    ) -> Result<()> {
+        check_owner(owner)?;
+        if !self
+            .entries
+            .iter()
+            .any(|entry| entry.record["type"] == "context_fold")
+        {
+            return Ok(());
+        }
+        let version = SessionHeader::deserialize(&self.header)?.version;
+        let mut entries = self
+            .entries
+            .iter()
+            .map(|entry| {
+                check_owner(owner)?;
+                SessionEntry::deserialize(&entry.record)
+                    .map_err(|_| invalid("invalid native recovery record"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // A recovery copy adds a terminal. Its notice must participate in the
+        // same whole-graph structural checks and aggregate replay budget as
+        // every original branch, not only a separately budgeted selected walk.
+        entries.extend(trailing.cloned());
+        // Recovery requires explicit IDs already; do not synthesize legacy IDs.
+        // Check native graph structure before the fold validator indexes it.
+        crate::session::validate_session_entry_graph(&entries)?;
+        for entry in &self.entries {
+            check_owner(owner)?;
+            if entry.record["type"] == "context_fold" {
+                crate::session::context_fold::admit_fold_entry(
+                    version,
+                    &serde_json::to_string(&entry.record)?,
+                )?;
+            }
+        }
+        let validated = (|| {
+            crate::session::context_fold::validate_entries(version, &entries)?;
+            check_owner(owner)?;
+            let mut selected = path
+                .iter()
+                .map(|index| &entries[*index])
+                .collect::<Vec<_>>();
+            selected.extend(trailing);
+            crate::session::context_fold::validate_path_projection(&selected)
+        })();
+        check_owner(owner)?;
+        validated.map_err(|error| {
+            if self.omissions.is_empty() {
+                error
+            } else {
+                invalid(format!(
+                    "fold validation failed after media omission; archives are never rewritten: {error}"
+                ))
+            }
+        })
+    }
 }
 
 impl Session {
@@ -160,7 +235,7 @@ impl Session {
     }
 }
 
-/// Recover a structurally valid version-3 JSONL transcript without media I/O.
+/// Recover a structurally valid version-3/4 JSONL transcript without media I/O.
 ///
 /// Limits: 512 MiB source, 100 MiB per physical row, 64 MiB retained report
 /// payload, 100,000 entries, one million JSON nodes/keys, 64 nesting levels.
@@ -453,9 +528,11 @@ fn recover(
     let header =
         strict_json::parse(&first, &mut nodes).map_err(|_| invalid("invalid JSON header"))?;
     if header.get("type").and_then(Value::as_str) != Some("session")
-        || header.get("version").and_then(Value::as_u64) != Some(3)
+        || !matches!(header.get("version").and_then(Value::as_u64), Some(3 | 4))
     {
-        return Err(invalid("text recovery requires a version-3 JSONL session"));
+        return Err(invalid(
+            "text recovery requires a version-3 or version-4 JSONL session",
+        ));
     }
     identifier(&header["id"])?;
     let native_header = SessionHeader::deserialize(&header)
@@ -516,6 +593,7 @@ fn recover(
         None => report.entries.last().map(|entry| entry.id.clone()),
     };
     report.active_path = graph(&report.entries, report.selected_leaf.as_deref(), owner)?;
+    report.validate_folds(&report.active_path, None, owner)?;
     let original: [u8; 32] = digest.finalize().into();
     report.source_bytes = limits.source - remaining;
     if report.source_bytes != stamp.length {

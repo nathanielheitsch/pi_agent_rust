@@ -355,7 +355,7 @@ fn readonly_sources_work_without_chmod_and_final_symlinks_are_refused() {
 fn unsupported_session_versions_and_non_jsonl_sources_fail_explicitly() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("unsupported");
-    for version in [json!(1), json!(2), json!(4), Value::Null, json!("3")] {
+    for version in [json!(1), json!(2), json!(5), Value::Null, json!("3")] {
         let mut head = header(None);
         head["version"] = version;
         transcript(&path, &head, &[]);
@@ -375,4 +375,262 @@ fn strict_json_limits_depth_and_preserves_ordinary_json_values() {
     let nested = format!("{}0{}", "[".repeat(65), "]".repeat(65));
     assert!(strict_json::parse(nested.as_bytes(), &mut 1000).is_err());
     assert!(strict_json::parse(b"{} {}", &mut 1000).is_err());
+}
+
+pub(super) fn folded_session() -> Session {
+    let mut session = Session::in_memory();
+    session.header.version = Some(crate::session::context_fold::FOLD_SESSION_VERSION);
+    for text in [
+        "old private prefix ".repeat(200),
+        "middle turn".repeat(20),
+        "recent turn".to_string(),
+    ] {
+        session.append_message(crate::session::SessionMessage::User {
+            content: crate::model::UserContent::Text(text),
+            timestamp: Some(0),
+        });
+    }
+    session
+        .fold_oldest(
+            1,
+            &crate::compaction::CompactionPrivacy::from_settings(None),
+        )
+        .expect("real fold fixture");
+    session
+}
+
+pub(super) fn session_records(session: &Session) -> (Value, Vec<Value>) {
+    let mut header = serde_json::to_value(&session.header).unwrap();
+    header["leafId"] = json!(session.leaf_id());
+    let entries = session
+        .entries
+        .iter()
+        .map(|entry| serde_json::to_value(entry).unwrap())
+        .collect();
+    (header, entries)
+}
+
+#[test]
+fn valid_v4_fold_recovery_preserves_the_durable_format_and_archive() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("folded.jsonl");
+    let (header, records) = session_records(&folded_session());
+    let original = transcript(&path, &header, &records);
+    let report = Session::recover_text(&path).expect("valid v4 recovery");
+    assert_eq!(report.header(), &header);
+    for (recovered, original) in report.entries().iter().zip(&records) {
+        assert_eq!(recovered.record(), original);
+    }
+    let debug = format!("{report:?}");
+    let archive = records.last().unwrap().get("archive").unwrap();
+    assert!(!debug.contains(archive["encoded"].as_str().unwrap()));
+    assert!(!debug.contains(archive["sha256"].as_str().unwrap()));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn v3_fold_is_refused_before_a_recovery_report_exists() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("v3-fold.jsonl");
+    let (mut header, records) = session_records(&folded_session());
+    header["version"] = json!(3);
+    let original = transcript(&path, &header, &records);
+    let error = Session::recover_text(&path).expect_err("v3 cannot carry folds");
+    assert!(error.to_string().contains("PI_FOLD_VERSION"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+/// A terminal path may be valid even when an explicitly selected ancestor is
+/// not: the last compaction excludes a complete fold/unfold pair, while the
+/// earlier compaction excludes an archive that was still active at that point.
+pub(super) fn repaired_terminal_with_invalid_ancestor() -> (Value, Vec<Value>, String) {
+    let mut session = folded_session();
+    let fold = serde_json::to_value(session.entries.last().unwrap()).unwrap();
+    let kept = session.append_message(crate::session::SessionMessage::User {
+        content: crate::model::UserContent::Text("post-fold cut".to_string()),
+        timestamp: Some(0),
+    });
+    session.append_compaction("bad cut".to_string(), kept, 100, None, None);
+    let invalid_leaf = session.leaf_id().unwrap().to_string();
+    let (mut header, mut rows) = session_records(&session);
+    let mut unfolded = fold;
+    unfolded["id"] = json!("closed-fold");
+    unfolded["parentId"] = json!(invalid_leaf);
+    unfolded["operation"] = json!("unfold");
+    unfolded.as_object_mut().unwrap().remove("archive");
+    rows.push(unfolded);
+    rows.push(user("clean-tail", Some("closed-fold"), json!("clean tail")));
+    rows.push(json!({
+        "type":"compaction", "id":"clean-cut", "parentId":"clean-tail",
+        "timestamp":"2026-10-13T00:00:00Z", "summary":"closed pair excluded",
+        "firstKeptEntryId":"clean-tail", "tokensBefore":100
+    }));
+    header["leafId"] = json!("clean-cut");
+    (header, rows, invalid_leaf)
+}
+
+fn invalid_fold_admission_cases(
+    header: &Value,
+    rows: &[Value],
+) -> Vec<(&'static str, Value, Vec<Value>, &'static str)> {
+    let mut v3 = header.clone();
+    v3["version"] = json!(3);
+    let mut unknown = header.clone();
+    unknown["version"] = json!(5);
+    let mut corrupt = rows.to_vec();
+    corrupt.last_mut().unwrap()["archive"]["sha256"] = json!("0".repeat(64));
+    let mut base64 = rows.to_vec();
+    base64.last_mut().unwrap()["archive"]["encoded"] = json!("not-a-base64-archive!");
+    let mut schema = rows.to_vec();
+    schema.last_mut().unwrap()["schema"] = json!(99);
+    vec![
+        ("v3-fold", v3, rows.to_vec(), "PI_FOLD_VERSION"),
+        (
+            "unknown-version",
+            unknown,
+            rows.to_vec(),
+            "version-3 or version-4",
+        ),
+        (
+            "corrupt-archive",
+            header.clone(),
+            corrupt,
+            "PI_FOLD_INTEGRITY",
+        ),
+        (
+            "malformed-base64",
+            header.clone(),
+            base64,
+            "PI_FOLD_INTEGRITY",
+        ),
+        (
+            "unsupported-fold-schema",
+            header.clone(),
+            schema,
+            "PI_FOLD_INTEGRITY",
+        ),
+    ]
+}
+
+pub(super) fn invalid_fold_cases() -> Vec<(&'static str, Value, Vec<Value>, &'static str)> {
+    let session = folded_session();
+    let (header, rows) = session_records(&session);
+    let mut cases = invalid_fold_admission_cases(&header, &rows);
+    let mut unmatched = rows.clone();
+    let fold = unmatched.last_mut().unwrap();
+    fold["operation"] = json!("unfold");
+    fold.as_object_mut().unwrap().remove("archive");
+    cases.push((
+        "unmatched-unfold",
+        header.clone(),
+        unmatched,
+        "PI_FOLD_INTEGRITY",
+    ));
+    let mut changed = rows.clone();
+    changed[0]["message"]["content"] = json!("native text no longer matches archive");
+    cases.push((
+        "native-mismatch",
+        header.clone(),
+        changed,
+        "PI_FOLD_INTEGRITY",
+    ));
+    let mut media = rows.clone();
+    media[0]["message"]["content"] = json!([
+        {"type":"text", "text":"changed prefix"},
+        {"type":"image", "mimeType":"image/png", "data":{"missing":true}}
+    ]);
+    cases.push((
+        "omission-mismatch",
+        header.clone(),
+        media,
+        "archives are never rewritten",
+    ));
+    let mut duplicate = rows.clone();
+    duplicate.push(rows[0].clone());
+    cases.push((
+        "duplicate-id",
+        header.clone(),
+        duplicate,
+        "duplicate entry ID",
+    ));
+    let mut missing = rows.clone();
+    missing[0].as_object_mut().unwrap().remove("id");
+    cases.push(("missing-id", header.clone(), missing, "entry IDs"));
+    let mut cyclic = rows.clone();
+    cyclic[0]["parentId"] = header["leafId"].clone();
+    cases.push(("cycle", header.clone(), cyclic, "cyclic parent graph"));
+    let mut bad_cut = session;
+    let fold_id = bad_cut.leaf_id().unwrap().to_string();
+    let kept = bad_cut.append_message(crate::session::SessionMessage::User {
+        content: crate::model::UserContent::Text("bad branch".to_string()),
+        timestamp: Some(0),
+    });
+    bad_cut.append_compaction("invalid cut".to_string(), kept, 100, None, None);
+    let (bad_header, bad_rows) = session_records(&bad_cut);
+    cases.push((
+        "post-fold-compaction",
+        bad_header,
+        bad_rows,
+        "PI_FOLD_INTEGRITY",
+    ));
+    assert!(bad_cut.navigate_to(&fold_id));
+    bad_cut.append_message(crate::session::SessionMessage::User {
+        content: crate::model::UserContent::Text("selected good sibling".to_string()),
+        timestamp: Some(0),
+    });
+    let (sibling_header, sibling_rows) = session_records(&bad_cut);
+    cases.push((
+        "invalid-sibling",
+        sibling_header,
+        sibling_rows,
+        "PI_FOLD_INTEGRITY",
+    ));
+    let (mut selected_header, selected_rows, invalid_leaf) =
+        repaired_terminal_with_invalid_ancestor();
+    selected_header["leafId"] = json!(invalid_leaf);
+    cases.push((
+        "invalid-selected-ancestor",
+        selected_header,
+        selected_rows,
+        "PI_FOLD_INTEGRITY",
+    ));
+    cases
+}
+
+#[test]
+fn invalid_folds_never_return_reports_or_change_source_and_sidecars() {
+    for (name, header, rows, expected) in invalid_fold_cases() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.jsonl");
+        let original = transcript(&path, &header, &rows);
+        let error = Session::recover_text(&path).expect_err(name).to_string();
+        assert!(error.contains(expected), "{name}: {error}");
+        for archive in rows.iter().filter_map(|row| row.get("archive")) {
+            assert!(
+                !error.contains(archive["encoded"].as_str().unwrap()),
+                "{name}"
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), original, "{name}");
+        assert_eq!(
+            std::fs::read_dir(directory.path()).unwrap().count(),
+            1,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn valid_terminal_is_admitted_but_its_invalid_selected_ancestor_is_not() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.jsonl");
+    let (mut header, rows, invalid_leaf) = repaired_terminal_with_invalid_ancestor();
+    transcript(&path, &header, &rows);
+    Session::recover_text(&path).expect("terminal projection excludes the closed pair");
+    header["leafId"] = json!(invalid_leaf);
+    transcript(&path, &header, &rows);
+    let error = Session::recover_text(&path).expect_err("invalid ancestor selection");
+    assert!(error.to_string().contains("PI_FOLD_INTEGRITY"));
 }

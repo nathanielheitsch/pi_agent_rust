@@ -14,6 +14,10 @@ const MAX_ENCODED_BYTES: usize = MAX_SOURCE_BYTES.div_ceil(3) * 4;
 pub(crate) const MAX_MESSAGES: usize = 4096;
 const MAX_DEPTH: usize = 16;
 const MAX_EXPANSION_BYTES: usize = 16 * 1024 * 1024;
+// Aggregate ceilings per validation invocation, not per branch or active stack.
+// Large valid graphs may refuse explicitly rather than consume unbounded work.
+const MAX_VALIDATION_WORK: usize = 1_000_000;
+const MAX_VALIDATION_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
 
 fn integrity() -> Error {
     Error::session("PI_FOLD_INTEGRITY: invalid context fold archive or overlay")
@@ -168,7 +172,33 @@ fn json_status(entry: &ContextFoldEntry) -> Value {
 
 /// Fail closed only for the newly introduced entry kind, before the legacy
 /// decoder's skip-corrupt-row handling. Other kinds retain their old behavior.
-pub(crate) fn preflight(version: Option<u8>, json: &str) -> Result<()> {
+///
+/// The structural check is version-independent: it asserts that a context_fold
+/// row is a well-formed archive and overlay. Header-derived admission lives in
+/// [`admit_fold_entry`], which is what every loader and write path calls.
+pub fn check_frame_integrity(json: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Kind<'a> {
+        #[serde(borrow, rename = "type")]
+        kind: &'a str,
+    }
+    let Ok(kind) = serde_json::from_str::<Kind<'_>>(json) else {
+        return Ok(());
+    };
+    if kind.kind != "context_fold" {
+        return Ok(());
+    }
+    let entry: SessionEntry = serde_json::from_str(json).map_err(|_| integrity())?;
+    let SessionEntry::ContextFold(fold) = entry else {
+        return Err(integrity());
+    };
+    fold.decode()?;
+    Ok(())
+}
+
+/// Header-derived admission: a context_fold row is legal only under a v4
+/// header. Loader and write paths must pass the verified header version.
+pub fn admit_fold_entry(version: Option<u8>, json: &str) -> Result<()> {
     #[derive(Deserialize)]
     struct Kind<'a> {
         #[serde(borrow, rename = "type")]
@@ -185,12 +215,7 @@ pub(crate) fn preflight(version: Option<u8>, json: &str) -> Result<()> {
             "PI_FOLD_VERSION: context_fold requires session format v4",
         ));
     }
-    let entry: SessionEntry = serde_json::from_str(json).map_err(|_| integrity())?;
-    let SessionEntry::ContextFold(fold) = entry else {
-        return Err(integrity());
-    };
-    fold.decode()?;
-    Ok(())
+    check_frame_integrity(json)
 }
 
 /// Unsupported native media blocks the *oldest* prefix, never redirects the
@@ -399,26 +424,128 @@ fn projected_message(entry: &MessageEntry) -> Option<(Message, bool)> {
     })
 }
 
-/// Validate every branch containing a fold, not merely the selected leaf.
-/// This intentionally does not change legacy admission for unrelated entries.
-pub(super) fn validate_entries(version: Option<u8>, entries: &[SessionEntry]) -> Result<()> {
+fn validation_limit() -> Error {
+    Error::session("PI_FOLD_LIMIT: aggregate context fold validation work budget exceeded")
+}
+
+struct ValidationBudget {
+    work: usize,
+    archive_bytes: usize,
+}
+
+impl Default for ValidationBudget {
+    fn default() -> Self {
+        Self {
+            work: MAX_VALIDATION_WORK,
+            archive_bytes: MAX_VALIDATION_ARCHIVE_BYTES,
+        }
+    }
+}
+
+impl ValidationBudget {
+    /// Reserve atomically: a failed reservation spends neither allowance.
+    fn charge(&mut self, work: usize, archive_bytes: usize) -> Result<()> {
+        let work = self.work.checked_sub(work).ok_or_else(validation_limit)?;
+        let archive_bytes = self
+            .archive_bytes
+            .checked_sub(archive_bytes)
+            .ok_or_else(validation_limit)?;
+        self.work = work;
+        self.archive_bytes = archive_bytes;
+        Ok(())
+    }
+
+    fn projection_work(path_len: usize, transforms: usize) -> Result<usize> {
+        transforms
+            .checked_add(8)
+            .and_then(|passes| path_len.checked_mul(passes))
+            .ok_or_else(validation_limit)
+    }
+
+    /// Reserve before cloning messages, shifting prefixes, or decoding archives.
+    /// Each transform can rescan/shift a whole path; eight base passes cover
+    /// boundary checks and metadata/reminder rebuilds. Source checks decode each
+    /// archive twice (native comparison and replay); retained replay does once.
+    fn reserve_projection(&mut self, path: &[&SessionEntry], archive_copies: usize) -> Result<()> {
+        self.charge(path.len(), 0)?; // Pay for the metadata-only reservation scan.
+        let mut transforms = 0_usize;
+        let mut archive_bytes = 0_usize;
+        for entry in path {
+            match entry {
+                SessionEntry::ContextFold(fold) => {
+                    transforms = transforms.checked_add(1).ok_or_else(validation_limit)?;
+                    if let Some(archive) = &fold.archive {
+                        archive_bytes = archive_bytes
+                            .checked_add(archive.source_bytes)
+                            .ok_or_else(validation_limit)?;
+                    }
+                }
+                SessionEntry::Compaction(_) => {
+                    transforms = transforms.checked_add(1).ok_or_else(validation_limit)?;
+                }
+                SessionEntry::Custom(custom) if custom.custom_type == "rewind" => {
+                    transforms = transforms.checked_add(1).ok_or_else(validation_limit)?;
+                }
+                _ => {}
+            }
+        }
+        let work = Self::projection_work(path.len(), transforms)?;
+        let archive_bytes = archive_bytes
+            .checked_mul(archive_copies)
+            .ok_or_else(validation_limit)?;
+        self.charge(work, archive_bytes)
+    }
+}
+
+/// Validate every fold's full source chain and every terminal retained path.
+/// Callers normalize IDs and validate the structural graph first. Unrelated
+/// legacy paths retain their existing admission behavior.
+/// Shared crate-level API; the containing module is `pub(crate)`.
+pub fn validate_entries(version: Option<u8>, entries: &[SessionEntry]) -> Result<()> {
+    validate_entries_with_budget(version, entries, &mut ValidationBudget::default())
+}
+
+fn validate_entries_with_budget(
+    version: Option<u8>,
+    entries: &[SessionEntry],
+    budget: &mut ValidationBudget,
+) -> Result<()> {
+    if !entries
+        .iter()
+        .any(|entry| matches!(entry, SessionEntry::ContextFold(_)))
+    {
+        return Ok(());
+    }
+    if version != Some(FOLD_SESSION_VERSION) {
+        return Err(Error::session(
+            "PI_FOLD_VERSION: context_fold requires session format v4",
+        ));
+    }
+    // Index construction, source selection, parent collection and leaf selection.
+    let metadata_work = entries.len().checked_mul(4).ok_or_else(validation_limit)?;
+    budget.charge(metadata_work, 0)?;
     let index = entries
         .iter()
         .filter_map(|entry| entry.base_id().map(|id| (id.as_str(), entry)))
         .collect::<HashMap<_, _>>();
+    validate_source_chains(entries, &index, budget)?;
+    validate_terminal_paths(entries, &index, budget)
+}
+
+fn validate_source_chains(
+    entries: &[SessionEntry],
+    index: &HashMap<&str, &SessionEntry>,
+    budget: &mut ValidationBudget,
+) -> Result<()> {
     for entry in entries {
         let SessionEntry::ContextFold(_) = entry else {
             continue;
         };
-        if version != Some(FOLD_SESSION_VERSION) {
-            return Err(Error::session(
-                "PI_FOLD_VERSION: context_fold requires session format v4",
-            ));
-        }
         let mut path = Vec::new();
         let mut cursor = Some(entry);
         let mut visited = HashSet::new();
         while let Some(current) = cursor {
+            budget.charge(1, 0)?; // Before growing or repeatedly walking an ancestry.
             let id = current.base_id().ok_or_else(integrity)?;
             if !visited.insert(id) {
                 return Err(integrity());
@@ -431,6 +558,7 @@ pub(super) fn validate_entries(version: Option<u8>, entries: &[SessionEntry]) ->
                 .map(|parent| index.get(parent).copied().ok_or_else(integrity))
                 .transpose()?;
         }
+        budget.reserve_projection(&path, 2)?;
         path.reverse();
         let mut replay = FoldReplay::default();
         let mut messages = Vec::new();
@@ -442,22 +570,34 @@ pub(super) fn validate_entries(version: Option<u8>, entries: &[SessionEntry]) ->
         // Native message index -> path step, so a fold's native boundary maps
         // onto the path walk.
         let mut native_steps: Vec<usize> = Vec::new();
+        // The floor must be known BEFORE the walk reaches a marker, because
+        // markers appended after a fold row are visited after the row that
+        // establishes the floor, and markers inside an archived prefix are
+        // visited BEFORE it. Establishing the floor in a pre-pass over the same
+        // path is what makes the boundary rule below reachable at all.
+        for (step, current) in path.iter().enumerate() {
+            if let SessionEntry::Message(_) = current {
+                native_steps.push(step);
+            } else if let SessionEntry::ContextFold(fold) = current
+                && fold.operation == FoldOperation::Fold
+                && fold.archive.is_some()
+                && let Some(&kept_step) = native_steps.get(fold.source_message_count)
+            {
+                archived_floor =
+                    Some(archived_floor.map_or(kept_step, |floor: usize| floor.max(kept_step)));
+            }
+        }
         for (step, current) in path.iter().enumerate() {
             match current {
                 SessionEntry::Message(entry) => {
-                    native_steps.push(step);
                     native.push(entry);
                     if let Some(projected) = projected_message(entry) {
                         messages.push(projected);
                     }
                 }
                 SessionEntry::ContextFold(fold) => {
-                    if let Some(payload) = fold.decode()? {
-                        let kept_step = native_steps
-                            .get(fold.source_message_count)
-                            .copied()
-                            .ok_or_else(integrity)?;
-                        if fold.source_message_count >= native.len()
+                    if let Some(payload) = fold.decode()?
+                        && (fold.source_message_count >= native.len()
                             || native
                                 .get(fold.source_message_count)
                                 .and_then(|entry| entry.base.id.as_deref())
@@ -465,13 +605,9 @@ pub(super) fn validate_entries(version: Option<u8>, entries: &[SessionEntry]) ->
                             || !native_entries_equal(
                                 &native[..fold.source_message_count],
                                 &payload.native_entries,
-                            )?
-                        {
-                            return Err(integrity());
-                        }
-                        archived_floor = Some(
-                            archived_floor.map_or(kept_step, |floor: usize| floor.max(kept_step)),
-                        );
+                            )?)
+                    {
+                        return Err(integrity());
                     }
                     replay.apply(fold, &mut messages)?;
                 }
@@ -480,27 +616,193 @@ pub(super) fn validate_entries(version: Option<u8>, entries: &[SessionEntry]) ->
                 // archive cannot account for it. Appended after a fold it lies
                 // outside the archive and stays legal, because `/checkpoint`,
                 // `/rewind` and a branch-switch summary legitimately follow a
-                // fold.
-                SessionEntry::Compaction(_) | SessionEntry::BranchSummary(_) => {
+                // fold. Compaction mixing is checked below and by actual
+                // retained-window replay.
+                SessionEntry::BranchSummary(_) => {
                     if archived_floor.is_some_and(|floor| step < floor) {
                         return Err(integrity());
                     }
                 }
                 SessionEntry::Custom(custom)
-                    if matches!(custom.custom_type.as_str(), "checkpoint" | "rewind") =>
+                    if matches!(custom.custom_type.as_str(), "checkpoint" | "rewind")
+                        && archived_floor.is_some_and(|floor| step < floor) =>
                 {
-                    if archived_floor.is_some_and(|floor| step < floor) {
-                        return Err(integrity());
-                    }
+                    return Err(integrity());
                 }
                 _ => {}
             }
+        }
+        // A compaction row anywhere on the path of an ACTIVE fold is fatal: the
+        // rebuild walk truncates the prefix at the newest summary and resumes at
+        // `first_kept_entry_id`, so the archived rows are never replayed, the
+        // placeholder vanishes, and a later unfold pops an empty stack. The
+        // archive digest comparison cannot catch a reduction appended AFTER the
+        // fold row, because the archived bytes still match the rows they claim.
+        // A CLOSED fold tolerates it: its archive is already restored and the
+        // remaining rows are ordinary history, so `/unfold` then `/compact`
+        // stays a legal sequence.
+        if !replay.stack.is_empty()
+            && path
+                .iter()
+                .any(|entry| matches!(entry, SessionEntry::Compaction(_)))
+        {
+            return Err(integrity());
         }
     }
     Ok(())
 }
 
+fn validate_terminal_paths(
+    entries: &[SessionEntry],
+    index: &HashMap<&str, &SessionEntry>,
+    budget: &mut ValidationBudget,
+) -> Result<()> {
+    // A fold's ancestor walk cannot see a later compaction. Check every terminal
+    // branch using the same retained-window rebuild as provider context, even
+    // when the selected leaf belongs to another branch.
+    let parents = entries
+        .iter()
+        .filter_map(|entry| entry.base().parent_id.as_deref())
+        .collect::<HashSet<_>>();
+    for terminal in entries.iter().filter(|entry| {
+        entry
+            .base_id()
+            .is_some_and(|id| !parents.contains(id.as_str()))
+    }) {
+        let mut path = Vec::new();
+        let mut cursor = Some(terminal);
+        let mut visited = HashSet::new();
+        while let Some(entry) = cursor {
+            budget.charge(1, 0)?; // Shared prefixes are charged again, never reset per leaf.
+            let id = entry.base_id().ok_or_else(integrity)?;
+            if !visited.insert(id) {
+                return Err(integrity());
+            }
+            path.push(entry);
+            cursor = entry
+                .base()
+                .parent_id
+                .as_deref()
+                .and_then(|parent| index.get(parent).copied());
+        }
+        path.reverse();
+        validate_retained_fold_path(&path, budget)?;
+    }
+    Ok(())
+}
+
+fn validate_retained_fold_path(
+    path: &[&SessionEntry],
+    budget: &mut ValidationBudget,
+) -> Result<()> {
+    budget.charge(path.len(), 0)?;
+    if !path
+        .iter()
+        .any(|entry| matches!(entry, SessionEntry::ContextFold(_)))
+    {
+        return Ok(());
+    }
+    budget.reserve_projection(path, 1)?;
+    if compaction_cut_skips_a_fold(path) {
+        return Err(Error::session(
+            "PI_FOLD_INTEGRITY: a reduction excludes an unclosed context fold from its retained window",
+        ));
+    }
+    if let Some(error) = Session::rebuild_from_path(path.len(), |index| path[index]).replay_failure
+    {
+        return Err(Error::session(format!(
+            "PI_FOLD_INTEGRITY: session path cannot replay its context folds: {error}"
+        )));
+    }
+    Ok(())
+}
+
+/// Check the selected path too: a persisted selection may be a nonterminal
+/// ancestor, whose retained window differs from its terminal descendants.
+pub fn reject_unprojectable_fold_graph(session: &Session) -> Result<()> {
+    if !session
+        .entries
+        .iter()
+        .any(|entry| matches!(entry, SessionEntry::ContextFold(_)))
+    {
+        return Ok(());
+    }
+    let mut budget = ValidationBudget::default();
+    // Bound path collection before it allocates/walks, even for a nonterminal
+    // selection. The complete graph is a conservative upper bound on its path.
+    budget.charge(session.entries.len(), 0)?;
+    let path = session.entries_for_current_path();
+    // Preserve the existing combined collection/projection admission ceiling
+    // before handing an already collected path to the shared primitive.
+    budget.charge(path.len(), 0)?;
+    if path
+        .iter()
+        .any(|entry| matches!(entry, SessionEntry::ContextFold(_)))
+    {
+        budget.reserve_projection(&path, 1)?;
+    }
+    validate_path_projection(&path)
+}
+
+/// Validate an already collected, structurally admitted root-to-leaf path.
+/// Recovery shares native retained-window replay without constructing a Session.
+pub fn validate_path_projection(path: &[&SessionEntry]) -> Result<()> {
+    validate_retained_fold_path(path, &mut ValidationBudget::default())
+}
+
+/// Whether an unclosed fold crosses the newest compaction's retained boundary.
+/// A pair closed BEFORE the boundary may be excluded together. An unfold kept
+/// without its fold, or an active archive omitted entirely, must still refuse.
+/// This boundary check supplements full-source validation and real replay; a
+/// balanced final stack alone never makes a cut admissible.
+pub fn compaction_cut_skips_a_fold(path: &[&SessionEntry]) -> bool {
+    let cut = path.iter().rev().find_map(|entry| match entry {
+        SessionEntry::Compaction(compaction) => Some(compaction.first_kept_entry_id.as_str()),
+        _ => None,
+    });
+    let Some(cut_id) = cut else {
+        return false;
+    };
+    // Match the rebuild's missing-kept-ID fallback exactly.
+    let cut_index = path
+        .iter()
+        .position(|candidate| candidate.base_id().map(String::as_str) == Some(cut_id))
+        .or_else(|| {
+            path.iter()
+                .rposition(|candidate| matches!(candidate, SessionEntry::Compaction(_)))
+        });
+    let Some(cut_index) = cut_index else {
+        return false;
+    };
+    let mut excluded = Vec::new();
+    for entry in &path[..cut_index] {
+        if let SessionEntry::ContextFold(fold) = entry {
+            match fold.operation {
+                FoldOperation::Fold => excluded.push(fold),
+                FoldOperation::Unfold => {
+                    let Some(active) = excluded.pop() else {
+                        return true;
+                    };
+                    if active.fold_id != fold.fold_id || active.depth != fold.depth {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    !excluded.is_empty()
+}
+
 impl Session {
+    /// Refuse a staged reduction whose durable graph cannot project. Validation
+    /// covers every branch containing a fold; the current path must also replay
+    /// without a failure, which is what catches a reduction appended after a
+    /// fold row.
+    pub(crate) fn validate_staged_fold_projection(&self) -> Result<()> {
+        validate_entries(self.header.version, &self.entries)?;
+        reject_unprojectable_fold_graph(self)
+    }
+
     /// Set only by the session factory. Resuming v3 never changes its version.
     pub(crate) fn configure_fold_policy(&mut self, config: &Config, new_session: bool) {
         self.lossless_fold_policy = config
@@ -528,6 +830,17 @@ impl Session {
     #[must_use]
     pub fn fold_capability(&self) -> bool {
         self.lossless_fold_policy && self.header.version == Some(FOLD_SESSION_VERSION)
+    }
+
+    /// Whether any fold is still active on the current path, i.e. whether a
+    /// lossless archive is standing in for real context right now. Lossy
+    /// reduction must never run over an active fold, whatever the configured
+    /// policy says: a compaction row appended after a fold row truncates the
+    /// rebuild walk past the archive, so the fold stops replaying and its
+    /// `/unfold` can no longer restore the prefix it still holds.
+    #[must_use]
+    pub fn has_active_fold(&self) -> bool {
+        self.newest_active_fold_id().is_some()
     }
 
     /// Fold identity of the newest active fold on the current path, when one
@@ -786,5 +1099,183 @@ impl Session {
         self.entry_ids.insert(id);
         self.clear_persisted_leaf_override_after_append();
         self.enqueue_autosave_mutation(AutosaveMutationKind::Metadata);
+    }
+}
+
+#[cfg(test)]
+mod validation_budget_tests {
+    use super::*;
+
+    fn fanout_session(shared_messages: usize, terminals: usize) -> Session {
+        let mut session = Session::in_memory();
+        session.header.version = Some(FOLD_SESSION_VERSION);
+        for index in 0..3 {
+            session.append_message(SessionMessage::User {
+                content: UserContent::Text(format!("source {index} {}", "filler ".repeat(100))),
+                timestamp: Some(0),
+            });
+        }
+        session
+            .fold_oldest(
+                1,
+                &crate::compaction::CompactionPrivacy::from_settings(None),
+            )
+            .expect("initial fold");
+        for index in 0..shared_messages {
+            session.append_message(SessionMessage::User {
+                content: UserContent::Text(format!("shared suffix {index}")),
+                timestamp: Some(0),
+            });
+        }
+        let fork = session.leaf_id().expect("fork point").to_string();
+        for index in 0..terminals {
+            assert!(session.navigate_to(&fork));
+            session.append_message(SessionMessage::User {
+                content: UserContent::Text(format!("terminal {index}")),
+                timestamp: Some(0),
+            });
+        }
+        validate_session_entry_graph(&session.entries).expect("valid structural graph");
+        session
+    }
+
+    fn archive_bytes(session: &Session) -> usize {
+        session
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::ContextFold(fold) => {
+                    fold.archive.as_ref().map(|archive| archive.source_bytes)
+                }
+                _ => None,
+            })
+            .sum()
+    }
+
+    #[test]
+    fn aggregate_validation_budget_counts_fanout_before_repeated_replay() {
+        // Source path: 4 entries; each of three terminal paths: 12 entries.
+        // Metadata 56 + source 44 + three retained paths at 144 = 532 units.
+        let session = fanout_session(7, 3);
+        let before = serde_json::to_value(&session.entries).expect("snapshot");
+        let bytes = archive_bytes(&session);
+        let mut complete = ValidationBudget::default();
+        validate_entries_with_budget(session.header.version, &session.entries, &mut complete)
+            .expect("ordinary fanout graph stays admissible");
+        assert_eq!(MAX_VALIDATION_WORK - complete.work, 532);
+        assert_eq!(
+            MAX_VALIDATION_ARCHIVE_BYTES - complete.archive_bytes,
+            5 * bytes
+        );
+
+        let mut bounded = ValidationBudget {
+            work: 531,
+            ..ValidationBudget::default()
+        };
+        let error =
+            validate_entries_with_budget(session.header.version, &session.entries, &mut bounded)
+                .expect_err("third terminal must not reset the aggregate budget");
+        assert!(error.to_string().contains("PI_FOLD_LIMIT"), "{error}");
+        // Third ancestry/reservation scan is paid, but its expensive replay and
+        // archive decode have not been reserved or executed.
+        assert_eq!(bounded.work, 107);
+        assert_eq!(
+            MAX_VALIDATION_ARCHIVE_BYTES - bounded.archive_bytes,
+            4 * bytes
+        );
+        assert_eq!(
+            serde_json::to_value(&session.entries).expect("after refusal"),
+            before
+        );
+
+        let small = fanout_session(7, 1);
+        let mut same_limit = ValidationBudget {
+            work: 531,
+            ..ValidationBudget::default()
+        };
+        validate_entries_with_budget(small.header.version, &small.entries, &mut same_limit)
+            .expect("same budget admits a smaller graph");
+        assert_eq!(same_limit.work, 531 - 236);
+    }
+
+    #[test]
+    fn aggregate_validation_archive_budget_is_shared_by_source_ancestor_checks() {
+        let mut session = fanout_session(0, 1);
+        session.append_message(SessionMessage::User {
+            content: UserContent::Text("newest turn retains old terminal".to_string()),
+            timestamp: Some(0),
+        });
+        session
+            .fold_oldest(
+                1,
+                &crate::compaction::CompactionPrivacy::from_settings(None),
+            )
+            .expect("nested fold");
+        validate_entries(session.header.version, &session.entries).expect("valid nested graph");
+        let first = session
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                SessionEntry::ContextFold(fold) => {
+                    fold.archive.as_ref().map(|archive| archive.source_bytes)
+                }
+                _ => None,
+            })
+            .expect("first archive");
+        let required_sources = 2 * first + 2 * archive_bytes(&session);
+        let mut budget = ValidationBudget {
+            archive_bytes: required_sources - 1,
+            ..ValidationBudget::default()
+        };
+        let error =
+            validate_entries_with_budget(session.header.version, &session.entries, &mut budget)
+                .expect_err("second source path cannot reset the archive budget");
+        assert!(error.to_string().contains("PI_FOLD_LIMIT"), "{error}");
+        assert_eq!(budget.archive_bytes, required_sources - 1 - 2 * first);
+    }
+
+    #[test]
+    fn aggregate_validation_production_limit_refuses_large_valid_fanout() {
+        let session = fanout_session(256, 400);
+        let error = validate_entries(session.header.version, &session.entries)
+            .expect_err("valid but excessive fanout must refuse, never skip remaining leaves");
+        assert!(error.to_string().contains("PI_FOLD_LIMIT"), "{error}");
+    }
+
+    #[test]
+    fn aggregate_validation_reservations_are_checked_and_fold_free_v3_is_unchanged() {
+        let mut budget = ValidationBudget {
+            work: 2,
+            archive_bytes: 3,
+        };
+        budget
+            .charge(1, 4)
+            .expect_err("archive allowance exhausted");
+        assert_eq!((budget.work, budget.archive_bytes), (2, 3));
+        budget.charge(3, 1).expect_err("work allowance exhausted");
+        assert_eq!((budget.work, budget.archive_bytes), (2, 3));
+        ValidationBudget::projection_work(usize::MAX, 1).expect_err("product overflow");
+        ValidationBudget::projection_work(1, usize::MAX).expect_err("pass count overflow");
+        budget.charge(2, 3).expect("exact remaining allowance");
+        assert_eq!((budget.work, budget.archive_bytes), (0, 0));
+
+        let mut legacy = Session::in_memory();
+        legacy.append_message(SessionMessage::User {
+            content: UserContent::Text("ordinary v3 history".to_string()),
+            timestamp: Some(0),
+        });
+        validate_entries_with_budget(legacy.header.version, &legacy.entries, &mut budget)
+            .expect("fold-free v3 does not use the new budget");
+        assert_eq!((budget.work, budget.archive_bytes), (0, 0));
+    }
+
+    #[test]
+    fn aggregate_validation_budget_does_not_admit_an_invalid_sibling() {
+        let mut session = fanout_session(7, 3);
+        let kept = session.leaf_id().expect("terminal").to_string();
+        session.append_compaction("invalid sibling cut".to_string(), kept, 1000, None, None);
+        let error = validate_entries(session.header.version, &session.entries)
+            .expect_err("adequate budget still checks every retained window");
+        assert!(error.to_string().contains("PI_FOLD_INTEGRITY"), "{error}");
     }
 }

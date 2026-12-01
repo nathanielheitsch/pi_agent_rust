@@ -4,6 +4,7 @@
 //! a bounded, irreversibly protected text snapshot; it never opens a Session
 //! writer or grants the consultant tools for following historical instructions.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -140,6 +141,35 @@ fn bounded_json(value: &impl Serialize, limit: usize) -> Result<String> {
     String::from_utf8(buffer.bytes).map_err(|_| invalid("snapshot is not valid UTF-8"))
 }
 
+/// Provider evidence is not a durable transcript export. Strip opaque fold
+/// payloads before plaintext privacy projection, including for retained revival.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotRecord<'a> {
+    line: usize,
+    id: &'a str,
+    parent_id: Option<&'a str>,
+    record: Cow<'a, Value>,
+}
+
+impl<'a> SnapshotRecord<'a> {
+    fn from_recovered(entry: &'a RecoveredEntry) -> Result<Self> {
+        let record = if entry.record()["type"] == "context_fold" {
+            let native = crate::session::SessionEntry::deserialize(entry.record())
+                .map_err(|_| invalid("invalid recovered fold record"))?;
+            Cow::Owned(crate::session::shared_entry_value(&native))
+        } else {
+            Cow::Borrowed(entry.record())
+        };
+        Ok(Self {
+            line: entry.line(),
+            id: entry.id(),
+            parent_id: entry.parent_id(),
+            record,
+        })
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot<'a> {
@@ -148,19 +178,22 @@ struct Snapshot<'a> {
     saved_workspace: Option<&'a str>,
     source_sha256: &'a str,
     selected_leaf: Option<&'a str>,
-    records: Vec<&'a RecoveredEntry>,
+    records: Vec<SnapshotRecord<'a>>,
     omitted_media: Vec<&'a AttachmentOmission>,
 }
 
-fn snapshot(report: &RecoveryReport) -> Snapshot<'_> {
-    let records: Vec<_> = report.active_path().collect();
-    let ids: BTreeSet<_> = records.iter().map(|entry| entry.id()).collect();
+fn snapshot(report: &RecoveryReport) -> Result<Snapshot<'_>> {
+    let records = report
+        .active_path()
+        .map(SnapshotRecord::from_recovered)
+        .collect::<Result<Vec<_>>>()?;
+    let ids: BTreeSet<_> = records.iter().map(|entry| entry.id).collect();
     let omitted_media = report
         .omissions()
         .iter()
         .filter(|omission| ids.contains(omission.entry_id.as_str()))
         .collect();
-    Snapshot {
+    Ok(Snapshot {
         schema: "pi.subagent.seance.snapshot.v1",
         session_id: report.header().get("id").and_then(Value::as_str),
         saved_workspace: report.header().get("cwd").and_then(Value::as_str),
@@ -168,7 +201,7 @@ fn snapshot(report: &RecoveryReport) -> Snapshot<'_> {
         selected_leaf: report.selected_leaf(),
         records,
         omitted_media,
-    }
+    })
 }
 
 /// Mirror Session's active-path restore rules. Header tip values cannot leak
@@ -338,7 +371,7 @@ pub(super) async fn execute(
         let report = Session::recover_text(&source)?;
         check_source_scope(tool, &source)?;
         check_owner(&owner, deadline)?;
-        let snapshot = snapshot(&report);
+        let snapshot = snapshot(&report)?;
         let raw_context = bounded_json(&snapshot, MAX_CONTEXT_BYTES)?;
         let raw_schema = request.output_schema.as_ref()
             .map(|schema| bounded_json(schema, MAX_SCHEMA_BYTES))
@@ -598,7 +631,7 @@ mod tests {
         assert_eq!(model.provider, "chosen-provider");
         assert_eq!(model.model, "chosen/model");
         assert_eq!(effort.as_deref(), Some("medium"));
-        let snapshot = snapshot(&report);
+        let snapshot = snapshot(&report).unwrap();
         let text = bounded_json(&snapshot, MAX_CONTEXT_BYTES).unwrap();
         assert!(text.contains("selected evidence"));
         assert!(!text.contains("sibling-only evidence"));
@@ -606,7 +639,7 @@ mod tests {
             snapshot
                 .records
                 .iter()
-                .map(|entry| entry.id())
+                .map(|entry| entry.id)
                 .collect::<Vec<_>>(),
             ["root", "chosen-model", "chosen-effort", "chosen"]
         );
@@ -637,7 +670,7 @@ mod tests {
         saved_header.current_leaf = Some(String::new());
         write_session(&path, &saved_header, &rows);
         let report = Session::recover_text(&path).unwrap();
-        assert_eq!(snapshot(&report).records.len(), 0);
+        assert_eq!(snapshot(&report).unwrap().records.len(), 0);
         let (model, effort) = saved_selection(&report);
         assert_eq!(model.unwrap().model, "base-model");
         assert_eq!(effort.as_deref(), Some("low"));
@@ -662,7 +695,7 @@ mod tests {
             )],
         );
         let report = Session::recover_text(&path).unwrap();
-        let snapshot = snapshot(&report);
+        let snapshot = snapshot(&report).unwrap();
         assert_eq!(snapshot.omitted_media.len(), 1);
         assert!(
             bounded_json(&snapshot, MAX_CONTEXT_BYTES)
@@ -1165,5 +1198,113 @@ mod tests {
                 .contains("PI_SEANCE_CONTEXT_LIMIT")
         );
         assert!(!root.path().join("argv.bin").exists());
+    }
+
+    #[cfg(unix)]
+    fn assert_folded_evidence(args: &[String], secret: &str, encoded: &str, digest: &str) {
+        let all_args = args.join("\n");
+        assert!(!all_args.contains(secret));
+        assert!(
+            !all_args.contains(encoded),
+            "encoded archive reached child prompt"
+        );
+        assert!(
+            !all_args.contains(digest),
+            "archive digest reached child prompt"
+        );
+        let evidence = args
+            .iter()
+            .find_map(|arg| {
+                arg.split_once("\n<saved-session-evidence>\n")?
+                    .1
+                    .split_once("\n</saved-session-evidence>")
+                    .map(|(text, _)| text)
+            })
+            .unwrap();
+        let evidence: Value = serde_json::from_str(evidence).unwrap();
+        assert!(
+            evidence
+                .to_string()
+                .contains("historical value <pi-secret:redacted>")
+        );
+        let folded = evidence["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["record"]["type"] == "context_fold")
+            .unwrap();
+        assert!(folded["record"].get("archive").is_none());
+        assert!(folded["record"].get("sha256").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folded_snapshot_and_revival_omit_archive_before_applying_live_privacy() {
+        let (root, tool) = fixture();
+        let secret = "saved-before-this-value-became-private";
+        let mut session = Session::in_memory();
+        session.header.version = Some(crate::session::context_fold::FOLD_SESSION_VERSION);
+        session.header.provider = Some("openai".to_string());
+        session.header.model_id = Some("saved/model".to_string());
+        for text in [
+            format!("historical value {secret} {}", "filler ".repeat(100)),
+            "recent turn".to_string(),
+        ] {
+            session.append_message(crate::session::SessionMessage::User {
+                content: crate::model::UserContent::Text(text),
+                timestamp: Some(0),
+            });
+        }
+        session
+            .fold_oldest(
+                1,
+                &crate::compaction::CompactionPrivacy::from_settings(None),
+            )
+            .unwrap();
+        let records = session
+            .entries
+            .iter()
+            .map(|entry| serde_json::to_value(entry).unwrap())
+            .collect::<Vec<_>>();
+        let fold = records.last().unwrap();
+        let encoded = fold["archive"]["encoded"].as_str().unwrap();
+        let digest = fold["archive"]["sha256"].as_str().unwrap();
+        let path = root.path().join("saved.jsonl");
+        session.header.current_leaf = session.leaf_id().map(str::to_string);
+        let original = write_session(&path, &session.header, &records);
+
+        // The archive predates current privacy knowledge: plaintext history
+        // must be redacted, and opaque base64 must never reach that boundary.
+        let mut vault = crate::secrets::SecretVault::default();
+        let _ = crate::secrets::obfuscate(&format!("API_KEY={secret}"), &mut vault, &[]);
+        assert!(vault.len() > 0);
+        let privacy = crate::text_completion::AuxiliaryPrivacy::from_settings(None);
+        let protect = |parts: &[&str]| {
+            crate::text_completion::redact_inputs_with_vault(parts, &privacy, &vault)
+        };
+        let output = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(tool.execute_with_auxiliary_privacy(
+                "folded-seance",
+                json!({"agent":"seance", "sourceSession":"saved.jsonl", "task":"What was recorded?"}),
+                None,
+                &protect,
+            ))
+            .unwrap();
+        assert!(!output.is_error);
+        assert_folded_evidence(&argv(&root), secret, encoded, digest);
+        let details = output.details.unwrap();
+        let hub_id = details["consultation"]["hubId"].as_str().unwrap();
+        let revived = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::subagents::revive_child(hub_id, None))
+            .unwrap();
+        assert!(!revived.is_error);
+        assert_folded_evidence(&argv(&root), secret, encoded, digest);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let recovered = Session::recover_text(&path).unwrap();
+        assert_eq!(recovered.entries().last().unwrap().record(), fold);
     }
 }

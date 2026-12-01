@@ -2294,7 +2294,7 @@ fn decode_indexed_frame_record(
             row.entry_seq, frame.entry_type
         )));
     }
-    crate::session::context_fold::preflight(Some(4), frame.payload.get())?;
+    crate::session::context_fold::check_frame_integrity(frame.payload.get())?;
     validate_rfc3339_timestamp(&frame.timestamp, "segment-frame timestamp")?;
 
     let (payload_hash, payload_bytes) = payload_hash_and_size(&frame.payload)?;
@@ -4664,7 +4664,9 @@ pub(crate) fn frame_to_session_entry_with_source(
 ) -> Result<SessionEntry> {
     // Deserialize directly from the RawValue to avoid extra allocation/copying.
     // Inline frames take the ordinary typed path; references hydrate on demand.
-    crate::session::context_fold::preflight(Some(4), frame.payload.get())?;
+    // Structural archive validation stays version-independent; header-derived
+    // admission is enforced by the loader (src/session.rs).
+    crate::session::context_fold::check_frame_integrity(frame.payload.get())?;
     let entry = crate::session::attachments::decode_entry(jsonl_source, frame.payload.get())
         .map_err(|error| frame_payload_error(frame, error))?;
     validate_frame_entry_metadata(frame, entry.base(), session_entry_type(&entry))?;

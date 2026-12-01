@@ -16,7 +16,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::model::{Message, UserContent, UserMessage};
+use crate::model::{Message, UserContent};
 use crate::session::{CustomEntry, Session, SessionEntry, SessionMessage};
 
 /// Tool-result schema tag for checkpoint/rewind operations.
@@ -30,7 +30,7 @@ pub struct Checkpoint {
     pub name: String,
     pub note: Option<String>,
     pub token_estimate: u64,
-    /// Active message count at mark time: the rewind span boundary.
+    /// Message count at mark time (telemetry only, not rewind authority).
     pub message_count: usize,
     pub at_ms: i64,
     /// Session-tree entry id of the checkpoint marker itself. Derived from
@@ -215,42 +215,20 @@ pub async fn summarize_span(
     Ok(result.summary)
 }
 
-/// Apply a rewind to the agent's active context: collapse the span into a
-/// single report message. The session tree keeps every original entry.
-pub fn apply_rewind_to_active(
-    agent: &mut crate::agent::Agent,
-    checkpoint: &Checkpoint,
-    summary: String,
-) -> RewindOutcome {
-    let total = agent.messages().len();
-    let mut boundary = checkpoint.message_count.min(total);
-    // The recorded count is positional and the active list is renumbered by
-    // compaction/resume, so it can land mid-turn. Truncating there would
-    // leave a trailing assistant `tool_use` without its `tool_result` — the
-    // next request then fails provider validation. Walk back to a user-turn
-    // start so the kept prefix always ends with a completed turn.
-    while boundary > 0
-        && boundary < total
-        && !matches!(agent.messages()[boundary], Message::User(_))
-    {
-        boundary -= 1;
-    }
-    let collapsed = total - boundary;
-    agent.truncate_messages(boundary);
-    if !summary.is_empty() {
-        agent.add_message(Message::User(UserMessage {
-            content: UserContent::Text(rewind_report_text(&checkpoint.name, &summary)),
-            timestamp: now_ms(),
-        }));
-    }
-    RewindOutcome {
-        schema: CHECKPOINT_SCHEMA.to_string(),
-        checkpoint: checkpoint.name.clone(),
-        checkpoint_entry_id: checkpoint.entry_id.clone(),
-        collapsed_messages: collapsed,
-        summary_tokens_estimate: (summary.len() / 4) as u64,
-        summary,
-        tree_preserved: true,
+/// Resolve a durable checkpoint identity, summarize its span, persist the
+/// rewind, and install the accepted session projection. A bare Agent and a
+/// positional message count cannot authorize a rewind.
+pub async fn apply_rewind_to_active(
+    session: &mut crate::agent::AgentSession,
+    name: Option<&str>,
+) -> Result<RewindOutcome> {
+    match crate::sdk::rewind_checkpoint_context(session, name).await? {
+        crate::sdk::CheckpointRewindResult::Rewound(outcome) => Ok(outcome),
+        crate::sdk::CheckpointRewindResult::AtCheckpoint { name } => {
+            Err(crate::error::Error::session(format!(
+                "Nothing to rewind — the active context is already at '{name}'."
+            )))
+        }
     }
 }
 
@@ -329,6 +307,8 @@ pub enum RetryApplyError {
     AbandonedMissing,
     /// The abandoned entry's parent no longer matches the plan.
     ParentMismatch,
+    /// The planned parent would abandon an active fold overlay.
+    ActiveFold,
     /// Navigation to the expected parent failed.
     NavigateFailed,
 }
@@ -339,6 +319,7 @@ impl fmt::Display for RetryApplyError {
             Self::LeafChanged => "session leaf changed before retry could be applied",
             Self::AbandonedMissing => "retry candidate disappeared before it could be applied",
             Self::ParentMismatch => "retry candidate parent changed before it could be applied",
+            Self::ActiveFold => "PI_FOLD_CONTEXT: retry would drop an active context fold; unfold first or retry a newer turn",
             Self::NavigateFailed => "retry could not move the leaf to the candidate parent",
         })
     }
@@ -421,11 +402,15 @@ impl RetryPathProjection {
                         self.projected.push(ProjectedPathMessage::barrier());
                     }
                 }
+                SessionMessage::BranchSummary { .. } | SessionMessage::CompactionSummary { .. } => {
+                    self.projected.push(ProjectedPathMessage::barrier());
+                }
                 _ => {}
             },
             SessionEntry::BranchSummary(_) => {
                 self.projected.push(ProjectedPathMessage::barrier());
             }
+            SessionEntry::ContextFold(_) => self.checkpoint_positions.clear(),
             SessionEntry::Custom(custom) if custom.custom_type == "checkpoint" => {
                 if let Some(id) = &custom.base.id {
                     self.checkpoint_positions
@@ -601,6 +586,9 @@ fn apply_retry_target(
     if abandoned.base().parent_id.as_deref() != expected_parent_id {
         return Err(RetryApplyError::ParentMismatch);
     }
+    session
+        .ensure_retry_preserves_active_fold(abandoned_entry_id)
+        .map_err(|_| RetryApplyError::ActiveFold)?;
     let navigated = if let Some(parent) = expected_parent_id {
         session.navigate_to(parent)
     } else {
@@ -697,6 +685,7 @@ pub fn rewind_to_user_entry(session: &mut Session, entry_id: &str) -> Option<Rew
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::UserMessage;
 
     fn user_text(text: &str) -> Message {
         Message::User(UserMessage {
@@ -1007,5 +996,99 @@ mod tests {
             apply_retry_plan(&mut session, &plan),
             Err(RetryApplyError::LeafChanged)
         );
+    }
+
+    fn folded_retry_session() -> Session {
+        let mut session = Session::in_memory();
+        session.header.version = Some(crate::session::context_fold::FOLD_SESSION_VERSION);
+        session.append_message(session_user(&"old private prefix ".repeat(100)));
+        session.append_message(session_user("retained turn"));
+        session
+            .fold_oldest(
+                1,
+                &crate::compaction::CompactionPrivacy::from_settings(None),
+            )
+            .unwrap();
+        session
+    }
+
+    #[test]
+    fn retry_refuses_navigation_that_would_drop_an_active_fold() {
+        let mut session = folded_retry_session();
+        let before = serde_json::to_value((&session.header, &session.entries)).unwrap();
+        let leaf = session.leaf_id().map(str::to_string);
+        let plan = plan_retry(&session).expect("there is a durable retained user turn");
+        let error =
+            apply_retry_plan(&mut session, &plan).expect_err("retry must not silently unfold");
+        assert!(error.to_string().contains("PI_FOLD_CONTEXT"));
+        assert_eq!(session.leaf_id(), leaf.as_deref());
+        assert!(
+            serde_json::to_value((&session.header, &session.entries)).unwrap() == before,
+            "refused retry changed the durable graph"
+        );
+        assert!(session.has_active_fold());
+    }
+
+    #[test]
+    fn retry_of_newer_authored_turn_retains_the_same_active_fold() {
+        let mut session = folded_retry_session();
+        let fold_leaf = session.leaf_id().unwrap().to_string();
+        let fold_id = session.newest_active_fold_id().unwrap();
+        let user = session.append_message(session_user("genuinely newer turn"));
+        session.append_message(session_assistant("newer answer"));
+        let plan = plan_retry_content(&session).unwrap();
+        assert_eq!(plan.abandoned_entry_id, user);
+        apply_retry_content_plan(&mut session, &plan).expect("newer retry keeps the overlay");
+        assert_eq!(session.leaf_id(), Some(fold_leaf.as_str()));
+        assert_eq!(
+            session.newest_active_fold_id().as_deref(),
+            Some(fold_id.as_str())
+        );
+        let projected = serde_json::to_string(&session.to_messages_for_current_path()).unwrap();
+        assert!(projected.contains("Context folded losslessly"));
+        assert!(!projected.contains("old private prefix"));
+    }
+
+    #[test]
+    fn retry_projection_does_not_apply_a_checkpoint_invalidated_by_unfold() {
+        let mut session = folded_retry_session();
+        let messages = session.to_messages_for_current_path();
+        let checkpoint = mark_checkpoint(&mut session, "after-fold", None, &messages);
+        let user = session.append_message(session_user("newest authored turn"));
+        session.unfold_latest("").unwrap();
+        session.append_custom_entry(
+            "rewind".to_string(),
+            Some(serde_json::json!({
+                "checkpointEntryId":checkpoint.entry_id, "summary":"stale rewind is inert"
+            })),
+        );
+        assert_eq!(plan_retry(&session).unwrap().abandoned_entry_id, user);
+    }
+
+    #[test]
+    fn retry_cannot_drop_the_newest_of_nested_active_folds() {
+        let mut session = folded_retry_session();
+        session.append_message(session_user(&"new middle turn ".repeat(50)));
+        session.append_message(session_user("new suffix"));
+        session
+            .fold_oldest(
+                1,
+                &crate::compaction::CompactionPrivacy::from_settings(None),
+            )
+            .unwrap();
+        let fold_id = session.newest_active_fold_id().unwrap();
+        let plan = plan_retry(&session).unwrap();
+        assert_eq!(
+            apply_retry_plan(&mut session, &plan),
+            Err(RetryApplyError::ActiveFold)
+        );
+        session.append_message(session_user("after the nested fold"));
+        let plan = plan_retry_content(&session).unwrap();
+        apply_retry_content_plan(&mut session, &plan).unwrap();
+        assert_eq!(
+            session.newest_active_fold_id().as_deref(),
+            Some(fold_id.as_str())
+        );
+        assert_eq!(session.fold_replay_failure(), None);
     }
 }
