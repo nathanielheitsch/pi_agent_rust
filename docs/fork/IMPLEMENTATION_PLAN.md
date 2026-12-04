@@ -6,15 +6,43 @@
 > historical reconnaissance and is NOT a work order. Read the reset first; where it conflicts with
 > anything below, it wins.
 
+### Current worktree handoff — `bd-l4mjt` (2026-12-04)
+
+A completed, byte-count-verified empty browser download currently fails publication.
+A proposed fix is **staged but not committed** on `main` in
+`src/artifact_output.rs`, `src/browser/download.rs`, and `tests/browser_downloads.rs`.
+It routes only verified browser downloads through an explicit empty-capable publisher;
+ordinary artifact publication still refuses empty content. On platforms without
+descriptor-confined publication, verified empty downloads fail closed. A fresh
+critical rereview approved the fail-closed behavior. No product documentation
+should describe this as shipped until the code is landed.
+
+Focused diagnostics passed: the exact regression (1 test), browser tests (22),
+artifact tests (19), formatting, and staged/unstaged diff checks. The full
+`scripts/verify_local.sh` gate has **not** passed for this patch. Staged UBS
+changed-line check (`python3 scripts/check_ubs_staged_delta.py`) exits 1:
+its first three reported changed-line findings are ordinary assertions inside
+`#[cfg(test)]` in `src/artifact_output.rs` (critical 0; see
+`/tmp/pi-empty-result-test-ubs.GQqTan`). An independent read-only audit confirmed
+the scanner samples only three assertion sites and treats test assertions as
+warnings. Rewriting just the sampled assertions to move findings onto unchanged
+lines is prohibited gate evasion; no waiver or exception has been authorized.
+
+**Next session:** inspect the staged diff and `br show bd-l4mjt`; decide with the
+owner whether to preserve clear assertions with an explicit UBS exception or
+use a fully equivalent, comprehensive test rewrite. Do not call UBS green,
+commit the staged code, close the bead, or push it without resolving that hold
+and completing required validation. Keep unrelated dirty Beads, handoff files,
+and other agents' changes untouched.
+
 ## Scope reset — what this plan now does
 
 ### Priority order
 
-1. **Lossless context folding** — the one substantive missing capability the owner named. Land
-   it as a fold policy over `compaction_snap`/`compaction_worker` (`src/lib.rs:125`, `:127`),
-   byte-lossless and oldest-context-only, with a replayable session representation. Acceptance:
-   a fold round-trip preserves every original byte and only the oldest context changes; unfolded
-   replay reproduces the original context exactly.
+1. **Lossless context folding — implementation landed.** Session-format v4 fold work
+   landed in `c66998b90` and follow-up coverage/recovery and ACP/handoff commits
+   through `4b70ac8bc`. Track remaining validation and follow-ups in their own
+   issues; the historical fold design below is not an outstanding work order.
 2. **Hash-anchored editing** — native already; validate against the real anchored read→edit→
    chained-anchor workflow rather than adding new machinery.
 3. **Retire plugin hosting** — a scope declaration plus beads, not deletion. Rule 1 requires
@@ -286,19 +314,21 @@ implemented yet.
 
 ---
 
-## 5. Gate (checks every fix in any phase must pass)
+> **Historical gate text below is superseded.** `dsr`/RCH is retired in this fork;
+> the current pre-landing authority is `scripts/verify_local.sh` (see `AGENTS.md`).
 
-Authoritative, in order — all four must be green before a slice is committable:
+## 5. Historical gate checklist (not current authority)
 
-1. **`dsr quality --tool pi_agent_rust`** — the only quality/build/release authority
-   (AGENTS.md). Do **not** run bare `cargo`/`clippy`/`cargo test` as a quality path; do
-   not substitute a hand-picked subset.
+The following is retained as a historical record, not a current acceptance checklist:
+
+1. **Retired:** `dsr quality --tool pi_agent_rust` was the old upstream authority.
+   Use `scripts/verify_local.sh` for this fork; focused Cargo runs are diagnostics only.
 2. **Tier/registry coupling** — a new tool name lands simultaneously in
    `src/xdev.rs:59-82` (`ESSENTIAL_DEFAULTS`/`OPT_IN_ONLY`) and `src/tools.rs:5694`
    (`KNOWN_TOOL_NAMES`) or `TOOLS_NOT_SELECTED_BY_FLAG`, plus a registry arm
    (`src/tools.rs:5822`-style). Enforced by `src/xdev.rs:390-414` and
-   `src/tools.rs:25063-25085`; part of the DSR recipe, listed separately because it is
-   the check that fails *most often* here.
+   `src/tools.rs:25063-25085`; historical line anchors must be rechecked against
+   current source before implementation.
 3. **Module reachability** — `python3 scripts/check_module_reachability.py` exit 0.
    Existence verified in this checkout. A new subsystem module with only test callers
    fails this gate by design.

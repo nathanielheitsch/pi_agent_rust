@@ -18,7 +18,7 @@
 | Capability | Status | Anchor / note |
 |---|---|---|
 | Hash-anchored read + edit | native, validate against the real workflow | `hashline_edit` essential tool (`src/xdev.rs`), settings (`src/config.rs`); owner-named |
-| Lossless context folding | **not implemented - top build priority** | `src/compaction.rs` models compaction only; `fold_bash_detail` is UI card collapse. Fold must be a policy over `compaction_snap`/`compaction_worker`, byte-lossless, oldest-context-only, replayable |
+| Lossless context folding | native implementation landed; follow-up validation tracked separately | Session-format v4 fold work landed in `c66998b90` with follow-up coverage/recovery and ACP/handoff work through `4b70ac8bc`; do not mistake UI card collapse for lossless context folding. |
 | AST structural search/edit | native; carries no prompt guidance yet | `src/ast_tools.rs`; small gap |
 | MCP servers | native, independent of plugin hosting | `src/mcp.rs`, `src/mcp/`; owner runs MCP (`~/.pi/agent/mcp.json`) |
 | Skills, prompts, themes | native loaders, distinct from plugin hosting | `src/resources.rs`, `src/skills_managed.rs` |
