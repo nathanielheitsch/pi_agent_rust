@@ -30,6 +30,22 @@ Feasible negative controls for the untimed preflight: (1) submit the original pr
 
 **Untested adapter assumptions:** no two-client offline replay adapter has been demonstrated; specifically unverified are the Rust/TypeScript PTY launcher integration, common deterministic tool-call response delivery, prompt probe mechanics, and access to the post-resume provider request history without reading or exporting user transcripts. If the sentinel request does not expose the history, use isolated test instrumentation around the local replay endpoint, not private session files. No timed run or model/provider call is part of this fixture preflight.
 
+## Untimed qualification before the baseline
+
+The approved Rust arm is the default-feature `--release` build, not `dist`. The TypeScript
+baseline is installed Pi 1.8.0 with the owner's usual enabled plugins. A synthetic profile
+containing only `pi-hashline-edit` may qualify the adapter, but is **not** the approved timed
+incumbent. If the usual plugin set cannot run offline, record the blocker; any alternative
+timed setup needs explicit approval and a separate label.
+
+Before launching either client, use a child-only sandbox with an allowlisted environment,
+disposable config and workspace, fake credentials, and outbound access restricted to the
+specific loopback fixture endpoint. Verify the boundary with harmless local canaries for
+permitted loopback and denied writes outside the disposable root and denied other endpoints.
+Do not fall back to an unsandboxed run. Before timing, prove readiness in the actual editor
+with terminal echo disabled and a unique probe insertion and removal without submission.
+A synthetic editor test qualifies the PTY helper only; it does not qualify either client.
+
 ## Risks / Trade-offs
 
 A replay adapter or PTY probe that one client cannot support is a blocker, not grounds to substitute a cheaper task. Background indexers, cache warmth and sampling intervals can obscure small differences; do not generalize beyond this fixture and host. The local product gate remains `scripts/verify_local.sh`, not OpenSpec validation.

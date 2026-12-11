@@ -5,13 +5,14 @@ The coordinator approved the executable boundary. Inventory work may run in para
 ## 1. Review and boundary
 
 - [x] 1.1 Scope the milestone to the executable and every path it can invoke. Keep independently instantiated library API disposition separate. Task 1.2 inventories the options to reject.
-- [ ] 1.2 CLI owner: inventory all binary entrypoints and extension-specific arguments/forwarded flags; deliver CLI contract plan. No runtime changes before approval.
-- [ ] 1.3 Resource/config owner: map extension-specific settings, package categories, and auto-discovery separately from declarative resources and MCP; document the safe split.
+- [x] 1.2 Inventory completed: binary launch and resume paths, CLI pre-parser, explicit `-e/--extension`, policy flags and marketplace commands. Preserve native parsing, the `--` delimiter, and independent workspace trust.
+- [x] 1.3 Inventory completed: package categories and project/global settings share resolver infrastructure. Ambient resolution can run package installers, so suppress that path rather than only asserting no plugin marker was written. Preserve installed declarative resources and MCP.
 
 ## 2. Implementation (after approval)
 
 - [ ] 2.1 CLI owner: remove explicit loader and extension flag-forwarding paths; retain native CLI behavior. Depends on 1.1–1.3.
 - [ ] 2.2 Resource/config owner: make executable-extension discovery/resolution unreachable from normal binary startup while preserving skills/prompts/themes and MCP. Depends on 2.1 and 1.3.
+  - [ ] 2.2a Resolver foundation: select installed declarative categories before filesystem discovery and do not install or update missing packages on startup. Build this independently of the CLI patch; wiring it to startup remains dependent on 2.1.
 - [ ] 2.3 Startup/session owner: remove extension runtime prewarm and manager/provider/tool/RPC/ACP/FTUI wiring from normal binary launch paths. Audit SDK session calls used by the binary. Depends on 2.1–2.2.
 - [ ] 2.4 Integration-test owner: add inert-marker refusal coverage across ambient config/package discovery and binary entrypoints; add positive controls for native tools including `hashline_edit` and fold, MCP, declarative resources, providers, and sessions. Depends on 2.1–2.3.
 

@@ -24,6 +24,21 @@ Do not remove files as a shortcut. Do not add a compatibility adapter, fallback 
 3. **Runtime/session boundary — startup/session owner.** Remove normal binary extension classification, runtime prewarm, extension manager/provider/tool/command/event wiring across classic, FTUI/SDK, text, RPC, and ACP. Do not remove independent `eval` behavior or claim all QuickJS is obsolete. Depends on slices 1–2. Evidence: marker remains absent across each launch mode; source-level audit shows no binary route can supply extension paths/managers.
 4. **Regression and positive controls — integration-test owner.** Add isolated subprocess tests using a local marker extension whose top-level execution would write a sentinel. Exercise project-local and global/package discovery, explicit `-e/--extension`, extracted extension flags, and relevant CLI entrypoints. Include positive controls for normal startup/dispatch with native `read`, `hashline_edit` and fold behavior, MCP, declarative skills/prompts/themes, provider selection, and session creation/resume. Tests must not require a third-party plugin or network provider. Depends on slices 1–3; these tests are the acceptance evidence, not a replacement for the local quality gate.
 
+### Declarative packages at startup
+
+Normal startup resolves installed declarative resources only; it must not install, update,
+or run npm/Git to locate a package. A stale extension-only configuration must not prevent
+startup. Known local directories and supported managed install roots can be read with the
+existing scope/trust rules. The user-scope npm lock records package identity, version and
+digest but no install path; the legacy resolver discovers the root by launching `npm root -g`.
+For an npm package with declarative resources, guide the operator to an existing supported
+setting: replace the package's `source` with its confirmed absolute installed directory,
+keeping its skill, prompt, and theme filters. Do not guess a prefix, auto-edit settings,
+or uninstall anything. An extension-only entry can remain inert or be removed manually.
+Test a mixed package migrated this way, alongside a stale extension entry, under an
+npm invocation sentinel. Audit config-report and workspace-trust paths as well as startup;
+they can independently resolve packages or walk extension inputs.
+
 ## Verification and risks
 
 Run the repository's authoritative local gate after implementation (not for this proposal), plus the focused subprocess/regression suite. Review the final executable's CLI help and entrypoint wiring to ensure there is no supported explicit loader path. Marker tests prove absence of the tested execution path; code-path review must cover every binary startup mode. Beware that deleting extension resolution too early could accidentally suppress declarative resources, and that workspace trust is also relevant to MCP configuration. No benchmark is authorized here; any later performance claim requires the independent paired benchmark lane and evidence.
