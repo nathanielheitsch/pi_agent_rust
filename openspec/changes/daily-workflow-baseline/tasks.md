@@ -4,8 +4,8 @@ These are proposed assignments, not completed work. Beads tracks ownership and b
 
 ## 1. Owner approval and fixture
 
-- [ ] 1.1 Coordinator: confirm the incumbent executable/configuration, intended Rust build, representative fixture and replay approach with the owner before dispatch.
-- [ ] 1.2 Fixture worker: identify existing PTY/replay and performance tooling; provide sanitized fixture inputs, expected file bytes and a check for both edits in resumed history. No production changes.
+- [x] 1.1 Owner approved: installed TypeScript Pi 1.8.0 with its usual plugins versus the default-feature Rust `--release` build. Use a disposable workspace and offline replay to launch, make two chained anchored edits, quit and resume.
+- [x] 1.2 Document the sanitized fixture bytes, candidate PTY/replay tooling, and resumed-history assertion in `design.md`. This is a fixture contract, not a successful paired replay.
 
 ## 2. Measurement
 
