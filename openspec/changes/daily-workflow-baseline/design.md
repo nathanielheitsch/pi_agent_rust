@@ -26,7 +26,11 @@ Readiness is observed in the PTY: start the clock immediately before launching t
 
 Feasible negative controls for the untimed preflight: (1) submit the original pre-edit anchor as the second edit and require an error plus unchanged intermediate bytes; (2) submit a line-2 anchor with a deliberately incorrect hash and require an error plus unchanged initial bytes; (3) omit or corrupt the replayed first tool result and require the adapter to refuse to issue the second edit. These controls must not be folded into timed runs.
 
-**Hard blocker confirmed by source inspection:** `HashlineEditTool::execute` in `src/tools.rs` returns only “Successfully applied hashline edits…” in model-facing content, with `diff` and optional `firstChangedLine` in details; it emits no fresh `LINE#HASH` anchors. Thus Rust cannot satisfy the required no-read second edit from the actual tool result. The TypeScript plugin does emit fresh anchors. This is a scenario incompatibility, not a reason to add a read, mine the file from the driver, or weaken the scenario; native fresh-anchor output is a prerequisite before a paired run. No interactive attempt was made to probe this behavior.
+**Native anchor prerequisite (`bd-t2xdz`):** the baseline Rust tool reported success
+without returning a fresh `LINE#HASH` anchor; TypeScript does return one. A Rust patch
+now returns fresh anchors and has passed focused hashline tests, but remains unmerged
+pending authoritative validation. Do not add a read, mine the file from the driver,
+or weaken the scenario to bypass this prerequisite.
 
 **Untested adapter assumptions:** no two-client offline replay adapter has been demonstrated; specifically unverified are the Rust/TypeScript PTY launcher integration, common deterministic tool-call response delivery, prompt probe mechanics, and access to the post-resume provider request history without reading or exporting user transcripts. If the sentinel request does not expose the history, use isolated test instrumentation around the local replay endpoint, not private session files. No timed run or model/provider call is part of this fixture preflight.
 
@@ -38,6 +42,9 @@ containing only `pi-hashline-edit` may qualify the adapter, but is **not** the a
 incumbent. If the usual plugin set cannot run offline, record the blocker; any alternative
 timed setup needs explicit approval and a separate label.
 
+Isolation remains blocked on macOS (`bd-oz1sb`): the restricted sandbox aborts before
+the synthetic child reaches the port/file denial controls. No real client was launched.
+
 Before launching either client, use a child-only sandbox with an allowlisted environment,
 disposable config and workspace, fake credentials, and outbound access restricted to the
 specific loopback fixture endpoint. Verify the boundary with harmless local canaries for
@@ -45,6 +52,26 @@ permitted loopback and denied writes outside the disposable root and denied othe
 Do not fall back to an unsandboxed run. Before timing, prove readiness in the actual editor
 with terminal echo disabled and a unique probe insertion and removal without submission.
 A synthetic editor test qualifies the PTY helper only; it does not qualify either client.
+
+## macOS resource measurement
+
+Use a fixed idle sample five seconds after editor readiness and sample the client process
+tree at a nominal 100 ms cadence through exit and resume. Record actual timestamps, gaps,
+PID plus process start identity, and RSS units. Sum each live client or helper once at each
+sample (not the separate replay or sampling process); report sampled peak RSS, not an exact
+high-water mark or unique physical bytes. Keep the same sampling overhead on both arms.
+
+Use one macOS `wait4` result for each root launch, including the resumed root; sum their
+user and system CPU in seconds. The synthetic macOS canary confirmed this includes
+descendants that the root and intermediate processes wait for, including a short-lived
+child missed by process-table sampling. Do not reap the root with `poll`/`wait` first,
+or add helper or sampled CPU to the root `wait4` total. Treat Darwin `ru_maxrss` as bytes
+for the root exit record; it is not the sampled aggregate of `ps rss` in KiB.
+
+Confirm the real clients' helper lifecycles before calling the result total workflow CPU.
+Do not assume exited, detached, or reparented helpers were accounted for. If complete
+accounting cannot be demonstrated for an arm, report the observed samples and withhold
+the total CPU comparison.
 
 ## Risks / Trade-offs
 
