@@ -1,0 +1,8 @@
+schema: spec-driven
+context: |
+  docs/fork/README.md defines product scope. OpenSpec records proposed outcomes
+  and acceptance scenarios; Beads tracks ownership, dependencies and evidence.
+  Do not infer a speedup from compilation or treat a spec as proof of delivery.
+rules:
+  tasks:
+    - Name the owner role, non-goals, and observable evidence before dispatch.

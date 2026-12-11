@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-11
+goal: Compare optimized Rust Pi with the owner’s TypeScript Pi on an equivalent
+  local coding workflow.

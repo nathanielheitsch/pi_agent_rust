@@ -319,3 +319,6 @@ root@*
 !.crew/graphs/
 !.crew/artifacts/.gitkeep
 !.crew/graphs/.gitkeep
+
+# Fork proposals are shared project documents, even on hosts that ignore openspec/.
+!/openspec/
