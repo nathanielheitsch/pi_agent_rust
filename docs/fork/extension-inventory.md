@@ -1,4 +1,9 @@
-# Extension inventory — the 15 active TS pi extensions + the ponytail skill
+# Extension inventory — the 15 active TS pi extensions + the ponytail skill [reference]
+
+> Reference material describing what is installed on the owner's machine and what each
+> package declares. Written for the superseded port-all-15 plan; kept because the facts
+> remain useful. It is not a work list - see `docs/fork/README.md` "Fork scope of record"
+> for the live scope.
 
 Source of truth for what is installed on this machine:
 `/Users/nathanielheitsch/.pi/agent/npm/node_modules/<name>/package.json` (15 `pi-package`

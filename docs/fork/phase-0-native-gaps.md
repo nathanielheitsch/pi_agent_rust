@@ -1,4 +1,11 @@
-# Phase 0 — native gap list (the "already native" rows)
+# Phase 0 — native gap list (the "already native" rows) [historical — not a live assignment]
+
+> Kept as a record of the 2026-10/11 reconnaissance: what the Rust side did not have at the
+> time, with evidence anchors. The live scope is `docs/fork/README.md` "Fork scope of
+> record"; several gaps below are now accepted losses (web-search breadth, browser doctor)
+> or partially closed (hashline settings, MCP timeout, prompt guidance - see the per-gap
+> status notes). The gate section at the bottom predates the DSR/RCH retirement and is not
+> a live checklist.
 
 The six A rows of `docs/fork/README.md:25-42` (pi-hashline-edit, pi-plan-mode,
 pi-ast-grep, pi-agent-browser-native, pi-mcp-adapter, pi-web-access) stay native.
@@ -52,7 +59,7 @@ marked UNVERIFIED and must not be used as a fix target until re-checked.
   `url-pdf = ["dep:pdf-extract"]`, and the comment at `Cargo.toml:514-515` says it is
   opt-in to hold the release binary under the size budget.
 - **Fix location:** decide policy in `Cargo.toml` (ship `url-pdf` in `default`, or
-  keep opt-in and make `docs/url-reads`/`docs/settings.md` state it); the TS side
+  keep opt-in and make `docs/url-source-reads.md`/`docs/settings.md` state it); the TS side
   ships it unconditionally (`pi-web-access/pdf-extract.ts`, `datalab-pdf-extract.ts`,
   `endpoint-pdf-extract.ts`).
 - **Risk if skipped:** a PDF URL read returns a build notice string instead of text —
@@ -260,14 +267,20 @@ marked UNVERIFIED and must not be used as a fix target until re-checked.
 
 ---
 
-## Gate — checks any Phase 0 fix must pass
+## Gate — [historical; superseded] checks the Phase 0 plan originally required
+
+> Item 1 below is retired: `dsr`/RCH is not an authority in this fork. The current
+> pre-landing authority is `scripts/verify_local.sh` (AGENTS.md). Items 2-4 remain honest
+> engineering checks for any code change, but this list is not a live acceptance gate.
 
 Falsifiable, in order. A fix is shippable only with all four green; the docs-only
 state of this run satisfies none of them.
 
-1. **`dsr quality --tool pi_agent_rust`** — the sole quality authority (AGENTS.md):
-   it owns fmt/compile/clippy/tests/conformance lanes. Never cite a bare
-   `cargo`/`clippy`/`cargo test` run as the quality path; never a hand-picked subset.
+1. ~~**`dsr quality --tool pi_agent_rust`** — the sole quality authority~~ **[Retired.**
+   `dsr`/RCH does not exist in this fork; every lane refuses with exit 103.
+   `scripts/verify_local.sh` is the authoritative quality entry point - see `AGENTS.md`.
+   Never cite a bare `cargo`/`clippy`/`cargo test` run as the quality path; never a
+   hand-picked subset.]
 2. **Tier/registry coupling** — a new tool name lands simultaneously in
    `src/xdev.rs:59-82` and `src/tools.rs:5694` (or `TOOLS_NOT_SELECTED_BY_FLAG`) with a
    registry arm; enforced by the test at `src/xdev.rs:390-414` and the registry test at

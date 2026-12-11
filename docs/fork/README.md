@@ -1,8 +1,12 @@
-# Fork scope of record (2026-11-28) - supersedes everything below
+# Fork scope of record (2026-11-28; updated 2026-12-05) - supersedes everything below
 >
-> The owner's direction is the specification, not the inherited feature set: a Rust rewrite
-> of Pi, **without plugin support**, with the behaviors the owner actually used built in
-> (hash-anchored editing, lossless context folding, and the other named capabilities).
+> The owner's direction is the specification, not the inherited feature set: a compiled Rust
+> Pi that is measurably faster and lighter than the owner's TypeScript setup on daily
+> workflows, with only selected plugin-inspired behaviors built in as native features -
+> no generic third-party plugin system. The named near-term behaviors are hash-anchored
+> editing and lossless context folding. The current runtime still supports plugins, and
+> nothing recorded here reports a completed performance, removal, or validation result
+> unless a measurement, landed commit, or gate run is named inline.
 >
 > Two things follow from that, and they override the port-all-15 mandate recorded below:
 > 1. **A capability is not kept because it exists.** Existing code, tests, beads, or upstream
@@ -13,12 +17,29 @@
 >    tests together - never to weaken a safety mechanism or add shipped machinery to keep
 >    an inherited design alive.
 
+## Near-term priorities
+
+1. **Workflow benchmark** — compare optimized Rust Pi and the owner's TypeScript setup
+   on the same workspace and task. Verify equivalent results; report time to usable
+   prompt, idle and peak memory, and CPU time. Historical numbers are not evidence for
+   the current fork.
+2. **No plugin host** — the target binary neither discovers nor runs third-party Pi
+   extensions, including through an explicit CLI flag. Native tools, MCP, skills, prompts,
+   and themes must still work. The current binary does not yet meet this criterion.
+3. **Anchored edits** — read a file, edit using its anchors, then edit again using the
+   returned anchors. Verify the resulting file; native tool registration alone is not proof.
+4. **Lossless fold acceptance** - the v4 fold implementation has landed (`c66998b90` with
+   follow-ups through `4b70ac8bc`); what remains is acceptance: close out the open
+   follow-up beads (bd-wbg2d stays open on coverage and validation, plus bd-wiw80,
+   bd-fnr9n, bd-ypckp, bd-3ndcr, bd-8ke1x) and run the authoritative
+   `scripts/verify_local.sh` gate before any "done" claim.
+
 ## In scope (native, first-class)
 
 | Capability | Status | Anchor / note |
 |---|---|---|
 | Hash-anchored read + edit | native, validate against the real workflow | `hashline_edit` essential tool (`src/xdev.rs`), settings (`src/config.rs`); owner-named |
-| Lossless context folding | native implementation landed; follow-up validation tracked separately | Session-format v4 fold work landed in `c66998b90` with follow-up coverage/recovery and ACP/handoff work through `4b70ac8bc`; do not mistake UI card collapse for lossless context folding. |
+| Lossless context folding | landed; acceptance still open | Session-format v4 fold work landed in `c66998b90` with follow-up coverage/recovery and ACP/handoff work through `4b70ac8bc`; acceptance validation and follow-up beads remain open (near-term priorities above); do not mistake UI card collapse for lossless context folding. |
 | AST structural search/edit | native; carries no prompt guidance yet | `src/ast_tools.rs`; small gap |
 | MCP servers | native, independent of plugin hosting | `src/mcp.rs`, `src/mcp/`; owner runs MCP (`~/.pi/agent/mcp.json`) |
 | Skills, prompts, themes | native loaders, distinct from plugin hosting | `src/resources.rs`, `src/skills_managed.rs` |
@@ -26,13 +47,15 @@
 
 ## Out of scope
 
-- **Generic plugin/extension hosting.** QuickJS extension realm, extension marketplace/index/
-  license/scoring pipeline, `--extension`/`--extension-policy` plumbing, extension auto-discovery,
-  and hostcall capability surface. These are the product the owner explicitly does not want.
-- **Bundled TypeScript extensions.** Verdict "C" below (keep as bundled TS) is retired: there is
-  no plugin support to bundle into.
-- **pi-crew and pi-cross-session.** Orchestration is Paseo, outside this repository; no peer
-  channel is wanted. Recorded as accepted losses.
+- **A generic third-party plugin system as a product.** QuickJS extension realm, extension
+  marketplace/index/license/scoring pipeline, `--extension`/`--extension-policy` plumbing,
+  extension auto-discovery, and hostcall capability surface. The owner wants only selected
+  plugin-inspired behaviors as native features, not this system. The current runtime still
+  supports plugins; `bd-t0nur` tracks retirement.
+- **A bundled TypeScript extension set.** Verdict "C" below (keep as bundled TS) is retired:
+  bundled TS hosting is not a product the owner wants.
+- **pi-crew and pi-cross-session.** Orchestration lives outside this repository; no peer
+  channel is wanted. Accepted losses on the record; reopenable by owner decision.
 - **Advisor council, i18n catalogs, tool-display protocol, distill renderer, model-request
   wrapper, web-search provider breadth, browser doctor.** Accepted losses unless the owner later
   names them.
@@ -50,9 +73,14 @@ authority; `dsr`/`rch` references below are historical and non-authoritative.
 
 ---
 
-# Fork plan: hardbake the user's TS pi extensions into the Rust port
+# [Superseded history — not a live assignment] Fork plan: hardbake the user's TS pi extensions into the Rust port
 
-> **Current status (2026-11-11):** Phase 0A is partially landed and not quality-approved.
+> Everything from this line down is the historical 2026-10/11 port-all-15 plan, kept as a
+> record of what was considered. No row, phase, or checklist below is current work; the
+> live scope is "Fork scope of record" at the top of this file, plus the near-term
+> priorities and owner decisions named there.
+
+> **Current status (2026-11-11, historical):** Phase 0A is partially landed and not quality-approved.
 > Two gaps are closed end-to-end (`c0ca9edcf` MCP settings timeout, `74fa82820` extension
 > prompt guidance, corrected by `2eca5767f`); `hashline.grep` is wired and executing
 > (`d1431abd9`), `hashline.replace_text` and the plan-mode gaps remain open.
@@ -66,8 +94,10 @@ authority; `dsr`/`rch` references below are historical and non-authoritative.
 > lib-test abort is now diagnosed as QuickJS heap corruption on the `eval-js-kernel` thread
 > rather than ~35 flaky tests (`bd-p0a-sigtrap-4pqc0`); the failure list was a crash-cutoff
 > artifact.
-> The A/B/C options below are historical exploration: the current plan ports all
-> fifteen extensions to native Rust, without dropping capabilities.
+> The A/B/C options below are historical exploration: the plan of record at that time was to
+> port all fifteen extensions to native Rust without dropping capabilities. That mandate was
+> superseded by the 2026-11-28 scope reset at the top of this file; the fifteen-port framing
+> is preserved here as history only.
 
 ## Why this fork exists
 
@@ -144,13 +174,20 @@ it. Do not land pi-distill first.
   named in its `package.json` description is a hard requirement, that row flips to B (native
   provider plugins), not C.
 
-## Related documents
+## Related documents (live entry points)
 
-- `docs/fork/rust-architecture.md` — the surfaces this plan touches, with file anchors.
-- `docs/fork/extension-inventory.md` — per-extension purpose, public surface, SDK dependencies.
+- `docs/fork/IMPLEMENTATION_PLAN.md` — live scope-reset priorities, the open owner decisions,
+  and the in-flight `bd-l4mjt` browser-download handoff; below those, the superseded
+  port-all-15 plan kept as history.
+- `docs/fork/phase-0-native-gaps.md` — historical gap list with evidence anchors; its gate
+  section predates the DSR/RCH retirement and is not a live checklist.
+- `docs/fork/extension-inventory.md` and `docs/fork/rust-architecture.md` — reference
+  material on what exists, not what is wanted.
 - Existing runtime docs (authoritative, not duplicated here): `docs/extension-architecture.md`,
   `docs/extension-compatibility-matrix.md`, `docs/ext-compat.md`, `docs/extension-runtime-threat-model.md`,
   `docs/mcp-progress.md`, `docs/skills.md`, `docs/sdk.md`.
 
 These are planning documents only. They certify nothing; the retired drop-in ledger
-(`docs/evidence/dropin-parity-gap-ledger.json`) is historical and is not a gate for any row above.
+(`docs/evidence/dropin-parity-gap-ledger.json`) is historical and is not a gate for any row
+above. No claim in this file reports a completed performance, removal, or validation result
+unless a measurement, landed commit, or gate run is named inline.

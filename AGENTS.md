@@ -133,16 +133,18 @@ We do not care about backwards compatibility—we're in early development with n
 
 ---
 
-## Product Direction: OMP-Inspired, Not a Legacy Pi Drop-In
+## Product direction: native Rust Pi, selected built-ins, no plugin host
 
-Pi Rust is **not** pursuing strict drop-in compatibility with legacy TypeScript
-Pi. Legacy Pi changes too quickly, and reproducing its internal implementation
-details would pull this project away from the product we want to build.
+Start with the [fork scope of record](docs/fork/README.md) before selecting
+work. First, measure startup and resource use against the owner's TypeScript Pi
+on the same daily workflow. A successful build alone is not a performance win.
+Second, implement the selected behaviors natively; an installed plugin is
+not a requirement to port its package or support its extension API.
 
-- Treat legacy Pi as historical context and a source of selectively useful
-  behavior, never as a compatibility authority or release gate.
-- Use OMP as the closer product reference for feature selection, workflows,
-  look and feel, and UI/UX, while still making Rust-native design decisions.
+- Generic Pi plugin hosting still exists in the implementation, but is not
+  part of the target. Do not start new plugin compatibility or marketplace work.
+  MCP servers and declarative skills, prompts, and themes are separate.
+- Use OMP or legacy Pi for ideas, not as feature lists or acceptance gates.
 - Do not create or prioritize work merely to satisfy historical drop-in,
   parity, differential, or certification artifacts.
 - Files under `docs/contracts/` and `docs/evidence/` that describe strict

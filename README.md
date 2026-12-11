@@ -55,17 +55,17 @@ You want an AI coding assistant in your terminal, but existing tools are:
 
 ### Current product direction
 
-This project is no longer trying to be a strict drop-in replacement for the
-legacy TypeScript Pi. That target became both impractical and undesirable as
-the legacy implementation evolved. Legacy Pi remains useful historical context,
-but it is not our compatibility authority or definition of completeness.
+The goal is a compiled Rust Pi that starts faster and uses fewer resources in
+the owner's daily workflow than their TypeScript Pi setup. Compare both on
+the same work before claiming a win. The second priority is to build selected
+behaviors, such as hash-anchored editing and lossless context folding, into Pi
+itself. See the [fork scope of record](docs/fork/README.md).
 
-OMP is the closer reference for where the product is going: feature surface,
-agent workflows, look and feel, and overall UI/UX. Pi Rust still chooses
-Rust-native architecture and may intentionally differ from both projects when
-that produces a simpler, safer, or better coding agent. Historical drop-in and
-parity artifacts remain in the repository as records; they do not gate product
-work, releases, or user-facing claims.
+The target has **no general-purpose Pi plugin system**. The current binary
+still supports extensions; the usage and security sections below describe
+that inherited behavior, not a commitment to maintain plugin compatibility.
+MCP servers, skills, prompts, and themes remain in scope. Neither legacy Pi
+nor OMP is a feature checklist.
 
 Quality checks for this fork run locally through **`scripts/verify_local.sh`**
 (`cargo fmt --check`, `cargo check`, Clippy, the full test suite, and the
@@ -116,7 +116,7 @@ Security is a first-class design goal here, not a bolt-on:
 
 ## TL;DR (Pi/OpenClaw Users)
 
-The Rust port is designed around large-session, multi-agent, and extension-heavy
+The inherited runtime supports large-session, multi-agent, and extension-heavy
 workloads. Release-facing performance numbers are published only when the
 checked-in evidence artifacts are current, have matching run provenance, and
 show data and a passing result for every declared budget, with no data-contract

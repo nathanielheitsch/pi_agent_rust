@@ -1,4 +1,9 @@
-# Rust port architecture (fork reference)
+# Rust port architecture (fork reference) [reference]
+
+> Reference map of the Rust surfaces the fork plan touches. The file:line anchors were
+> verified when written (2026-10/11) and drift with the code; re-check before citing one
+> as an implementation target. Not a work list - see `docs/fork/README.md` "Fork scope of
+> record" for the live scope.
 
 Map of the surfaces a fork touches, with the anchors verified in this checkout (nightly 2024
 edition, `#![forbid(unsafe_code)]`, `#![recursion_limit = "256"]` — `src/lib.rs:20`/`src/lib.rs:33`).

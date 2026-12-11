@@ -1,12 +1,15 @@
 # IMPLEMENTATION PLAN — superseded scope header, then the historical port-all-15 plan
 
-> **Scope reset (2026-11-28).** The owner's direction of record is in
-> `docs/fork/README.md` "Fork scope of record" and is the specification: a Rust rewrite of Pi,
-> **without plugin support**, with the used behaviors built in. The port-all-15 mandate below is
-> historical reconnaissance and is NOT a work order. Read the reset first; where it conflicts with
-> anything below, it wins.
+> **Scope reset (2026-11-28; updated 2026-12-05).** The owner's direction of record is in
+> `docs/fork/README.md` "Fork scope of record" and is the specification: a compiled Rust Pi
+> that is measurably faster and lighter than the owner's TypeScript setup on daily workflows,
+> with only selected plugin-inspired behaviors as native features - no generic third-party
+> plugin system. The current runtime still supports plugins; nothing below reports a
+> completed performance, removal, or validation result unless a measurement, landed commit,
+> or gate run is named inline. The port-all-15 mandate below is historical reconnaissance and
+> is NOT a work order. Read the reset first; where it conflicts with anything below, it wins.
 
-### Current worktree handoff — `bd-l4mjt` (2026-12-04)
+### Browser-fix handoff only — `bd-l4mjt` (2026-12-04; not the fork roadmap)
 
 A completed, byte-count-verified empty browser download currently fails publication.
 A proposed fix is **staged but not committed** on `main` in
@@ -28,7 +31,7 @@ the scanner samples only three assertion sites and treats test assertions as
 warnings. Rewriting just the sampled assertions to move findings onto unchanged
 lines is prohibited gate evasion; no waiver or exception has been authorized.
 
-**Next session:** inspect the staged diff and `br show bd-l4mjt`; decide with the
+**When resuming this patch:** inspect the staged diff and `br show bd-l4mjt`; decide with the
 owner whether to preserve clear assertions with an explicit UBS exception or
 use a fully equivalent, comprehensive test rewrite. Do not call UBS green,
 commit the staged code, close the bead, or push it without resolving that hold
@@ -39,20 +42,29 @@ and other agents' changes untouched.
 
 ### Priority order
 
-1. **Lossless context folding — implementation landed.** Session-format v4 fold work
-   landed in `c66998b90` and follow-up coverage/recovery and ACP/handoff commits
-   through `4b70ac8bc`. Track remaining validation and follow-ups in their own
-   issues; the historical fold design below is not an outstanding work order.
-2. **Hash-anchored editing** — native already; validate against the real anchored read→edit→
+1. **Workflow benchmark** — compare optimized Rust Pi with the owner's TypeScript setup on
+   equivalent work. Use the workload and metrics in [Near-term priorities](README.md#near-term-priorities);
+   do not claim a win from historical numbers or a Rust-only run.
+2. **No plugin host** — validate that neither normal discovery nor an explicit CLI option
+   can execute third-party Pi extensions, while selected built-ins and MCP still work.
+   This is a target, not the current runtime behavior.
+3. **Anchored edits** — native already; validate against the real anchored read→edit→
    chained-anchor workflow rather than adding new machinery.
-3. **Retire plugin hosting** — a scope declaration plus beads, not deletion. Rule 1 requires
-   written permission for any file removal, so this lane starts by freezing new work in
-   `src/extensions*`, `src/extension_*`, `src/hostcall_*`, `src/pi_wasm.rs`, extension discovery
-   in `src/resources.rs`/`src/package_manager.rs`, and the marketplace subcommands in `src/cli.rs`.
-   `src/mcp*`, skill/prompt/theme roots, and `src/eval` are explicitly **not** part of this lane.
-4. **Decide embedded jq/SQLite reads** (see below) before touching `tools_conformance` again.
-5. **Record accepted losses** one line each, so "not implemented" is a decision rather than an
-   unnoticed gap.
+4. **Lossless fold acceptance** — implementation landed: Session-format v4 fold work in
+   `c66998b90` plus follow-up coverage/recovery and ACP/handoff commits through
+   `4b70ac8bc`. Acceptance is the remaining work: close the open follow-up beads
+   (bd-wbg2d stays open on coverage/validation; bd-wiw80, bd-fnr9n, bd-ypckp, bd-3ndcr,
+   bd-8ke1x) and run the authoritative `scripts/verify_local.sh` gate before any "done"
+   claim. The historical fold design below is not an outstanding work order.
+5. **Freeze/retire generic plugin hosting** — a scope declaration plus beads, not deletion.
+   Rule 1 requires written permission for any file removal, so this lane starts by freezing
+   new work in `src/extensions*`, `src/extension_*`, `src/hostcall_*`, `src/pi_wasm.rs`,
+   extension discovery in `src/resources.rs`/`src/package_manager.rs`, and the marketplace
+   subcommands in `src/cli.rs` (bd-t0nur, open). `src/mcp*`, skill/prompt/theme roots, and
+   `src/eval` are explicitly **not** part of this lane.
+6. **Decide embedded jq/SQLite reads** (see below) before touching `tools_conformance` again.
+7. **Record accepted losses** one line each, so "not implemented" is a decision rather than an
+   unnoticed gap (bd-irs7t, open).
 
 ### Embedded jq/SQLite reads — owner decision, three options
 
@@ -85,7 +97,11 @@ diff) stay open as real, scoped defects.
 
 ---
 
-# IMPLEMENTATION PLAN — port all 15 TS pi extensions to native Rust
+# [Superseded history — not a live assignment] IMPLEMENTATION PLAN — port all 15 TS pi extensions to native Rust
+
+> Everything from this line down is the historical 2026-10/11 port-all-15 plan, kept as a
+> record of what was considered. No phase, row, or checklist below is current work; the live
+> scope is the reset sections above and in `docs/fork/README.md`.
 
 Scope: every extension in `docs/fork/extension-inventory.md:14-29` (15 packages) plus the
 ponytail skill (`:29`) is ported. Nothing is dropped and nothing stays as bundled TS for
