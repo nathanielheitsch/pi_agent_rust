@@ -9,6 +9,62 @@
 > or gate run is named inline. The port-all-15 mandate below is historical reconnaissance and
 > is NOT a work order. Read the reset first; where it conflicts with anything below, it wins.
 
+## Integration status — 2026-12-12
+
+Scope is in [the fork README](README.md#fork-scope-of-record); acceptance is in
+[plugin-free runtime](../../openspec/changes/plugin-free-runtime/) and
+[daily workflow baseline](../../openspec/changes/daily-workflow-baseline/). Beads tracks
+ownership and blockers. A worker report, a focused test, and a full local gate are different evidence.
+
+| Lane | Current evidence | Next decision |
+| --- | --- | --- |
+| Plugin-free executable (`bd-t0nur`) | Specs and fixture landed (`929be819e`, `648fe5725`, `9f089745b`); runtime changes are still isolated. Frozen full candidate passed formatting, all-target compile and Clippy but failed 29 test targets. Subsequent targeted repairs passed 210 CLI E2E tests, 87 CLI unit tests, conformance, failover, resolver and FTUI dispatcher checks. | Correct and execute the feature-enabled MCP test, investigate the control build inconsistency, then rerun the authoritative full gate. No runtime merge or complete executable-boundary claim. |
+| Fresh hashline anchors (`bd-t2xdz`) | Corrected patch passes 34 focused tests. The original full gate failed in 22 targets; it predates the correction and is not a verified baseline. | Finish failure attribution, then run the authoritative gate on the exact corrected patch before merging. |
+| Lossless folding | Session v4 implementation and follow-ups landed (`c66998b90` through `4b70ac8bc`). | Keep acceptance open until the evidence listed below is complete. |
+| Paired workflow (`bd-99sqz`) | Fixture is approved; replay capture and PTY/provider probes are synthetic only. Restricted macOS sandbox probes stopped before isolation canaries. No real-client replay or measurement. | Review the runner and validator, prove isolation and untimed edit/resume equivalence for both clients, then measure. |
+
+The isolated candidate now retires marketplace `search`/`info`/`update-index`, the redundant
+`--no-extensions` flag, and generic `install`/`update`, and makes `list` a settings-only inventory.
+The most recent fast check was red on stale test references and a new lint
+(`/tmp/pi-plugin-package-fast.AeMed1/`); those findings were addressed and need a gate rerun.
+Focused diagnostics passed the FTUI inert-marker test, named package-command rejection, all eight
+package/config cases including settings-only list canaries, and 42 CLI parser/fixture checks.
+`remove` retirement is integrated in the candidate and its no-side-effect regression passed.
+The cross-surface fixture passed its focused rerun after waiting for RPC turn completion
+(`/tmp/pi-rpc-proof-retest.Rf5lfP/parity.log`). The latest fast check passed compilation
+and repo checks but found one Clippy documentation warning (`/tmp/pi-native-after-parity-fast.8UeJ15/`);
+the next full snapshot passed Clippy. Executable doctor and native `config`/`review` trust are now
+integrated in the candidate; focused doctor and binary native-trust tests passed. The frozen full
+gate (`/tmp/pi-plugin-full-retake.qHeiAl/`) passed formatting, compilation, and Clippy, but the
+all-target test lane exited 101 with 29 failed targets. The complete Cargo log is retained as
+`test-lane.full.log`. A test file changed after its target had run, so this is diagnostic of the
+built snapshot, not acceptance of the current worktree. Eleven reviewed patches were applied
+after exit, including the ACP startup test, FTUI alias retirement, and targeted repairs. The
+exact patch and focused results are under `/tmp/pi-cutover-integrated.EiLCnW/`. A subsequent
+retake passed all 210 CLI E2E cases, including trusted ACP startup/session creation and the
+three tmux cases (`/tmp/pi-acp-tui-diagnostic.PxN7p7/native-cli.log`). No new full pass is
+claimed. The next targeted run (`/tmp/pi-cutover-blocker-retest.vLb0qB/`) passed 87 CLI unit,
+three resolver, five FTUI dispatcher, CLI conformance, and failover tests. Its feature-enabled
+native MCP test failed because the provider URL duplicated `/v1`; correction is assigned.
+The first clean hashline control (`/tmp/pi-hashline-clean-control.qgiCgH/`) was interrupted.
+The retry (`/tmp/pi-hashline-control-retry.bOpg49/`) exited 1: its test lane could not compile
+`pi_debug` because the linked CLI type lacked fields present in the committed control source.
+This inconsistency is under investigation and supplies no runtime baseline verdict.
+The runner and validator are together in the `paired-replay-adapter` worktree. Their synthetic
+interop check accepts both producer outputs structurally and rejects them in captured-evidence
+mode (`/tmp/pi-synthetic-interop-proof.JPuUJb/`). Neither real benchmark client has run.
+
+Local evidence: `/tmp/pi-plugin-next-fast.kx6XE8/verify.log` (exact patch and base alongside it),
+`/tmp/pi-hashline-gate.hSZwRI/verify.log`, and `/tmp/pi-hashline-focused.RxWFTj/test.log`.
+The corrected hashline gate at `/tmp/pi-hashline-corrected-full.wXsG86/verify.log` passed
+formatting, all-target compile, and Clippy, but its full test lane exited 101 with 21 failed
+targets. That is a red gate, not evidence that the remaining failures are baseline.
+
+Integrate only reviewed patches, one Cargo validation at a time. After a patch passes
+`scripts/verify_local.sh` and lands, verify it is on the remote, preserve unique drafts and logs,
+release settled Orca agents, and remove clean worktrees without forcing. Keep active and
+unmerged worktrees until their contents are integrated or explicitly archived.
+
 ### Browser-fix handoff only — `bd-l4mjt` (2026-12-04; not the fork roadmap)
 
 A completed, byte-count-verified empty browser download currently fails publication.

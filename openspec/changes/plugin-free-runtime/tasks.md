@@ -18,6 +18,13 @@ The coordinator approved the executable boundary. Inventory work may run in para
 - [ ] 2.4 Integration-test owner: add inert-marker refusal coverage across ambient config/package discovery and binary entrypoints; add positive controls for native tools including `hashline_edit` and fold, MCP, declarative resources, providers, and sessions. Depends on 2.1–2.3.
   - [ ] 2.4a Preserve native provider retry/failover in print and RPC: use the native system-prompt option in the existing recovery regression and keep its three recorded-request assertions.
   - [ ] 2.4b Review maintained executable-host tests individually: replace retired option/activation behavior with rejection or inert controls; move real library-only behavior to direct library tests. Preserve existing native doctor, trust, package-resource and session assertions. Do not skip a target because its old assertion needs migration.
+- [ ] 2.5 Package command boundary: retire generic `install` and `update` in the executable. Reject them as unsupported usage before trust, index lookup, configuration writes, or npm/Git subprocesses. Preserve independent library operations and installed declarative resolution.
+  - [ ] 2.5a Keep `list` only as a settings-backed inventory of configured declarative sources. Separate global and trusted project scopes; do not infer installation by inspecting package trees, manifests, or locks.
+  - [ ] 2.5b Retire the executable `remove` command: the available uninstall API deletes package content, and the settings-only API matches equivalent rather than exact sources. Reject by name before trust or side effects; users can edit the selected settings file directly. Preserve standalone library APIs.
+  - [ ] 2.5c Verify unsupported usage has no process or config side effects with fake npm/Git canaries, retain trusted/untrusted native resource and MCP coverage, and document the operator migration for installed declarative sources.
+
+- [ ] 2.6 Keep executable `doctor` native-only. Reject explicit extension paths, policy switches, and extension diagnostic categories before any preflight; preserve native formats, safe fixes, and opt-in Swarm. Keep directly invoked library preflight and its diagnostics tests.
+- [ ] 2.7 Use native-only trust for `config`, online `review`, and `list`. Verify that a legacy approval does not authorize project resources and that changing an extension file does not invalidate native approval.
 
 ## 3. Evidence and review
 

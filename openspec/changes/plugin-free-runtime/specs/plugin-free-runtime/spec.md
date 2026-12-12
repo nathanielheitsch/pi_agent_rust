@@ -63,6 +63,29 @@ Removing executable extensions MUST NOT disable native tools, MCP, declarative r
 - **WHEN** a user selects a built-in provider/model and creates, saves, or resumes a normal session
 - **THEN** provider selection and session persistence behave as before, without starting an extension runtime.
 
+### Requirement: Package commands do not manage executable extension packages
+
+The normal binary MUST NOT invoke a generic package installer, updater, or
+uninstaller. Installed declarative resources remain available through configured
+local sources without executing package lifecycle operations. Independent library
+APIs are outside this executable requirement.
+
+#### Scenario: Generic package lifecycle commands are rejected without side effects
+
+- **WHEN** a user invokes the retired generic `install`, `update`, or `remove` command
+- **THEN** parsing reports unsupported usage before workspace trust, extension
+  index lookup, package discovery, config writes, or npm/Git subprocesses.
+
+#### Scenario: Retained package inventory is native-only
+
+- **WHEN** a user lists configured declarative sources
+- **THEN** only settings-backed sources and filters are shown, distinguished by
+  scope, with project data available only after native workspace trust
+- **AND** no installed-path, package metadata, or extension scan is performed.
+
+Operators can edit the selected settings file directly to remove a source
+without uninstalling its files.
+
 ### Requirement: Separate eval and runtime decisions
 
 The plugin-free binary change MUST NOT imply that all QuickJS usage is removed. The separate `eval` concern remains independently scoped; this change makes no claim about deleting QuickJS or extension-related library files.
