@@ -29,8 +29,15 @@ The coordinator approved the executable boundary. Inventory work may run in para
 ## 3. Evidence and review
 
 - [ ] 3.1 Reviewer: inspect CLI help/parser, config/discovery paths, and all launch modes; confirm no explicit or ambient loader remains and no compatibility layer was introduced.
-- [ ] 3.2 Test owner: run focused tests and `scripts/verify_local.sh`; preserve exact results and source SHA for later Beads closure.
+- [x] 3.2 Test owner: run focused tests and `scripts/verify_local.sh`; preserve exact results and source SHA for later Beads closure. Default-feature full gate is green at `7ce2a6b69`; this does not satisfy the separately feature-gated MCP probe in 2.4.
 - [ ] 3.3 Coordinator: close bd-t0nur only after reviewing implementation evidence. This proposal itself closes no Bead and makes no removal or performance claim.
+
+## Recorded evidence (2026-12-14)
+
+- Landed source: `7ce2a6b699584c4ef3848a99b90fe8dc328e0970`, exactly tree `1d8c3a3e03375532dbb8314832ef42f84fd5418c`.
+- Authoritative default-feature gate: seven lanes passed, 45,282 tests passed, zero failed, 33 ignored. Report and raw-log locations: `/tmp/pi-eager-loop-fastfull-task_efd21884a6c0-Aoktjh/report.md`.
+- `bd-s9d4g` stays open: `e2e_cli_trusted_native_mcp_tools_are_advertised_and_round_trip` requires `internal-mcp-fixture` and was not part of that default run. Preserve its exact advertised-schema and matching successful real-result oracle; do not substitute the aggregate gate.
+- `bd-t0nur` stays open pending that named probe and final implementation review. This receipt records existing source/evidence; it makes no performance, live replay, isolation, or published-release claim.
 
 ## Non-goals
 

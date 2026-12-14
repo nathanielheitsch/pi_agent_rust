@@ -1,12 +1,13 @@
-# Fork scope of record (2026-11-28; updated 2026-12-05) - supersedes everything below
+# Fork scope of record (2026-11-28; updated 2026-12-14) - supersedes everything below
 >
 > The owner's direction is the specification, not the inherited feature set: a compiled Rust
 > Pi that is measurably faster and lighter than the owner's TypeScript setup on daily
 > workflows, with only selected plugin-inspired behaviors built in as native features -
 > no generic third-party plugin system. The named near-term behaviors are hash-anchored
-> editing and lossless context folding. The current runtime still supports plugins, and
-> nothing recorded here reports a completed performance, removal, or validation result
-> unless a measurement, landed commit, or gate run is named inline.
+> editing and lossless context folding. The executable-source cutover has landed;
+> separately instantiated extension SDK APIs remain outside this milestone. No
+> performance, removal acceptance, or validation result is complete without the
+> measurement, landed commit, or gate evidence named inline.
 >
 > Two things follow from that, and they override the port-all-15 mandate recorded below:
 > 1. **A capability is not kept because it exists.** Existing code, tests, beads, or upstream
@@ -25,21 +26,37 @@
    the current fork.
 2. **No plugin host** — the target binary neither discovers nor runs third-party Pi
    extensions, including through an explicit CLI flag. Native tools, MCP, skills, prompts,
-   and themes must still work. The current binary does not yet meet this criterion.
+   and themes must still work. The source cutover is landed in `7ce2a6b69`, but
+   retirement acceptance stays open on the named native MCP probe (`bd-s9d4g`).
 3. **Anchored edits** — read a file, edit using its anchors, then edit again using the
-   returned anchors. Verify the resulting file; native tool registration alone is not proof.
-4. **Lossless fold acceptance** - the v4 fold implementation has landed (`c66998b90` with
-   follow-ups through `4b70ac8bc`); what remains is acceptance: close out the open
-   follow-up beads (bd-wbg2d stays open on coverage and validation, plus bd-wiw80,
-   bd-fnr9n, bd-ypckp, bd-3ndcr, bd-8ke1x) and run the authoritative
-   `scripts/verify_local.sh` gate before any "done" claim.
+   returned anchors. Fresh-tag chaining, exact bytes, and stale-tag rejection passed
+   the native tests and full gate at `7ce2a6b69` (`bd-t2xdz`); the real paired daily
+   workflow remains unqualified under `bd-99sqz`.
+4. **Lossless fold acceptance** — the v4 implementation and functional coverage have
+   landed through `7ce2a6b69`. Projection, policy-off resume, help/completion, and v3
+   recovery follow-ups (`bd-fnr9n`, `bd-ypckp`, `bd-3ndcr`, `bd-8ke1x`) closed on
+   named passing tests and the full gate. Keep umbrella `bd-wbg2d` open while
+   `bd-wiw80` remains unresolved; do not infer memoization or performance completion.
+
+### Recorded quality checkpoint
+
+`7ce2a6b699584c4ef3848a99b90fe8dc328e0970` has exactly the validated tree
+`1d8c3a3e03375532dbb8314832ef42f84fd5418c`. The authoritative
+`scripts/verify_local.sh --json` run passed all seven lanes: 45,282 tests passed,
+zero failed, 33 ignored. Raw logs and pre/post source identities are retained at
+`/tmp/pi-eager-loop-fastfull-task_efd21884a6c0-Aoktjh/report.md`.
+The feature-gated native MCP executable round-trip is absent from that default
+run and still needs its own current-source probe. This is not release publication,
+live replay qualification, verified benchmark isolation, or a relative-performance
+result. Pi 1.8.0 remains the approved comparison payload, not the current 1.10.0
+launcher selection.
 
 ## In scope (native, first-class)
 
 | Capability | Status | Anchor / note |
 |---|---|---|
-| Hash-anchored read + edit | native, validate against the real workflow | `hashline_edit` essential tool (`src/xdev.rs`), settings (`src/config.rs`); owner-named |
-| Lossless context folding | landed; acceptance still open | Session-format v4 fold work landed in `c66998b90` with follow-up coverage/recovery and ACP/handoff work through `4b70ac8bc`; acceptance validation and follow-up beads remain open (near-term priorities above); do not mistake UI card collapse for lossless context folding. |
+| Hash-anchored read + edit | fresh returned-tag chaining validated; paired workflow pending | `7ce2a6b69`, `bd-t2xdz`; `hashline_edit` remains an essential native tool |
+| Lossless context folding | functional coverage and gate passed; umbrella still open | v4 work from `c66998b90` through `7ce2a6b69`; remaining `bd-wbg2d` / `bd-wiw80` are not closed by UI card collapse or the default gate |
 | AST structural search/edit | native; carries no prompt guidance yet | `src/ast_tools.rs`; small gap |
 | MCP servers | native, independent of plugin hosting | `src/mcp.rs`, `src/mcp/`; owner runs MCP (`~/.pi/agent/mcp.json`) |
 | Skills, prompts, themes | native loaders, distinct from plugin hosting | `src/resources.rs`, `src/skills_managed.rs` |
@@ -50,8 +67,9 @@
 - **A generic third-party plugin system as a product.** QuickJS extension realm, extension
   marketplace/index/license/scoring pipeline, `--extension`/`--extension-policy` plumbing,
   extension auto-discovery, and hostcall capability surface. The owner wants only selected
-  plugin-inspired behaviors as native features, not this system. The current runtime still
-  supports plugins; `bd-t0nur` tracks retirement.
+  plugin-inspired behaviors as native features, not this system. Executable-source
+  cutover is landed; `bd-t0nur` still tracks acceptance, including `bd-s9d4g`.
+  Independently instantiated SDK hosting is separate, not a hidden executable loader.
 - **A bundled TypeScript extension set.** Verdict "C" below (keep as bundled TS) is retired:
   bundled TS hosting is not a product the owner wants.
 - **pi-crew and pi-cross-session.** Orchestration lives outside this repository; no peer
