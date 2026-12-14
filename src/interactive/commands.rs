@@ -457,7 +457,7 @@ impl SlashCommand {
   /tree              - Show session branch tree summary
   /fork [id|index]   - Fork from a user message (default: last on current path)
   /compact [shake|aggressive] [notes] - Compact older context (shake: instant no-LLM tool-result dropping)
-  /unfold [foldId]   - Restore the newest lossless context fold (compaction.policy=lossless-fold)
+  /unfold [foldId]   - Restore the newest active lossless context fold
   /reload            - Reload skills/prompts from disk
   /template <name> [args] - Expand a prompt template by name
   /share             - Upload current branch to an unlisted gist (not private; inspect sensitive context)
@@ -493,6 +493,19 @@ impl SlashCommand {
     • Use PageUp/PageDown to scroll conversation history
     • Use Escape to cancel current input
     • Use /skill:name or /template to expand resources"
+    }
+}
+
+/// Render classic help against the current durable fold state without
+/// changing the complete parser/help registry used for invariant checks.
+pub(super) fn help_text_for_active_fold(active: bool) -> String {
+    if active {
+        SlashCommand::help_text().to_string()
+    } else {
+        SlashCommand::help_text().replace(
+            "  /unfold [foldId]   - Restore the newest active lossless context fold\n",
+            "",
+        )
     }
 }
 
@@ -2164,7 +2177,7 @@ impl PiApp {
             SlashCommand::Help => {
                 self.messages.push(ConversationMessage {
                     role: MessageRole::System,
-                    content: SlashCommand::help_text().to_string(),
+                    content: help_text_for_active_fold(self.active_fold_for_session()),
                     thinking: None,
                     collapsed: false,
                 });
@@ -6115,6 +6128,21 @@ mod tests {
                 "{spelling} parses as a different command than the one that claims it"
             );
         }
+    }
+
+    #[test]
+    fn classic_fold_help_visibility_does_not_change_command_registry() {
+        let unavailable = super::help_text_for_active_fold(false);
+        let available = super::help_text_for_active_fold(true);
+        assert!(!unavailable.contains("/unfold [foldId]"));
+        assert!(available.contains("/unfold [foldId]"));
+        assert!(SlashCommand::ALL.contains(&SlashCommand::Unfold));
+        assert_eq!(
+            SlashCommand::parse("/unfold").unwrap().0,
+            SlashCommand::Unfold
+        );
+        assert!(unavailable.contains("/compact"));
+        assert!(available.contains("/compact"));
     }
 
     #[test]

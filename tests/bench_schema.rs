@@ -32,8 +32,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
-#[cfg(unix)]
-use std::time::{SystemTime, UNIX_EPOCH};
 
 // ─── Schema Definitions ──────────────────────────────────────────────────────
 
@@ -573,11 +571,51 @@ fn pijs_schema_target_selection_is_explicit_and_hermetic() {
 
 #[cfg(unix)]
 fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time before unix epoch")
-        .as_nanos();
-    std::env::temp_dir().join(format!("pi-{prefix}-{nanos}"))
+    // Atomically reserve the fixture root so concurrent callers cannot share it.
+    let prefix = format!("pi-{prefix}-");
+    tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempdir()
+        .expect("create unique temporary fixture root")
+        .keep()
+}
+
+#[cfg(unix)]
+#[test]
+fn unique_temp_dir_reserves_distinct_roots_for_concurrent_callers() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    const CALLERS: usize = 8;
+    let barrier = Arc::new(Barrier::new(CALLERS));
+    let mut workers = Vec::with_capacity(CALLERS);
+    // Start every barrier participant before joining any worker.
+    for _ in 0..CALLERS {
+        let barrier = Arc::clone(&barrier);
+        workers.push(thread::spawn(move || {
+            barrier.wait();
+            unique_temp_dir("concurrent-reservation-regression")
+        }));
+    }
+    let roots = workers
+        .into_iter()
+        .map(|worker| worker.join().expect("join temp-root allocator"))
+        .collect::<Vec<_>>();
+
+    for root in &roots {
+        assert!(
+            root.is_dir(),
+            "unique_temp_dir must reserve the root before returning: {}",
+            root.display()
+        );
+    }
+    let distinct = roots.iter().cloned().collect::<HashSet<_>>();
+    assert_eq!(
+        distinct.len(),
+        CALLERS,
+        "concurrent calls must receive distinct reserved roots"
+    );
 }
 
 #[cfg(unix)]
@@ -866,9 +904,18 @@ fn assert_persistence_completion_contract(
         manifest["exit_codes"]["summary_validation"].as_i64(),
         Some(i64::from(!expected_passed))
     );
+    let expected_summary_path =
+        fs::canonicalize(&summary_path).expect("resolve integrity summary path");
+    let reported_summary_path = Path::new(
+        manifest["integrity_summary"]["path"]
+            .as_str()
+            .expect("manifest integrity summary path"),
+    );
+    let resolved_reported_summary_path =
+        fs::canonicalize(reported_summary_path).expect("resolve manifest integrity summary path");
     assert_eq!(
-        manifest["integrity_summary"]["path"].as_str(),
-        summary_path.to_str()
+        resolved_reported_summary_path, expected_summary_path,
+        "manifest integrity summary must resolve to the retrieved summary file"
     );
     assert_eq!(
         manifest["integrity_summary"]["size_bytes"].as_u64(),
@@ -976,7 +1023,17 @@ fn persistence_fault_runner_retrieves_current_rch_diagnostics_and_fails_closed()
                 .as_str()
                 .expect("canonical summary path"),
         );
-        assert_eq!(indexed_path.parent(), Some(case_dir.as_path()));
+        let indexed_parent = indexed_path
+            .parent()
+            .expect("canonical summary path parent");
+        let resolved_indexed_parent =
+            fs::canonicalize(indexed_parent).expect("resolve indexed summary artifact parent");
+        let resolved_case_dir =
+            fs::canonicalize(&case_dir).expect("resolve summary case directory");
+        assert_eq!(
+            resolved_indexed_parent, resolved_case_dir,
+            "indexed summary artifact must resolve inside its case directory"
+        );
         assert!(
             indexed_path.is_file(),
             "canonical summary artifact must exist"
@@ -9715,14 +9772,12 @@ fn run_orchestrate_with_fake_toolchain_with_env(
             .expect("write stale RCH artifact negative control");
     }
     let fault_injection_run_dir = fault_injection_root.join("stub");
+    fs::create_dir_all(&fault_injection_run_dir)
+        .expect("create fake fault-injection evidence directory");
+    let fault_injection_run_dir = fs::canonicalize(&fault_injection_run_dir)
+        .expect("resolve fake fault-injection evidence directory");
     let fault_injection_summary = fault_injection_run_dir.join("integrity-summary.json");
     let fault_injection_manifest = fault_injection_run_dir.join("run-manifest.json");
-    fs::create_dir_all(
-        fault_injection_summary
-            .parent()
-            .expect("fault-injection summary parent"),
-    )
-    .expect("create fake fault-injection evidence directory");
     let fault_injection_summary_only_failure = extra_env
         .iter()
         .any(|(key, value)| *key == "PI_FAKE_PERSISTENCE_SUMMARY_ONLY_FAILURE" && *value == "1");
@@ -9966,6 +10021,21 @@ fn run_orchestrate_with_fake_toolchain_with_env(
     }
 
     let output = command.output().expect("run orchestrate.sh");
+    let stdout_path = temp_root.join("orchestrate.stdout.log");
+    fs::write(&stdout_path, &output.stdout).expect("retain orchestrate stdout");
+    let stderr_path = temp_root.join("orchestrate.stderr.log");
+    fs::write(&stderr_path, &output.stderr).expect("retain orchestrate stderr");
+    let fault_flags = extra_env
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    eprintln!(
+        "bench_schema orchestrate root={} extra_env=[{}] status={}",
+        temp_root.display(),
+        fault_flags,
+        output.status
+    );
 
     (output, temp_root)
 }

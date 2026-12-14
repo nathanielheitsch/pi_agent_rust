@@ -1214,7 +1214,10 @@ impl PiApp {
 
         // Autocomplete provider expects a byte offset cursor.
         let cursor = self.input.cursor_byte_offset();
-        let response = self.autocomplete.provider.suggest(&text, cursor);
+        let mut response = self.autocomplete.provider.suggest(&text, cursor);
+        if !self.active_fold_for_session() {
+            response.items.retain(|item| item.label != "/unfold");
+        }
         // Path completion is Tab-triggered to avoid noisy dropdowns for URL-like tokens.
         if response
             .items
@@ -1940,6 +1943,8 @@ pub struct FtuiStatusSnapshot {
     pub cost_usd: f64,
     pub tokens: u64,
     pub session_name: String,
+    /// Whether the selected durable session currently has a restorable lossless fold.
+    pub has_active_fold: bool,
 }
 
 #[derive(Debug, Clone)]

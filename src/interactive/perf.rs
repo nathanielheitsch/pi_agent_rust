@@ -1396,7 +1396,7 @@ impl PiApp {
     /// Whether the live session holds an active lossless fold. Lossy reduction
     /// is refused over one regardless of the configured policy, because the
     /// archive would fall outside the retained projection.
-    fn active_fold_for_session(&self) -> bool {
+    pub(super) fn active_fold_for_session(&self) -> bool {
         let Ok(guard) = self.session.try_lock() else {
             // Busy or contended: the staged commit re-checks the live session
             // before it writes anything.
@@ -2726,13 +2726,36 @@ mod tests {
         }
         // /unfold reaches the spawned task, which re-checks capability and
         // refuses; state must come back to Idle through that error event.
+        let before_session = {
+            let session = app
+                .session
+                .try_lock()
+                .expect("snapshot v3 session before unfold");
+            serde_json::to_vec(&(&session.header, &session.entries))
+                .expect("serialize v3 session before unfold")
+        };
+        // Keep the worker from reaching its policy/version rejection until
+        // the test has observed the command's in-flight state and flag.
+        let held_session = Arc::clone(&app.session);
+        let session_gate = held_session
+            .try_lock()
+            .expect("hold v3 session for unfold dispatch");
         app.handle_slash_unfold("some-fold-id");
         assert_eq!(app.agent_state, AgentState::Processing);
         assert!(app.extension_compacting.load(Ordering::SeqCst));
+        drop(session_gate);
         let terminal = deliver_classic_terminal(&mut app, &mut event_rx);
         assert!(
             terminal.starts_with("error:") && terminal.contains("requires a newly created session"),
             "expected the capability refusal: {terminal}"
+        );
+        assert!(
+            provider
+                .requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "v3 unfold refusal must not call the provider"
         );
         assert_eq!(app.agent_state, AgentState::Idle, "refusal releases state");
         assert!(
@@ -2748,6 +2771,12 @@ mod tests {
         assert_eq!(
             session.header.version,
             Some(crate::session::SESSION_VERSION)
+        );
+        assert_eq!(
+            serde_json::to_vec(&(&session.header, &session.entries))
+                .expect("serialize v3 session after unfold refusal"),
+            before_session,
+            "refused v3 unfold leaves the session graph and serialized bytes unchanged"
         );
     }
     #[test]

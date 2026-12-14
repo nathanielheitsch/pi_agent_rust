@@ -830,30 +830,57 @@ export default function activate(pi) {
 
 #[test]
 fn t5_array_allocation_bomb_with_limit() {
-    // When a memory limit IS configured, the allocation bomb is caught.
-    // Use 16MB limit — well below what the bomb tries to allocate.
-    let result = eval_adversarial_with_memory_limit(
+    let control = eval_adversarial_with_memory_limit(
         r#"
+export default function activate(pi) {
+  pi.on("agent_start", () => {
+    const safe = "control".repeat(1024);
+    return { result: safe.length === 7168 ? "CONTROL_OK" : "CONTROL_WRONG" };
+  });
+}
+"#,
+        16 * 1024 * 1024,
+    );
+    assert_eq!(
+        control, "CONTROL_OK",
+        "small allocation must execute under the 16 MiB limit, got: {control}"
+    );
+
+    // Each distinct flat string is 64 KiB, so 512 entries request 32 MiB of
+    // string payload. The 64 MiB test-only limit leaves room for QuickJS and
+    // extension overhead while remaining a bounded positive control.
+    let bomb = r#"
 export default function activate(pi) {
   pi.on("agent_start", () => {
     try {
       const store = [];
-      let chunk = "AAAA".repeat(1024); // 4KB base
-      for (let i = 0; i < 200000; i++) {
-        store.push(chunk + chunk); // 8KB per entry = ~1.6GB total
+      for (let i = 0; i < 512; i++) {
+        const seed = "item:" + ("00000000" + i).slice(-8) + "x".repeat(243);
+        store.push(seed.repeat(256));
       }
       return { result: "EXHAUSTED:" + store.length };
     } catch (e) {
-      return { result: "BOUNDED:" + e.message };
+      const message = String(e && e.message || e);
+      return {
+        result: /out of memory|memory limit|allocation/i.test(message)
+          ? "BOUNDED_OOM:" + message
+          : "WRONG_ERROR:" + message
+      };
     }
   });
 }
-"#,
-        16 * 1024 * 1024, // 16MB limit
+"#;
+
+    let higher_limit = eval_adversarial_with_memory_limit(bomb, 64 * 1024 * 1024);
+    assert_eq!(
+        higher_limit, "EXHAUSTED:512",
+        "bounded bomb must complete under the documented 64 MiB control limit, got: {higher_limit}"
     );
+
+    let result = eval_adversarial_with_memory_limit(bomb, 16 * 1024 * 1024);
     assert!(
-        result.starts_with("BOUNDED:") || result == "NO_RESPONSE",
-        "Allocation bomb must hit memory limit when configured, got: {result}"
+        result.starts_with("BOUNDED_OOM:"),
+        "16 MiB limit must reject specifically for allocation/memory exhaustion, got: {result}"
     );
 }
 

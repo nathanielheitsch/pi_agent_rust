@@ -2512,7 +2512,14 @@ impl PiFtuiModel {
         }
         let editor = self.input.editor();
         let cursor = ftui::text::CursorNavigator::new(editor.rope()).to_byte_index(editor.cursor());
-        let response = self.autocomplete.provider.suggest(&text, cursor);
+        let mut response = self.autocomplete.provider.suggest(&text, cursor);
+        if !self
+            .status_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.has_active_fold)
+        {
+            response.items.retain(|item| item.label != "/unfold");
+        }
         // Bare filesystem-path matches are Tab-triggered in the charmed
         // stack; the popup here is for commands and their arguments.
         if response
@@ -3070,6 +3077,8 @@ impl PiFtuiModel {
                 ..
             } => {
                 self.dismiss_pending_interactions();
+                self.status_snapshot = None;
+                self.autocomplete.close();
                 self.displayed_session_id = Some(session_id);
                 self.apply_conversation_reset(messages, status);
             }
@@ -3165,7 +3174,23 @@ impl PiFtuiModel {
                 self.login_pending = provider.map(|provider| (provider, accepts_empty_input));
             }
             PiMsg::StatusSnapshot(snapshot) => {
+                let previous_fold = self
+                    .status_snapshot
+                    .as_ref()
+                    .is_some_and(|previous| previous.has_active_fold);
+                let fold_changed = previous_fold != snapshot.has_active_fold;
                 self.status_snapshot = Some(snapshot);
+                if fold_changed {
+                    let text = self.input.text();
+                    let draft = text.trim_start();
+                    // Only fold-command choices changed; leave unrelated popups alone.
+                    if "/unfold"
+                        .get(..draft.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(draft))
+                    {
+                        self.maybe_trigger_autocomplete();
+                    }
+                }
             }
             PiMsg::Settings { snapshot, changed } => {
                 self.settings_pending = false;
@@ -3998,22 +4023,10 @@ impl PiFtuiModel {
         if canon == "/help" || canon == "/h" || canon == "/?" {
             self.push_entry(
                 EntryRole::System,
-                String::from(
-                    "pi commands: /model or /switch [model[:level]], /queue <message>, /resume, /new, \
-                     /session, /name <name>, /plan, /prewalk [status|off], /compact, /unfold [foldId], /tree, /undo [n], /redo [n], \
-                     /export [path], /copy [code|cmd|link], /dump, /pin, /delete, /share, /tan <task>, /usage, /mcp, \
-                     /add-dir <dir>, /remove-dir <dir>, /crash [list|show|delete], \
-                     /thinking [level], /fast [on|off|status], /skillful [on|off|status], /branch (or Esc Esc), /theme, /changelog, /clear, /hotkeys, \
-                     /login [provider], /logout [provider], /fork [n|id|list], /reload, \
-                     /rename <name>, /plan-review, /btw <question>, /tools, /extensions, \
-                     /skills, /dirs, /history, /fresh, /retry, /shake, /checkpoint [name], /rewind [name], /rules, /omfg <complaint>, \
-                     /commit [--dry-run], /review [target], /handoff, /approval [mode], \
-                     /advisor [on|off|status], /memory [view|list|search|forget], /hub [id], \
-                     /security [paths], /open, \
-                     /scoped-models [patterns|clear], /template [name args], /templates, /ssh, \
-                     /context, /todo, /jobs, /stats, /settings (F2), /help, \
-                     /restart, /exit, !<cmd> (runs + sends output to the agent), !!<cmd> \
-                     (display-only)",
+                ftui_help_text(
+                    self.status_snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.has_active_fold),
                 ),
             );
             return true;
@@ -6772,6 +6785,31 @@ fn replacement_options(
 /// Match the bubbletea stack's interactive extension-command budget.
 const EXT_COMMAND_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// Session-aware help for the FTUI command surface; the parser remains complete.
+fn ftui_help_text(has_active_fold: bool) -> String {
+    let help = concat!(
+        "pi commands: /model or /switch [model[:level]], /queue <message>, /resume, /new, ",
+        "/session, /name <name>, /plan, /prewalk [status|off], /compact, /unfold [foldId], /tree, /undo [n], /redo [n], ",
+        "/export [path], /copy [code|cmd|link], /dump, /pin, /delete, /share, /tan <task>, /usage, /mcp, ",
+        "/add-dir <dir>, /remove-dir <dir>, /crash [list|show|delete], ",
+        "/thinking [level], /fast [on|off|status], /skillful [on|off|status], /branch (or Esc Esc), /theme, /changelog, /clear, /hotkeys, ",
+        "/login [provider], /logout [provider], /fork [n|id|list], /reload, ",
+        "/rename <name>, /plan-review, /btw <question>, /tools, /extensions, ",
+        "/skills, /dirs, /history, /fresh, /retry, /shake, /checkpoint [name], /rewind [name], /rules, /omfg <complaint>, ",
+        "/commit [--dry-run], /review [target], /handoff, /approval [mode], ",
+        "/advisor [on|off|status], /memory [view|list|search|forget], /hub [id], ",
+        "/security [paths], /open, ",
+        "/scoped-models [patterns|clear], /template [name args], /templates, /ssh, ",
+        "/context, /todo, /jobs, /stats, /settings (F2), /help, ",
+        "/restart, /exit, !<cmd> (runs + sends output to the agent), !!<cmd> (display-only)",
+    );
+    if has_active_fold {
+        help.to_string()
+    } else {
+        help.replace("/compact, /unfold [foldId], /tree", "/compact, /tree")
+    }
+}
+
 /// What to tell someone whose slash command the extension runtime does not
 /// have.
 ///
@@ -8057,10 +8095,15 @@ async fn send_status_snapshot(
                     _ => None,
                 })
                 .unwrap_or(0);
-            (usage, last_prompt, session.get_name().unwrap_or_default())
+            (
+                usage,
+                last_prompt,
+                session.get_name().unwrap_or_default(),
+                session.has_active_fold(),
+            )
         })
         .await;
-    let Ok((usage, last_prompt, session_name)) = totals else {
+    let Ok((usage, last_prompt, session_name, has_active_fold)) = totals else {
         return;
     };
     let _ = agent_tx.send(PiMsg::StatusSnapshot(
@@ -8074,6 +8117,7 @@ async fn send_status_snapshot(
             cost_usd: usage.cost.total,
             tokens: usage.input + usage.output,
             session_name,
+            has_active_fold,
         },
     ));
 }
@@ -11123,6 +11167,113 @@ mod tests {
         assert_ne!(snapshot.model, "openai/gpt-4o");
         assert_eq!(snapshot.context_pct, 50);
         assert_eq!(snapshot.mode, "act");
+        assert!(
+            !snapshot.has_active_fold,
+            "unfolded session is not advertised"
+        );
+    }
+    #[test]
+    fn status_snapshot_tracks_policy_off_nested_fold_restore_state() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut stored = crate::session::Session::create_with_dir_and_store(
+            Some(dir.path().to_path_buf()),
+            crate::session::SessionStoreKind::Jsonl,
+        );
+        stored.header.version = Some(4);
+        let authored = |text: String| {
+            crate::model::Message::User(crate::model::UserMessage {
+                content: crate::model::UserContent::Text(text),
+                timestamp: 0,
+            })
+        };
+        for text in ["oldest", "middle", "newer", "recent"] {
+            stored.append_model_message(authored(format!("{text} {}", "filler ".repeat(200))));
+        }
+        let privacy = crate::compaction::CompactionPrivacy::from_settings(None);
+        let outer = stored.fold_oldest(1, &privacy).expect("create outer fold")["foldId"]
+            .as_str()
+            .expect("outer fold id")
+            .to_string();
+        stored.append_model_message(authored(format!("later {}", "filler ".repeat(200))));
+        let inner = stored.fold_oldest(1, &privacy).expect("create nested fold")["foldId"]
+            .as_str()
+            .expect("inner fold id")
+            .to_string();
+        runtime
+            .block_on(stored.save())
+            .expect("save folded v4 session");
+
+        let path = stored.path.as_ref().expect("session path").clone();
+        let mut reopened = runtime
+            .block_on(crate::session::Session::open(
+                path.to_string_lossy().as_ref(),
+            ))
+            .expect("reopen folded v4 session");
+        reopened.configure_fold_policy(&crate::config::Config::default(), false);
+        assert!(
+            !reopened.uses_lossless_folding(),
+            "policy is unset on resume"
+        );
+        assert!(reopened.has_active_fold());
+
+        let provider = Arc::new(crate::providers::openai::OpenAIProvider::new("gpt-4o"));
+        let agent = crate::agent::Agent::new(
+            provider,
+            crate::tools::ToolRegistry::new(&[], std::path::Path::new("."), None),
+            crate::agent::AgentConfig::default(),
+        );
+        let session = Arc::new(asupersync::sync::Mutex::new(reopened));
+        let agent_session = crate::agent::AgentSession::new(
+            agent,
+            Arc::clone(&session),
+            false,
+            crate::compaction::ResolvedCompactionSettings::default(),
+        );
+        let handle = crate::sdk::AgentSessionHandle::from_session_with_listeners(
+            agent_session,
+            crate::sdk::EventListeners::default(),
+        );
+        let snapshot = |handle: &crate::sdk::AgentSessionHandle| {
+            let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
+            runtime.block_on(send_status_snapshot(handle, dir.path(), &agent_tx));
+            let Ok(PiMsg::StatusSnapshot(snapshot)) = agent_rx.try_recv() else {
+                panic!("no status snapshot sent");
+            };
+            snapshot
+        };
+
+        assert!(
+            snapshot(&handle).has_active_fold,
+            "the actual producer reports policy-off active folds"
+        );
+        let cx = crate::agent_cx::AgentCx::for_request();
+        {
+            let mut guard = runtime
+                .block_on(session.lock(cx.cx()))
+                .expect("lock reopened folded session");
+            guard
+                .unfold_latest(&inner)
+                .expect("unfold newest nested fold");
+        }
+        assert!(
+            snapshot(&handle).has_active_fold,
+            "outer fold remains active after one nested unfold"
+        );
+        {
+            let mut guard = runtime
+                .block_on(session.lock(cx.cx()))
+                .expect("lock session after nested unfold");
+            guard
+                .unfold_latest(&outer)
+                .expect("unfold final outer fold");
+        }
+        assert!(
+            !snapshot(&handle).has_active_fold,
+            "final unfold clears producer availability"
+        );
     }
 
     /// Mid-turn input on the default stack: Enter steers the running turn,
@@ -12093,6 +12244,13 @@ mod tests {
             let (_agent_tx, rx) = mpsc::channel();
             let mut sim = ProgramSimulator::new(PiFtuiModel::new(rx));
             sim.init();
+            // Check the complete catalog with its conditional fold command available.
+            sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+                crate::interactive::FtuiStatusSnapshot {
+                    has_active_fold: true,
+                    ..crate::interactive::FtuiStatusSnapshot::default()
+                },
+            )));
             type_str(&mut sim, "/help");
             sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
             sim.model()
@@ -12115,6 +12273,20 @@ mod tests {
             !help.contains("/plugins"),
             "plugin/package management is not advertised by the normal binary"
         );
+
+        assert!(help.contains("/unfold"));
+        let inactive_help = ftui_help_text(false);
+        assert!(!inactive_help.contains("/unfold"));
+        for command in crate::interactive::SlashCommand::ALL {
+            let name = command.canonical();
+            if name != "/unfold" {
+                assert_eq!(
+                    inactive_help.contains(name),
+                    help.contains(name),
+                    "fold availability must not change discovery of {name}"
+                );
+            }
+        }
 
         let mut missing = Vec::new();
         for command in crate::interactive::SlashCommand::ALL {
@@ -16659,6 +16831,131 @@ mod tests {
         assert!(
             rendered.contains("Tab/Enter accept"),
             "keyboard hint missing: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn unfold_help_and_completion_follow_live_fold_status_snapshot() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "/un");
+        assert!(
+            !sim.model()
+                .autocomplete
+                .items
+                .iter()
+                .any(|item| item.label == "/unfold"),
+            "no-fold session must not advertise unfold"
+        );
+
+        // Unrelated status updates must preserve an open popup and selection.
+        sim.model_mut().autocomplete.select_next();
+        let selected = sim.model().autocomplete.selected;
+        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+            crate::interactive::FtuiStatusSnapshot::default(),
+        )));
+        assert_eq!(sim.model().autocomplete.selected, selected);
+        assert!(sim.model().completion_visible());
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+            crate::interactive::FtuiStatusSnapshot {
+                has_active_fold: true,
+                ..crate::interactive::FtuiStatusSnapshot::default()
+            },
+        )));
+        assert!(
+            sim.model()
+                .autocomplete
+                .items
+                .iter()
+                .any(|item| item.label == "/unfold"),
+            "active fold, including a policy-off resumed fold, remains restorable"
+        );
+        assert!(ftui_help_text(true).contains("/unfold [foldId]"));
+
+        sim.model_mut().autocomplete.select_next();
+        let selected_with_fold = sim.model().autocomplete.selected;
+        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+            crate::interactive::FtuiStatusSnapshot {
+                has_active_fold: true,
+                ..crate::interactive::FtuiStatusSnapshot::default()
+            },
+        )));
+        assert_eq!(sim.model().autocomplete.selected, selected_with_fold);
+        assert!(sim.model().completion_visible());
+
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        assert!(!sim.model().autocomplete.open);
+        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+            crate::interactive::FtuiStatusSnapshot {
+                has_active_fold: true,
+                ..crate::interactive::FtuiStatusSnapshot::default()
+            },
+        )));
+        assert!(
+            !sim.model().autocomplete.open,
+            "repeated fold status must not reopen a dismissed popup"
+        );
+
+        // Another active fold represents a nested fold still on the LIFO stack.
+        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+            crate::interactive::FtuiStatusSnapshot {
+                has_active_fold: true,
+                ..crate::interactive::FtuiStatusSnapshot::default()
+            },
+        )));
+        assert!(!sim.model().autocomplete.open);
+        // A dismissed popup stays empty until another explicit editor gesture.
+        type_str(&mut sim, "f");
+        assert!(sim.model().completion_visible());
+        assert!(
+            sim.model()
+                .autocomplete
+                .items
+                .iter()
+                .any(|item| item.label == "/unfold")
+        );
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+            crate::interactive::FtuiStatusSnapshot::default(),
+        )));
+        assert!(
+            !sim.model()
+                .autocomplete
+                .items
+                .iter()
+                .any(|item| item.label == "/unfold"),
+            "final unfold removes the command from completion"
+        );
+        assert!(!ftui_help_text(false).contains("/unfold [foldId]"));
+    }
+
+    #[test]
+    fn fold_status_change_preserves_unrelated_completion_dismissal() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "/mo");
+        assert!(sim.model().completion_visible());
+        sim.model_mut().autocomplete.select_next();
+        let selected = sim.model().autocomplete.selected;
+        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+            crate::interactive::FtuiStatusSnapshot {
+                has_active_fold: true,
+                ..crate::interactive::FtuiStatusSnapshot::default()
+            },
+        )));
+        assert!(sim.model().completion_visible());
+        assert_eq!(sim.model().autocomplete.selected, selected);
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        assert!(!sim.model().autocomplete.open);
+        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+            crate::interactive::FtuiStatusSnapshot::default(),
+        )));
+        assert!(
+            !sim.model().autocomplete.open,
+            "fold availability must not reopen an unrelated dismissed popup"
         );
     }
 

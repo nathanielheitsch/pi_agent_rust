@@ -25372,6 +25372,302 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    struct SshAnchorProcessGroup {
+        child: Option<std::process::Child>,
+        keeper: Option<std::process::Child>,
+    }
+
+    #[cfg(unix)]
+    impl SshAnchorProcessGroup {
+        fn new(child: std::process::Child) -> Self {
+            Self {
+                child: Some(child),
+                keeper: None,
+            }
+        }
+
+        fn cleanup(&mut self) {
+            if let Some(child) = self.child.as_mut() {
+                super::kill_process_group_tree(Some(child.id()));
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Some(keeper) = self.keeper.as_mut() {
+                let _ = keeper.kill();
+                let _ = keeper.wait();
+            }
+            self.child.take();
+            self.keeper.take();
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for SshAnchorProcessGroup {
+        fn drop(&mut self) {
+            self.cleanup();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ssh_hashline_returned_anchor_is_reusable_in_isolated_child() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt as _;
+        use std::time::Duration;
+
+        const CHILD_ROOT: &str = "PI_TOOLS_SSH_ANCHOR_CHILD_ROOT";
+        const FIXTURE_PATH: &str = "PI_TOOLS_SSH_ANCHOR_FIXTURE_PATH";
+
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = PathBuf::from(root);
+            let fixture = PathBuf::from(std::env::var_os(FIXTURE_PATH).expect("fixture path"));
+            assert!(
+                fixture.starts_with(&root),
+                "SSH fixture must stay under the parent-owned root"
+            );
+            asupersync::test_utils::run_test(|| async {
+                let url = format!("ssh://fixture.invalid{}", fixture.display());
+                let read = ReadTool::new(&root)
+                    .execute(
+                        "read",
+                        serde_json::json!({ "path": url, "hashline": true }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let old_tag = get_text(&read.content)
+                    .lines()
+                    .find(|line| line.starts_with("2#"))
+                    .expect("real SSH read returns line-2 anchor")
+                    .split(':')
+                    .next()
+                    .expect("anchor separator")
+                    .to_owned();
+                let tool = HashlineEditTool::new(&root);
+                let first = tool
+                    .execute(
+                        "hashline_edit",
+                        serde_json::json!({
+                            "path": url.clone(),
+                            "edits": [{ "op": "replace", "pos": old_tag, "lines": ["BETA"] }]
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert!(!first.is_error);
+                assert_eq!(std::fs::read(&fixture).unwrap(), b"alpha\nBETA\n");
+                assert_eq!(
+                    first
+                        .details
+                        .as_ref()
+                        .and_then(|v| v.get("scheme"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("ssh")
+                );
+                let returned_tag = get_text(&first.content)
+                    .lines()
+                    .find(|line| line.starts_with("2#"))
+                    .expect("first SSH edit exposes the fresh line-2 anchor")
+                    .to_owned();
+                assert!(
+                    !returned_tag.contains(':'),
+                    "reuse the returned token, not rendered source text"
+                );
+
+                // Pass the exact model-visible token from the first SSH edit into the next
+                // real edit; there is no intervening ReadTool call or tag reconstruction.
+                let second = tool
+                    .execute(
+                        "hashline_edit",
+                        serde_json::json!({
+                            "path": url.clone(),
+                            "edits": [{ "op": "replace", "pos": returned_tag, "lines": ["done"] }]
+                        }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert!(!second.is_error);
+                assert_eq!(std::fs::read(&fixture).unwrap(), b"alpha\ndone\n");
+                assert_eq!(
+                    second
+                        .details
+                        .as_ref()
+                        .and_then(|v| v.get("scheme"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("ssh")
+                );
+
+                let stale = tool
+                    .execute(
+                        "hashline_edit",
+                        serde_json::json!({
+                            "path": url.clone(),
+                            "edits": [{ "op": "replace", "pos": returned_tag, "lines": ["stale"] }]
+                        }),
+                        None,
+                    )
+                    .await;
+                assert!(
+                    stale.is_err(),
+                    "previously returned SSH anchor must be rejected after the next edit"
+                );
+                assert_eq!(std::fs::read(&fixture).unwrap(), b"alpha\ndone\n");
+            });
+            eprintln!("SSH_ANCHOR_CHILD_COMPLETE");
+            return;
+        }
+
+        let root = tempfile::tempdir().expect("SSH acceptance fixture root");
+        let root_path = root.path().canonicalize().expect("canonical fixture root");
+        let home = root_path.join("home");
+        let bin = root_path.join("mock-bin");
+        std::fs::create_dir_all(&home).expect("scratch HOME");
+        std::fs::create_dir_all(&bin).expect("mock SSH directory");
+        let fixture = root_path.join("remote-document.txt");
+        let count_file = root_path.join("ssh-invocations");
+        std::fs::write(&fixture, b"alpha\nbeta\n").expect("remote fixture bytes");
+
+        let fixture_text = fixture.to_str().expect("UTF-8 fixture path");
+        assert!(
+            fixture_text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)),
+            "fixture path must be safe for the mock's exact-path checks"
+        );
+        let mock = bin.join("ssh");
+        // resolve_ssh uses SSH_MAX_BYTES=1,048,576; hashline edit fetch uses
+        // READ_TOOL_MAX_BYTES+1. Only those exact path-bound read commands pass.
+        let mock_script = format!(
+            r#"#!/bin/sh
+set -eu
+[ "$#" -eq 8 ] || exit 91
+[ "$1" = -o ] && [ "$2" = BatchMode=yes ] || exit 92
+[ "$3" = -o ] && [ "$4" = ConnectTimeout=10 ] || exit 93
+[ "$5" = -o ] && [ "$6" = StrictHostKeyChecking=accept-new ] || exit 94
+[ "$7" = fixture.invalid ] || exit 95
+case "$8" in
+  head\ -c\ *) case "$8" in "head -c 1048576 -- '{fixture_path}'"|"head -c {edit_read_limit} -- '{fixture_path}'") ;; *) exit 96 ;; esac ;;
+  "set -eu; d=\$(dirname -- '{fixture_path}'); l="*) case "$8" in *"'{fixture_path}'") ;; *) exit 97 ;; esac ;;
+  *) exit 98 ;;
+esac
+printf 'call\n' >> '{count_path}'
+PATH=/usr/bin:/bin; export PATH
+exec /bin/sh -c "$8"
+"#,
+            fixture_path = fixture_text,
+            edit_read_limit = READ_TOOL_MAX_BYTES + 1,
+            count_path = count_file.display(),
+        );
+        let read_tool_command = format!("\"head -c 1048576 -- '{fixture_text}'\"");
+        let edit_read_command = format!(
+            "\"head -c {} -- '{fixture_text}'\"",
+            READ_TOOL_MAX_BYTES + 1
+        );
+        assert_eq!(
+            mock_script.matches(&read_tool_command).count(),
+            1,
+            "mock has exact ReadTool SSH cap command"
+        );
+        assert_eq!(
+            mock_script.matches(&edit_read_command).count(),
+            1,
+            "mock has exact hashline fetch cap command"
+        );
+        std::fs::write(&mock, mock_script).expect("mock SSH executable");
+        let mut permissions = std::fs::metadata(&mock)
+            .expect("mock metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&mock, permissions).expect("make mock SSH executable");
+        let verified = std::fs::metadata(&mock).expect("verify mock SSH exists");
+        assert!(verified.is_file());
+        assert_ne!(
+            verified.permissions().mode() & 0o111,
+            0,
+            "mock SSH must be executable; refusing real-SSH fallback"
+        );
+
+        let invocation = root_path.join("invocation");
+        std::fs::create_dir(&invocation).expect("isolated child cwd");
+        let log_path = root_path.join("child.log");
+        let log = std::fs::File::create(&log_path).expect("child log");
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        super::isolate_command_process_group(&mut command);
+        command
+            .args([
+                "--exact",
+                "tools::tests::ssh_hashline_returned_anchor_is_reusable_in_isolated_child",
+                "--nocapture",
+            ])
+            .current_dir(invocation)
+            .env_clear()
+            .env(CHILD_ROOT, &root_path)
+            .env(FIXTURE_PATH, &fixture)
+            .env("HOME", &home)
+            .env("TMPDIR", &root_path)
+            .env("PATH", &bin)
+            .env("PI_SSH_ALLOWED_HOSTS", "fixture.invalid")
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().expect("clone child log"))
+            .stderr(log);
+        let child = command
+            .spawn()
+            .expect("spawn isolated SSH acceptance child");
+        let mut owned = SshAnchorProcessGroup::new(child);
+        let group_id = i32::try_from(owned.child.as_ref().unwrap().id())
+            .expect("child process id fits a Unix process-group id");
+        let mut keeper_command = std::process::Command::new("/bin/sleep");
+        keeper_command
+            .arg("300")
+            .process_group(group_id)
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        owned.keeper = Some(
+            keeper_command
+                .spawn()
+                .expect("spawn owned process-group keeper"),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        let result = loop {
+            match owned.child.as_mut().unwrap().try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Err(error) => break Err(format!("polling SSH child failed: {error}")),
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    break Err("SSH child exceeded the 45-second deadline".to_owned());
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        // The keeper anchors the owned process group even after the test root
+        // exits, so cleanup never signals a reused PGID.
+        owned.cleanup();
+        let trace = std::fs::read_to_string(&log_path).expect("read child log");
+        let status =
+            result.unwrap_or_else(|reason| panic!("SSH anchor child failed: {reason}\n{trace}"));
+        assert!(
+            status.success() && trace.contains("SSH_ANCHOR_CHILD_COMPLETE"),
+            "SSH anchor child failed: {status}\n{trace}"
+        );
+        assert_eq!(std::fs::read(&fixture).unwrap(), b"alpha\ndone\n");
+        assert_eq!(
+            std::fs::read_to_string(&count_file)
+                .unwrap()
+                .lines()
+                .count(),
+            6,
+            "one read, two fetch/write edits, and one stale-token fetch"
+        );
+        assert!(
+            !home.join(".ssh").exists(),
+            "fixture must not access owner SSH configuration or credentials"
+        );
+    }
     #[test]
     fn hashline_wide_tag_prefix_matches_legacy_and_reuses_with_validator() {
         let samples = [
