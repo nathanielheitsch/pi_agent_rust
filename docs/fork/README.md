@@ -26,8 +26,8 @@
    the current fork.
 2. **No plugin host** — the target binary neither discovers nor runs third-party Pi
    extensions, including through an explicit CLI flag. Native tools, MCP, skills, prompts,
-   and themes must still work. The source cutover is landed in `7ce2a6b69`, but
-   retirement acceptance stays open on the named native MCP probe (`bd-s9d4g`).
+   and themes must still work. The source cutover is landed in `7ce2a6b69`; its
+   named native MCP probe now passes, independently of the default quality gate.
 3. **Anchored edits** — read a file, edit using its anchors, then edit again using the
    returned anchors. Fresh-tag chaining, exact bytes, and stale-tag rejection passed
    the native tests and full gate at `7ce2a6b69` (`bd-t2xdz`); the real paired daily
@@ -45,11 +45,24 @@
 `scripts/verify_local.sh --json` run passed all seven lanes: 45,282 tests passed,
 zero failed, 33 ignored. Raw logs and pre/post source identities are retained at
 `/tmp/pi-eager-loop-fastfull-task_efd21884a6c0-Aoktjh/report.md`.
-The feature-gated native MCP executable round-trip is absent from that default
-run and still needs its own current-source probe. This is not release publication,
-live replay qualification, verified benchmark isolation, or a relative-performance
-result. Pi 1.8.0 remains the approved comparison payload, not the current 1.10.0
-launcher selection.
+The separately feature-gated native MCP executable round-trip also passed on
+that exact source: feature Clippy exited 0 and the named test passed 1/1.
+Raw output and reviewed source oracle are retained at
+`/tmp/pi-native-mcp-acceptance-task_9323a6b4db7a/actual-run-2/`. Its scratch
+reporter's outer exit 1 was a regex false negative and remains recorded; successful
+provider bodies were asserted in memory, not captured to disk.
+
+A default-feature local `--release` build produced `target/release/pi` (arm64,
+74,164,848 bytes; SHA-256
+`ffe1a6e34ee6c3b4caaebb18528adc5d109fbdd17e2ddcab0477424ba0c00d92`).
+Build provenance: `/tmp/pi-release-artifact-task_7e38aa3c963d/build-record.json`.
+The pinned strip tool could not load its LLVM dylib; the artifact retains symbols,
+has no recorded LLVM runtime dependency, and was not executed. `bd-q2o1e` tracks
+the packaging defect; do not call this a fully stripped or shipping-size result.
+
+None of these receipts is release publication, live replay qualification,
+verified benchmark isolation, or relative-performance evidence. Pi 1.8.0 remains
+the approved comparison payload, not the current 1.10.0 launcher selection.
 
 ## In scope (native, first-class)
 
@@ -68,7 +81,8 @@ launcher selection.
   marketplace/index/license/scoring pipeline, `--extension`/`--extension-policy` plumbing,
   extension auto-discovery, and hostcall capability surface. The owner wants only selected
   plugin-inspired behaviors as native features, not this system. Executable-source
-  cutover is landed; `bd-t0nur` still tracks acceptance, including `bd-s9d4g`.
+  cutover is accepted on the cited source, default gate, named MCP probe, and
+  reconciled executable documentation (`bd-t0nur` / `bd-s9d4g` closed).
   Independently instantiated SDK hosting is separate, not a hidden executable loader.
 - **A bundled TypeScript extension set.** Verdict "C" below (keep as bundled TS) is retired:
   bundled TS hosting is not a product the owner wants.

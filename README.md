@@ -51,7 +51,7 @@ You want an AI coding assistant in your terminal, but existing tools are:
 
 ## The Solution
 
-**pi_agent_rust** is a from-scratch Rust port of [Pi Agent](https://github.com/badlogic/pi) by [Mario Zechner](https://github.com/badlogic) (made with his blessing!). Official release archives install the single end-user binary `pi`, with streaming responses and 36 built-in tools (19 in the default `--tools` list; 14 always in the model's schema, the rest reachable through the `xdev` dispatcher or enabled in settings).
+**pi_agent_rust** is a from-scratch Rust port of [Pi Agent](https://github.com/badlogic/pi) by [Mario Zechner](https://github.com/badlogic) (made with his blessing!). The end-user executable is the single native binary `pi`, with streaming responses and 36 built-in tools (19 in the default `--tools` list; 14 always in the model's schema, the rest reachable through the `xdev` dispatcher or enabled in settings). This fork publishes no official release archives; distribution is through the owner's separately maintained Homebrew formula.
 
 ### Current product direction
 
@@ -103,17 +103,20 @@ If you already use Pi Agent, especially through OpenClaw, this project keeps the
 
 - **A native single-binary design** intended to minimize startup and runtime overhead
 - **A bounded-resource architecture** for long-running sessions
-- **A capability-gated security model** for extension/tool execution, including command-level blocking of dangerous extension shell patterns
+- **Native workspace trust** for project configuration and resources, with separate execution-bound approval for MCP servers
 
-Security is a first-class design goal here, not a bolt-on:
+The executable's security boundaries are distinct from an extension sandbox:
 
-- Capability-gated hostcalls (`tool`/`exec`/`http`/`session`/`ui`/`events`)
-- Two-stage extension `exec` enforcement: capability gate first, then command mediation that blocks critical shell classes by default (for example recursive delete, disk/device writes, reverse shell) and can tighten to block high-tier classes in strict/safe policy
-- Policy + runtime risk + quota enforcement on the execution path
-- Per-extension trust lifecycle (`pending` -> `acknowledged` -> `trusted` -> `killed`) with kill-switch audit logs and explicit operator provenance
-- Hostcall-lane emergency controls that can force compatibility-lane execution globally or for one extension when fast-lane behavior needs immediate containment
-- Structured concurrency via `asupersync` for more predictable cancellation/lifecycle behavior
-- Auditable runtime signals/ledgers and redacted security alerts for extension behavior
+- Native trust fingerprints cover bounded project settings and MCP configuration; old extension-capable approvals do not silently authorize the native surface.
+- MCP approval binds the configured executable identity rather than treating an unbound legacy trust acknowledgement as permission to run it.
+- Built-in tools retain their permission checks, structured failures, and cancellation/process-lifecycle handling.
+- Structured concurrency via `asupersync` supports explicit task lifetimes and cancellation.
+- Generic Pi extensions are not discovered or executed, even through an explicit loader flag.
+
+Separately instantiated SDK extension hosts retain their own capability gates,
+quotas, command mediation, trust lifecycle, and audit controls. Those library
+mechanisms are not an extension host in ordinary binary launches; see
+[retained extension APIs](#extensions-retained-library-apis-not-the-normal-cli).
 
 ## TL;DR (Pi/OpenClaw Users)
 
@@ -176,11 +179,13 @@ release-facing claims.
 
 In this README, `we` means the project owner and collaborating coding agents.  
 The design concentrates performance work in several runtime layers rather than
-assuming one optimization proves an end-to-end result.
+assuming one optimization proves an end-to-end result. Hostcall/extension-lane
+rows describe retained SDK architecture, not extension loading in the native CLI;
+none is a current paired-workflow performance result.
 
 | Technique | What we do | Runtime intent |
 |---|---|---|
-| Cold-start minimization | Single native binary, no Node/Bun runtime bootstrap, no JIT warmup, startup prewarm for extension runtime paths | Reduce time-to-first-interaction |
+| Cold-start minimization | Native executable startup without a Node/Bun bootstrap or generic Pi extension-host prewarm | Reduce time-to-first-interaction |
 | Less copying on hot paths | `Arc`/`Cow` message flow, zero-copy hostcall/tool payload handling, reduced clone-heavy provider/session paths | Reduce CPU and allocation pressure |
 | Deterministic dispatch core | Typed hostcall opcodes, fast-lane/compat-lane routing, bounded shard queues with reactor-mesh telemetry | Reduce tail latency under concurrent extension load |
 | Efficient long-session storage | SQLite session index + v2 sidecar (segmented log + offset index) with O(index+tail) reopen path | Avoid full-history work on eligible resumes |
@@ -710,7 +715,11 @@ and [docs/extension-catalog.json](docs/extension-catalog.json) for the
 
 ## Extension Validation Pipeline
 
-This project validates extension compatibility with a three-track pipeline:
+This is retained historical/library tooling, not native executable acceptance or
+a fork release gate. Old release-binary extension-loading stages below no longer
+work with the plugin-free CLI; they do not authorize restoring a loader or running
+legacy live-provider workflows. Independently instantiated SDK behavior remains
+separate. The historical pipeline was organized into three tracks:
 
 - **Vendored corpus (223, plus one intentionally excluded negative test fixture)**: deterministic conformance, compatibility matrix, and scenario suites.
 - **Unvendored corpus (777)**: source acquisition and onboarding prioritization.
@@ -1017,8 +1026,6 @@ Interactive file references:
 | `--thinking <LEVEL>` | Thinking level: off/minimal/low/medium/high/xhigh/max |
 | `--tools <TOOLS>` | Comma-separated tool list |
 | `--api-key <KEY>` | API key (or use provider-specific env vars such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.) |
-| `--extension-policy safe|balanced|permissive` | Extension capability profile |
-| `--repair-policy off|suggest|auto-safe|auto-strict` | Extension auto-repair policy |
 | `--list-models [PATTERN]` | List available models (optional fuzzy filter) |
 | `--list-providers` | List canonical provider IDs, aliases, and auth env keys |
 | `--fetch-models <PROVIDER>` | Print provider model IDs to stdout and exit; warns when using the static fallback |
@@ -1029,14 +1036,16 @@ Interactive file references:
 Additional high-leverage flags:
 
 - `--no-migrations` to skip startup migration checks
-- `--explain-extension-policy` to print effective capability decisions and exit
-- `--explain-repair-policy` to print effective repair-policy resolution and exit
+
+The executable rejects `-e` / `--extension`, extension/repair policy and explain
+flags, and `--no-extensions`. It has no opt-in Pi extension loader; native MCP
+servers and declarative resources are separate supported surfaces.
 
 ### Subcommands
 
 ```bash
-# Package management
-pi list                            # List configured package resources (list/remove contracts are separate)
+# Configured declarative resources (settings inventory, not an installer)
+pi list                            # List configured skill/prompt/theme sources
 
 # Configuration
 pi config                          # Show settings paths + precedence
@@ -1045,12 +1054,7 @@ pi config                          # Show settings paths + precedence
 More utility subcommands:
 
 ```bash
-# Extension catalog index + discovery
-pi update-index
-pi search "git"
-pi info pi-search-agent
-
-# Environment and extension diagnostics
+# Native environment diagnostics
 pi doctor
 pi doctor --only sessions --format json
 pi doctor --only swarm --format json
@@ -1064,8 +1068,7 @@ pi migrate ~/.pi/agent/sessions --dry-run
 pi migrate ~/.pi/agent/sessions
 ```
 
-- `update-index` refreshes extension index metadata used by `search` and `info`.
-- `search` and `info` let you discover and inspect extension metadata without leaving the CLI.
+- Extension catalog commands (`update-index`, `search`, `info`) and package mutation commands (`install`, `update`, `remove`) are rejected before trust or side effects. Edit the selected settings file to configure already-installed declarative sources; the executable does not invoke npm or Git to install them.
 - `pi doctor` checks native installation health: config, directories, auth, shell setup, and sessions. Swarm coordination diagnostics are opt-in with `--only swarm` (or a comma-separated selection including `swarm`); they require development infrastructure such as Beads, Agent Mail, RCH, and build scratch space. `pi doctor --only swarm --format json` reports cgroup CPU quota, cpuset size, NUMA topology, cgroup memory limits, target/tmp headroom, and recommended concurrency budgets before large multi-agent runs. These explicit checks remain strict and fail closed on operational hazards. Text, JSON, and markdown reports use the same selected findings and exit with status 1 when any selected check fails; warnings and informational findings exit 0. The executable rejects extension paths, `--policy`, and `--only extensions`; extension preflight remains available through the independent library API.
 - `swarm-progress` evaluates a normalized progress SLO snapshot and emits advisory JSON/text only; it does not mutate Beads, git, Agent Mail, RCH, validation broker slots, runpacks, or source files. Operator workflow, privacy boundaries, degraded Agent Mail/RCH interpretation, stale-Beads handling, and no-open-work convergence guidance lives in [docs/swarm-operations-runbook.md#progress-slo-operator-workflow](docs/swarm-operations-runbook.md#progress-slo-operator-workflow).
 - `migrate` validates or creates the v2 session sidecar format for faster resume on larger histories.
@@ -1188,16 +1191,22 @@ This means a CLI flag always overrides a `settings.json` value, and a project-le
 
 ### Resource Resolution
 
-Skills, prompt templates, themes, and extensions follow the same resolution order:
+The executable resolves declarative skills, prompt templates, and themes only:
 
-1. CLI-specified paths (`--skill`, `--prompt-template`, `--theme`, `-e`)
-2. Project directory (`.pi/skills/`, `.pi/prompts/`, `.pi/themes/`, `.pi/extensions/`)
-3. Global directory (`~/.pi/agent/skills/`, `~/.pi/agent/prompts/`, etc.)
-4. Installed packages (`~/.pi/agent/packages/`)
+1. CLI-specified paths (`--skill`, `--prompt-template`, `--theme`)
+2. Trusted project directory (`.pi/skills/`, `.pi/prompts/`, `.pi/themes/`)
+3. Global directory (`~/.pi/agent/skills/`, `~/.pi/agent/prompts/`, `~/.pi/agent/themes/`)
+4. Installed declarative package resources available through configured local sources
+
+Startup does not install or update missing packages and never discovers Pi
+extensions. A missing global npm install path is diagnostic information, not
+permission to invoke an installer; configure a confirmed absolute local source
+while preserving its declarative category filters. Native MCP has its own
+configuration and execution-bound trust checks.
 
 When multiple resources share the same name, the first occurrence wins. Collisions are logged as diagnostics.
 
-`--no-skills` (and its siblings `--no-prompt-templates`, `--no-themes`, `--no-extensions`) disables tiers 2–4 **including** `skills` entries listed in `settings.json` — upstream-pi parity. Explicit CLI paths (tier 1) still load, so `pi --no-skills --skill /path/to/skill-a --skill /path/to/skill-b` is the way to run with an exact, isolated skill set (e.g. per-profile setups via shell aliases or wrapper scripts).
+`--no-skills`, `--no-prompt-templates`, and `--no-themes` disable the corresponding declarative discovery in tiers 2–4, including that category's settings entries. Explicit CLI paths (tier 1) still load, so `pi --no-skills --skill /path/to/skill-a --skill /path/to/skill-b` selects an explicit skill set. There is no `--no-extensions` switch because the executable never hosts Pi extensions.
 
 Project context files are a separate switch. By default pi appends `AGENTS.md` / `CLAUDE.md` from `~/.pi/agent/`, the working directory, and every ancestor directory to the system prompt (plus imported foreign-format workspace rules). `--no-context-files` (or `PI_NO_CONTEXT_FILES=1`) disables that discovery entirely; `--no-skills` does not cover it. Hosts that compose the whole prompt with `--system-prompt` typically pass `--no-context-files --no-skills` together.
 
@@ -1236,37 +1245,29 @@ Project context files are a separate switch. By default pi appends `AGENTS.md` /
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                           CLI (clap)                            │
-│  • Argument parsing    • @file expansion    • Subcommands       │
-└─────────────────────────────────┬───────────────────────────────┘
-                                  │
-┌─────────────────────────────────▼───────────────────────────────┐
-│                          Agent Loop                             │
-│  • Message history     • Tool iteration    • Event callbacks    │
-└────────┬──────────────────────┬──────────────────────┬──────────┘
-         │                      │                      │
-┌────────▼────────┐  ┌─────────▼──────────┐  ┌───────▼──────────┐
-│ Provider Layer  │  │  Tool Registry     │  │  Extension Mgr     │
-│ • Anthropic     │  │  • read  • bash    │  │  • QuickJS JS/TS   │
-│ • OpenAI (Chat/ │  │  • write • grep    │  │  • Native descriptor│
-│   Responses)    │  │  • edit  • find    │  │    runtime          │
-│ • Gemini/Cohere │  │  • ls              │  │  • Capability policy│
-│ • Azure/Bedrock │  │  • ext-registered  │  │  • Node shims       │
-│ • Vertex/Copilot│  │                    │  │  • Event hooks      │
-│ • GitLab/Cursor │  │                    │  │  • Runtime risk ctl │
-│   /Ext          │  │                    │  │                    │
-└────────┬────────┘  └─────────┬──────────┘  └───────┬──────────┘
-         │                     │                      │
-┌────────▼─────────────────────▼──────────────────────▼──────────┐
-│                     Session Persistence                         │
-│  • JSONL format (v3)   • Tree structure   • Session index/cache  │
-│  • Per-project dirs    • Default-enabled SQLite backend support │
-└─────────────────────────────────────────────────────────────────┘
+Normal executable paths use native configuration, resources, providers, and
+tools; they do not instantiate a generic Pi Extension Manager.
+
+```text
+CLI (clap) -> native configuration, workspace trust, declarative resources
+                         |
+                   Agent / Session
+                 /        |         \
+      Native providers  Native tools  Native MCP manager
+                         |
+       FTUI / classic TUI / print / RPC / ACP
+                         |
+       Session tree, index/cache, JSONL and SQLite persistence
+       v3 ordinary sessions; v4 lossless-fold sessions when selected
 ```
 
-Provider-count rule: Pi has 11 native provider implementation modules. Those modules are `anthropic`, `openai`, `openai_responses`, `gemini`, `cohere`, `azure`, `bedrock`, `vertex`, `copilot`, `gitlab`, and `cursor`. User-visible provider IDs, aliases, OpenAI-compatible presets, and extension-provided `streamSimple` providers are counted separately because several native modules expose multiple routes. The factory module `mod.rs` and shared live-catalog helper `model_fetch.rs` are support modules, not provider implementations, and are excluded.
+Provider-count rule: Pi has 11 native provider implementation modules:
+`anthropic`, `openai`, `openai_responses`, `gemini`, `cohere`, `azure`,
+`bedrock`, `vertex`, `copilot`, `gitlab`, and `cursor`. Aliases and
+OpenAI-compatible presets are additional routes, not extra implementations.
+`mod.rs` and `model_fetch.rs` are support modules. Extension-provided
+`streamSimple` and generic extension managers belong to separately instantiated
+SDK/library hosts, not this normal executable architecture.
 
 ### Key Design Decisions
 
@@ -1274,7 +1275,7 @@ Provider-count rule: Pi has 11 native provider implementation modules. Those mod
 2. **Streaming-first**: Custom SSE parser, no blocking on responses
 3. **Process tree management**: `sysinfo` crate ensures no orphaned processes
 4. **Structured errors**: `thiserror` with specific error types per component
-5. **Size-budgeted release profile**: LTO + strip + `opt-level = "z"` for the size budget; published binaries use the speed-optimized `dist` profile (`opt-level = 3`)
+5. **Explicit build profiles**: local `release` uses LTO, requested symbol stripping, and `opt-level = "z"`; `dist` is a separate speed-optimized profile (`opt-level = 3`). This fork publishes no binaries, and a strip-tool warning is not a successful stripping or size-budget result.
 
 ### asupersync Context vs TypeScript Pi (pi-mono)
 
@@ -2906,10 +2907,10 @@ The Rust implementation can be validated against the TypeScript original without
 
 ### Retained Extension Library APIs (not the normal CLI)
 
-This section documents retained extension-library behavior. The normal
-executable does not discover or run extensions; old `pi --extension*`
-examples below are historical and are rejected by the executable. Direct
-library/SDK callers may still instantiate the independent extension APIs.
+This section documents retained extension-library behavior only. The normal
+executable does not discover or run Pi extensions and rejects the retired
+extension-policy, repair-policy, explain, and loader flags. Direct library/SDK
+callers may still instantiate the independent extension APIs.
 
 The retained library APIs support legacy JS/TS extensions via an embedded QuickJS runtime. Unlike
 traditional plugin systems, extensions run in a **sandboxed, capability-gated**
@@ -2920,81 +2921,22 @@ environment with no ambient OS access:
 3. **Conformance-tested**: status is tracked in `docs/ext-compat.md` and `tests/ext_conformance/reports/pipeline/`
 4. **Measured load paths**: cold and warm extension loads are instrumented; fresh release measurements are pending
 
-Legacy extension behavior is automatic:
+Within an explicitly instantiated library runtime, legacy entrypoint handling is automatic:
 - Existing `.js/.ts` extensions run directly (no manual conversion step).
 - `*.native.json` descriptors are optional and mainly useful for native-rust runtime workflows.
 - One session currently uses one runtime family at a time (JS/TS or native descriptor).
 
-Policy preset quick-start:
+Capability profiles and repair-policy configuration belong to an explicitly
+instantiated library runtime. They are not native executable options or a way
+to enable extension discovery through settings or the TUI. Library integrations
+must retain their capability checks, execution-bound trust, and audit controls;
+retiring executable hosting does not weaken those independent APIs.
 
-```bash
-# Inspect current effective policy
-pi --explain-extension-policy
-
-# Switch profile for one command (safe | balanced | permissive)
-pi --extension-policy balanced --explain-extension-policy
-
-# Legacy alias is still accepted:
-pi --extension-policy standard --explain-extension-policy
-
-# Narrow dangerous-capability opt-in (preferred over permissive)
-PI_EXTENSION_ALLOW_DANGEROUS=1 pi --extension-policy balanced --explain-extension-policy
-```
-
-Operator rollout playbook (compatibility-first local defaults + explicit lock-down):
-
-```bash
-# 1) Baseline: verify defaults are compatibility-first (`permissive`)
-pi --explain-extension-policy
-
-# 2) Staging: use balanced prompting, dangerous caps still denied by default
-pi --extension-policy balanced --explain-extension-policy
-
-# 3) Explicit lock-down for strict local/CI runs
-pi --extension-policy safe --explain-extension-policy
-
-# 4) Narrow opt-in for dangerous capabilities (preferred path)
-PI_EXTENSION_ALLOW_DANGEROUS=1 pi --extension-policy balanced --explain-extension-policy
-
-# 5) Explicit permissive mode when you want to be unambiguous
-pi --extension-policy permissive --explain-extension-policy
-```
-
-`settings.json` baseline for local/dev:
-
-```json
-{
-  "extensionPolicy": {
-    "defaultPermissive": true
-  }
-}
-```
-
-Use this to restore the stricter fallback without CLI flags:
-
-```json
-{
-  "extensionPolicy": {
-    "defaultPermissive": false
-  }
-}
-```
-
-Interactive TUI: open `/settings` and toggle `extensionPolicy.defaultPermissive`.
-
-CI guidance:
-
-```bash
-# CI default: keep dangerous capabilities disabled
-pi --extension-policy safe --explain-extension-policy
-
-# CI opt-in job (only where required), keep explicit and auditable
-PI_EXTENSION_ALLOW_DANGEROUS=1 pi --extension-policy balanced --explain-extension-policy
-```
-
-Rollback rule: remove `PI_EXTENSION_ALLOW_DANGEROUS`, set `extensionPolicy.profile`
-back to `safe` or set `extensionPolicy.defaultPermissive` to `false`, and re-run
-`pi --explain-extension-policy` to confirm deny decisions.
+The former executable policy rollout commands are intentionally not documented
+as runnable examples. In particular, extension-policy and repair-policy explain
+flags are usage errors, not a native diagnostics or rollback interface. Use
+`pi config` and native `pi doctor` categories for the executable's configuration
+and health; consult the library documentation for a standalone SDK host.
 
 See [EXTENSIONS.md](docs/planning/EXTENSIONS.md) for the full architecture, runtime contract,
 and conformance results.
