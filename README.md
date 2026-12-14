@@ -897,20 +897,14 @@ Notable installer flags:
 - `--artifact-url` without `--version` uses a synthetic tag for release mode only; if artifact download fails, install exits instead of attempting source fallback
 - Installer honors `HTTPS_PROXY` / `HTTP_PROXY` for all network fetches
 
-By default, the installer also installs a `pi-agent-rust` skill for both Claude Code and Codex CLI:
-- Claude Code: `~/.claude/skills/pi-agent-rust/SKILL.md`
-- Codex CLI: `~/.codex/skills/pi-agent-rust/SKILL.md` (or `$CODEX_HOME/skills/pi-agent-rust/SKILL.md` if `CODEX_HOME` is set)
-- During upgrades, installer-managed legacy pre-tool entries from older versions are removed automatically (idempotent, path-scoped, and non-destructive) when prior installer state is present.
+Historical upstream installers also bundled a `pi-agent-rust` skill for Claude Code
+and Codex CLI. This fork has retired those in-tree skill assets; their old RCH,
+per-agent cache, and installer-gate instructions are not supported development guidance.
+Use `AGENTS.md` and [Development](docs/development.md) for this fork's workflow.
 
-Installer regression harness (options + checksum + signature + completions):
-
-```bash
-bash tests/installer_regression.sh
-```
-
-This is a lane of `scripts/verify_local.sh`. It exercises `install.sh` against
-fixtures and local artifacts, so it passes here even though the installer cannot
-fetch a release feed for this fork.
+The retained `tests/installer_regression.sh` and `scripts/skill-smoke.sh` sources
+describe the inherited installer behavior. They are historical diagnostics, not
+lanes of `scripts/verify_local.sh` or acceptance criteria for Homebrew distribution.
 
 ### Distribution Compatibility Contract (Packaging/Invocation Scope)
 

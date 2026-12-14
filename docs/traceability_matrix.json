@@ -446,10 +446,6 @@
           "justification": "Whitespace edit reproducer regression checks for patch/edit stability."
         },
         {
-          "path": "tests/traceability_staleness.rs",
-          "justification": "Governance gate ensuring matrix/classification/file-set staleness stays bounded."
-        },
-        {
           "path": "tests/tui_snapshot.rs",
           "justification": "TUI snapshot stability checks for interactive rendering behavior."
         },
@@ -467,10 +463,6 @@
         },
         {
           "path": "tests/ci_artifact_retention.rs",
-          "justification": "Classified unit suite included in the bd-8t27h.3 traceability backfill so CI governance covers all registered tests."
-        },
-        {
-          "path": "tests/ci_strict_gates_validation.rs",
           "justification": "Classified unit suite included in the bd-8t27h.3 traceability backfill so CI governance covers all registered tests."
         },
         {
@@ -630,10 +622,6 @@
           "justification": "Classified unit suite included in the bd-8t27h.3 traceability backfill so CI governance covers all registered tests."
         },
         {
-          "path": "tests/non_mock_compliance_gate.rs",
-          "justification": "Classified unit suite included in the bd-8t27h.3 traceability backfill so CI governance covers all registered tests."
-        },
-        {
           "path": "tests/non_mock_rubric_gate.rs",
           "justification": "Classified unit suite included in the bd-8t27h.3 traceability backfill so CI governance covers all registered tests."
         },
@@ -671,10 +659,6 @@
         },
         {
           "path": "tests/provider_unit_checklist.rs",
-          "justification": "Classified unit suite included in the bd-8t27h.3 traceability backfill so CI governance covers all registered tests."
-        },
-        {
-          "path": "tests/qa_docs_policy_validation.rs",
           "justification": "Classified unit suite included in the bd-8t27h.3 traceability backfill so CI governance covers all registered tests."
         },
         {
@@ -819,10 +803,6 @@
         },
         {
           "path": "tests/vcr_redaction_scan.rs",
-          "justification": "Classified vcr suite included in the bd-8t27h.3 traceability backfill so CI governance covers all registered tests."
-        },
-        {
-          "path": "tests/qa_certification_dossier.rs",
           "justification": "Classified vcr suite included in the bd-8t27h.3 traceability backfill so CI governance covers all registered tests."
         },
         {
@@ -1057,10 +1037,6 @@
         {
           "path": "tests/cargo_headroom_admission.rs",
           "justification": "Fixture-backed replay matrix for scripts/cargo_headroom.sh admission decisions, RCH queue forecasts, target/tmp remediation, and fail-closed local fallback behavior."
-        },
-        {
-          "path": "tests/rch_artifact_sync_preflight.rs",
-          "justification": "Guards RCH artifact-sync preflight so required nested test artifacts are not hidden by .rchignore rules before remote execution."
         }
       ],
       "e2e_scripts": [
@@ -1536,10 +1512,6 @@
         {
           "path": "tests/perf_drift_watch.rs",
           "justification": "Two-sided CUSUM drift watch over performance evidence series."
-        },
-        {
-          "path": "tests/dsr_recipe_preflight_test.rs",
-          "justification": "DSR perf recipe preflight checks (bd-ri-phase1-recipe-audit)."
         },
         {
           "path": "tests/math_reachability_e2e_test.rs",

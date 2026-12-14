@@ -2,6 +2,8 @@
 
 This document defines Pi's test suite boundaries, classification criteria, and enforcement rules.
 
+> **Historical material notice:** Older DROPIN parity, strict no-mock/QA certification, and CI gate-policy sections below are retained as historical records, not current product requirements or release gates. Current native product test and pre-landing policy is in `AGENTS.md` and `docs/development.md`; preserve the externally invoked headless protocol contracts described there.
+
 ## Parity Test + Logging Contract (DROPIN-171)
 
 This policy document is the normative home of `pi.parity.test_logging_contract.v1`.

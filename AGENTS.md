@@ -194,13 +194,16 @@ point:**
 
 ```bash
 scripts/verify_local.sh            # full gate: fmt, check, clippy, test, repo gates
-scripts/verify_local.sh --fast     # skip the full test suite and installer lanes
+scripts/verify_local.sh --fast     # partial diagnostic: skips the full test suite
 scripts/verify_local.sh --json     # machine-readable per-lane result
 ```
 
-The script owns formatting, compiler checks, Clippy, unit tests, and the
-repository gates (`check_module_reachability.py`, `check_fixture_read_patience.py`,
-`tests/installer_regression.sh`). It pins the toolchain named in
+The script owns formatting, compiler checks, Clippy, the maintained all-target
+unit/integration suite, and repository invariants (`check_module_reachability.py`,
+`check_fixture_read_patience.py`). It preserves complete per-lane logs in a unique
+run directory and prints that path. The upstream installer regression and DSR/RCH
+preflight test targets are unsupported/historical, not product acceptance criteria;
+the seven retired governance test sources remain archived under `tests/historical/`; installer shell sources stay at their original paths. `scripts/check_traceability_matrix.py` is a historical diagnostic, not a product acceptance gate. It pins the toolchain named in
 `rust-toolchain.toml`, scrubs inherited `PI_*` session variables, and sets
 `RUST_MIN_STACK` and `PI_PROVIDER_REPLAY_GIT_COMMIT` the way the upstream recipe
 did. Do not report a hand-picked subset of Cargo commands as the authoritative
@@ -282,7 +285,9 @@ Install section of `docs/sdk.md`.
 `scripts/verify_local.sh` runs the project's required test lanes in its
 `cargo test --locked --all-targets --no-fail-fast` lane. Individual test names
 below describe coverage domains; they are not permission to report a hand-picked
-subset as the authoritative quality result.
+subset as the pre-landing result. `--fast` is only a partial diagnostic. The two
+DSR/RCH preflight test targets are archived and excluded from Cargo autodiscovery;
+all maintained product targets remain in the full suite.
 
 ### Test Categories
 

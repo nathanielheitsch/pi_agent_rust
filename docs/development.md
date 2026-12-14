@@ -1,5 +1,17 @@
 # Development
 
+## Headless protocol coverage
+
+Maintain regression coverage for the supported externally invoked headless wire protocols. Changes to framing, responses, errors, events, and lifecycle behavior require deliberate review and tests. This is not a promise of legacy Pi parity, indefinite backward compatibility, or an expanded stable Rust SDK API. Keep tests for:
+
+| Contract | Primary regression coverage |
+|---|---|
+| RPC/stdin JSONL framing, request IDs, response/error shapes, events, tool-call linkage, abort/session control and attachment handling | `tests/rpc_protocol.rs`, `tests/rpc_mode.rs`, `tests/rpc_edge_cases.rs`, `tests/rpc_session_connector.rs`, `tests/e2e_rpc.rs` |
+| JSON mode streaming and terminal errors/stdout behavior | `tests/json_mode_parity.rs`, `tests/e2e_cli.rs` |
+| ACP advertised capabilities/negotiation, session/prompt/cancel/permission semantics | ACP launch coverage currently lives in `tests/e2e_cli.rs` (`e2e_acp_launch_options_reach_the_actual_stdio_session`); add/retain dedicated wire-semantic cases as supported ACP behavior is established |
+
+Use deterministic peers/fixtures for protocol edge cases and simulated long waits; retain a small real-process smoke path for invocation and lifecycle behavior. This list is a coverage index, not a new certification framework.
+
 ## Building
 
 Pi builds use the exact toolchain pinned in `rust-toolchain.toml`
@@ -17,21 +29,34 @@ export PATH="$(dirname "$(rustup which --toolchain "$CH" cargo)"):$PATH"
 cargo --version   # must report the pinned nightly
 ```
 
-The one authoritative quality entry point is the local gate; it owns formatting,
-compiler checks, Clippy, tests, the installer regression, and module reachability:
+The authoritative pre-landing entry point is the local gate; it owns formatting,
+compiler checks, Clippy, the maintained all-target test suite, and repository
+invariants. Each invocation retains complete lane logs in a unique directory and
+prints its path. Distribution is Homebrew outside this repository, so the in-tree
+installer regression shell script is not part of the product gate (the shell
+sources remain at their original paths). Seven Rust targets are archived under
+`tests/historical/`: DSR recipe preflight, RCH artifact sync preflight, CI strict
+gate-policy validation, QA docs policy validation, QA certification dossier,
+non-mock compliance certification, and traceability-staleness governance. The
+`tests/suite_classification.toml`/traceability governance scripts remain historical
+diagnostics, not product acceptance gates. These retired governance targets are not
+product acceptance criteria; all maintained product tests, including headless
+protocol and security/persistence coverage, remain in the full suite.
 
 ```bash
 scripts/verify_local.sh              # all lanes, fail-closed
-scripts/verify_local.sh --fast       # skip the two slow lanes (full test, installer)
+scripts/verify_local.sh --fast       # partial diagnostic; omits the full test suite
 scripts/verify_local.sh --json       # machine-readable per-lane result
 ```
 
 DSR and RCH are the upstream author's private release infrastructure and are retired
 in this fork: `dsr` lives outside the repository, points at the upstream GitHub repo,
 and its Cargo lanes are `rch exec` offloads to a remote worker fleet that does not
-exist here. No gate, bead, or quality claim may cite a DSR or RCH result. Focused
-commands below are an inner loop only, never a substitute for the gate when closing
-a Bead or making a quality claim.
+exist here. No gate, bead, or quality claim may cite a DSR or RCH result.
+The seven archived Rust governance targets listed above do not represent product
+acceptance criteria. Focused commands below are inner-loop diagnostics, not the
+maintained full suite or pre-landing result. `--fast` is also partial; use the
+default gate for pre-landing validation.
 
 ```bash
 # Build dev binary
@@ -66,13 +91,13 @@ fsqlite = { path = "../frankensqlite/crates/fsqlite" }
 
 ## Testing
 
-We enforce a strict "no mocks" policy for core logic. Tests use real filesystem operations (in temp dirs) and VCR-style recording for HTTP interactions.
+Core logic and maintained product behavior are tested; focused fixtures may simulate external peers and long-duration conditions. Keep a small real-process/headless smoke layer alongside deterministic protocol tests. The maintained pre-landing gate runs the full product test suite; focused commands are inner-loop diagnostics, not substitutes for it.
 
 ### Unit & Integration Tests
 
 ```bash
 # Authoritative: the local gate runs `cargo test --locked --all-targets --no-fail-fast`
-# together with fmt/check/clippy/installer/reachability
+# together with fmt/check/clippy/repository invariants
 scripts/verify_local.sh
 
 # Inner loop only (not a quality claim), pinned toolchain on PATH as above
@@ -100,7 +125,7 @@ so treat them as informational rather than as admission.
 
 ### Conformance Tests
 
-Conformance tests validate that Pi behaves identically to the legacy TypeScript implementation for tools, extensions, and core logic. Tests are organized in tiers:
+Conformance tests cover the supported Rust product contracts. Legacy TypeScript behavior is historical context, not a release or compatibility authority. Tests are organized in tiers:
 
 #### Quick: Policy + Tool Conformance (no external deps)
 
@@ -211,8 +236,9 @@ export ANTHROPIC_API_KEY=...
 VCR_MODE=record cargo test --test provider_streaming
 ```
 
-`scripts/verify_local.sh` is the gate; run it before submitting a PR. For a fast
-pre-flight of a single lane, with the pinned toolchain on `PATH` as above:
+`scripts/verify_local.sh` is the pre-landing gate; run it before submitting a PR.
+`--fast` omits the full test suite and is not a pre-landing result. For an inner-loop
+diagnostic of one lane, with the pinned toolchain on `PATH` as above:
 
 ```bash
 # Format check
@@ -226,7 +252,7 @@ cargo test --locked --all-targets --no-fail-fast
 ```
 
 `--keep-going` enumerates whole-tree breakage in one pass instead of one error at a
-time. A subset of these commands is not the authoritative quality result.
+time. These individual commands are inner-loop diagnostics, not the maintained full-suite pre-landing result.
 
 ## Build cache and disk hygiene
 

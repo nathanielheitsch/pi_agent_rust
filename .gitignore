@@ -116,8 +116,13 @@ proptest-regressions/
 *.root_full_recovery
 *.empty_recovery
 
-# Session export snapshots
-pi-session-*.html
+# Root-level session export and handoff snapshots
+/pi-session-*.html
+/handoff_*.json
+/handoff_*.md
+
+# Accidental npm root lockfile; this repository uses Cargo.
+/package-lock.json
 
 # Patch/merge artifacts
 *.orig
@@ -150,15 +155,8 @@ __pycache__/
 # Ephemeral agent progress trackers
 claude-upgrade-progress.json
 
-# Claude Code IDE config
-# Ignore contents of .claude/ (not the dir itself) so we can un-ignore the
-# installer-managed skill below — `.claude/` would prevent re-inclusion.
-.claude/*
-# …but track the installer-managed skill tree (referenced by
-# scripts/skill-smoke.sh and tests/installer_regression.sh — must exist in
-# clean CI checkouts so the release workflow's installer regression passes).
-!.claude/skills/
-!.claude/skills/**
+# Local Claude Code configuration and retired in-tree installer skill.
+/.claude/
 
 # Clippy/lint output logs
 clippy.log
@@ -313,12 +311,8 @@ tests/ext_conformance/artifacts/doom-overlay/doom-debug.log
 README.md:*
 root@*
 
+# Legacy pi-crew runtime state, separate from Orca metadata.
 /.crew/
-/.crew
-!.crew/artifacts/
-!.crew/graphs/
-!.crew/artifacts/.gitkeep
-!.crew/graphs/.gitkeep
 
 # Fork proposals are shared project documents, even on hosts that ignore openspec/.
 !/openspec/

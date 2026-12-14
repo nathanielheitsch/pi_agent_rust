@@ -25,12 +25,14 @@ changes linked below. Later documentation commits do not change the validated ru
 1. **Finish operational closeout.** All 13 child worktrees' source and diagnostics are
    preserved with verified manifests under
    `/Users/nathanielheitsch/orca/archives/pi_agent_rust/cleanup-20261214T153927Z/`.
-   The stale dispatch was stopped and retained worker sessions released; the run has no
-   active workers. Physical directory removal still requires exact-command confirmation.
-   Three worktrees contain private `target/` directories, including a 52 GiB legacy cache;
-   those caches were excluded from archives and remain untouched pending separate review.
-   Preserve Main's working files, anomalous staging index, shared target, and evidence.
-   Back up and reconcile that index separately before returning to ordinary staging.
+   The stale dispatch was stopped and retained worker sessions released. Git and Orca
+   independently show Main only: all 13 child worktrees are removed and no workers are active.
+   All three private `target/` directories, including the 52 GiB legacy cache, were
+   preserved by atomic rename under the archive's `retained-target-caches/`, not pruned.
+   See `CLEANUP_COMPLETE.md` in that archive for actual commands, receipts, and the
+   first removal runner's timeout versus independently confirmed completed removals.
+   Preserve Main's working files, shared target, and evidence. The empty staging index
+   was backed up and rebuilt from HEAD without restoring or overwriting working files.
 2. **Prove isolation (`bd-oz1sb`).** Select an explicitly approved, supported isolated
    macOS environment. Do not keep guessing sandbox grants or launch either real client
    without proof. Verify allowed fixture access and denied outside-file/other-port access
