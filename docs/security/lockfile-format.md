@@ -95,37 +95,18 @@ SHA-256 digests are computed deterministically:
 
 The output is lowercase hex-encoded (64 characters for SHA-256).
 
-## Verification Semantics
+## Verification Semantics (Library API)
 
-### Install (first-time)
+The package-manager library records a first-seen identity as
+`trust_state: "trusted"` with reason code `first_seen`. Existing lock entries
+are verified against both digest and provenance; a mismatch fails closed with
+`digest_mismatch` or `provenance_mismatch`.
 
-When no prior entry exists for the identity, the package is recorded as
-`trust_state: "trusted"` with reason code `first_seen`.
-
-### Install (already tracked)
-
-If a lockfile entry already exists:
-
-- **Digest match + provenance match**: Passes with reason code `verified`.
-- **Digest mismatch**: **Fails closed** with code `digest_mismatch`.
-  Remediation: `pi remove <source> && pi install <source>`.
-- **Provenance mismatch**: **Fails closed** with code `provenance_mismatch`.
-  Remediation: `pi remove <source> && pi install <source>`.
-
-### Update
-
-For unpinned sources (non-exact semver for NPM, non-commit-SHA for Git):
-
-- Provenance and digest changes are **allowed** (the update is the intent).
-- Pinned sources reject any mutation.
-
-### Fail-Closed Guarantees
-
-1. Any verification failure blocks the operation and emits a structured error
-   with `code`, `reason`, and `remediation` fields.
-2. Rejections are recorded in the trust audit log before returning.
-3. No partial state: either the lockfile is updated atomically or the
-   operation fails without side effects.
+Executable `pi install` and `pi update` subcommands are not available. These
+verification semantics describe supported package-manager library consumers.
+For unpinned sources (non-exact semver for npm, non-commit-SHA for Git), a
+library consumer may explicitly permit provenance and digest changes. Pinned
+sources reject mutation.
 
 ## Trust Audit Log
 

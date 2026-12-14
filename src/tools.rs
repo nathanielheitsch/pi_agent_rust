@@ -35,28 +35,6 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 pub(crate) mod bash_session;
-mod structured_json;
-mod structured_sqlite;
-
-/// Run an internal, resource-bounded data query before normal Pi startup.
-/// The worker receives admitted bytes and never loads project configuration,
-/// extensions, credentials, or another agent session.
-#[doc(hidden)]
-pub fn run_structured_read_worker_if_requested() -> Option<i32> {
-    let mut args = std::env::args_os().skip(1);
-    let mode = args.next()?;
-    let worker: fn() -> i32 = if mode == "--internal-json-query" {
-        structured_json::run_json_worker
-    } else if mode == "--internal-sqlite-query" {
-        structured_sqlite::run_sqlite_worker
-    } else {
-        return None;
-    };
-    if args.next().is_some() {
-        return Some(2);
-    }
-    Some(worker())
-}
 
 // ============================================================================
 // Tool Trait
@@ -6669,79 +6647,6 @@ where
 }
 
 impl ReadTool {
-    async fn execute_json_query(
-        &self,
-        input: &ReadInput,
-        request: structured_json::QueryRequest,
-    ) -> Result<ToolOutput> {
-        if self.hashline_effective(input) {
-            return Err(Error::tool(
-                "read",
-                "[JSON_QUERY_HASHLINE] Query results are not source edit anchors; read the source path without q for hashline edits",
-            ));
-        }
-        let source = request.source_path.clone();
-        let bytes = if source.starts_with("http://") || source.starts_with("https://") {
-            let policy = if self.allow_private_urls {
-                crate::url_read::SsrfPolicy::AllowPrivateTargets
-            } else {
-                crate::url_read::SsrfPolicy::BlockPrivateTargets
-            };
-            let outcome =
-                crate::url_read::fetch(&source, policy, crate::url_read::UrlReadMode::SourceUtf8)
-                    .await?;
-            if outcome.download_truncated {
-                return Err(Error::tool(
-                    "read",
-                    "[JSON_QUERY_INCOMPLETE] Cannot query a truncated download",
-                ));
-            }
-            outcome.content.into_bytes()
-        } else if crate::url_router::has_scheme(&source) {
-            crate::url_router::resolve(&source, &self.cwd)?
-                .content
-                .into_bytes()
-        } else {
-            let archive = crate::archive_read::parse_path(&source)?;
-            let source_path = archive
-                .as_ref()
-                .map_or(source.as_str(), |archive| archive.archive_path.as_str());
-            let path = resolve_read_path(source_path, &self.cwd);
-            let path = enforce_read_scope(&path, &self.cwd, &self.workspace)?;
-            let mut roots = self.workspace.snapshot_or(&self.cwd).all();
-            roots.push(Config::global_dir());
-            asupersync::runtime::spawn_blocking(move || -> Result<Vec<u8>> {
-                let file = open_regular_file_within_roots_with(&path, &roots, || {})
-                    .map_err(|error| Error::tool("read", error.to_string()))?;
-                if let Some(archive) = archive {
-                    let outcome = crate::archive_read::read_open_file(file, &archive.member)?;
-                    if outcome.is_directory {
-                        return Err(Error::tool(
-                            "read",
-                            "[JSON_QUERY_SOURCE] Select a JSON archive member, not a directory",
-                        ));
-                    }
-                    Ok(outcome.content.into_bytes())
-                } else {
-                    read_open_file_capped_at(&file, structured_json::MAX_INPUT_BYTES as u64)
-                        .map_err(|error| {
-                            Error::tool(
-                                "read",
-                                format!("[JSON_QUERY_SOURCE] Cannot read JSON within the 10 MiB input limit: {error}"),
-                            )
-                        })
-                }
-            })
-            .await?
-        };
-        let mut outcome = structured_json::execute(request, bytes).await?;
-        outcome.metadata["source"] = serde_json::json!(source);
-        outcome.metadata["rendered"] = serde_json::json!(true);
-        let mut output = document_read_output(input, &outcome.content, outcome.metadata, true)?;
-        output.is_error = outcome.is_error;
-        Ok(output)
-    }
-
     /// Internal-scheme reads (bd-cv653.6.3): resolve via the URL router,
     /// then apply the same line-window/truncation contract as text files.
     async fn execute_scheme_read(&self, input: &ReadInput) -> Result<ToolOutput> {
@@ -6962,6 +6867,45 @@ fn document_read_output(
     })
 }
 
+fn is_retired_structured_read_query(path: &str) -> bool {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        return false;
+    }
+
+    let (source, parameters) = path
+        .split_once('?')
+        .map_or((path, None), |(source, parameters)| {
+            (source, Some(parameters))
+        });
+    let extension = source.rsplit('.').next().unwrap_or_default();
+    if ["json", "jsonl", "ndjson"]
+        .iter()
+        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        && parameters.is_some_and(|parameters| {
+            parameters.split('&').any(|field| {
+                field
+                    .split_once('=')
+                    .is_some_and(|(key, _)| matches!(key, "q" | "query"))
+            })
+        })
+    {
+        return true;
+    }
+
+    if crate::url_router::has_scheme(path) {
+        return false;
+    }
+    let sqlite_selector = source.rmatch_indices('.').find_map(|(dot, _)| {
+        let tail = &source[dot + 1..];
+        let extension = tail.split(':').next().unwrap_or(tail);
+        ["sqlite", "sqlite3", "db", "db3"]
+            .iter()
+            .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+            .then_some(dot + 1 + extension.len())
+    });
+    sqlite_selector.is_some_and(|end| parameters.is_some() || source[end..].starts_with(':'))
+}
+
 #[async_trait]
 #[allow(clippy::unnecessary_literal_bound)]
 impl Tool for ReadTool {
@@ -6972,7 +6916,7 @@ impl Tool for ReadTool {
         "read"
     }
     fn description(&self) -> &str {
-        "Read local files, document URLs, ZIP archive members, and images (jpg, png, gif, webp). Query JSON/JSONL with data.json?q=<jq filter> and optional &raw=true, &compact=true, &limit=N, &offset=N (zero-based result paging). Browse local SQLite with data.sqlite, data.sqlite:table, :table:key, :table?where=...&order=column:desc&limit=N&offset=N, or data.sqlite?q=SELECT...; queries are read-only and include committed WAL data. Structured queries need supported process memory limits (Linux or macOS 13+). DOCX/PPTX render text, XLSX renders saved cells and formula results, EPUB renders chapters, and notebooks render saved cells and outputs. PDF extraction requires url-pdf. Read archive.zip to list children or archive.zip:path/to/file for a UTF-8 member. Use raw=true on the source path for original text. Query results, rendered documents, and archive members have no hashline edit anchors. Images are attachments. Output is limited to 2000 lines or 1MB; tool offset/limit address rendered lines (one-based), separately from query result paging."
+        "Read local files, document URLs, ZIP archive members, and images (jpg, png, gif, webp). DOCX/PPTX render text, XLSX renders saved cells and formula results, EPUB renders chapters, and notebooks render saved cells and outputs. PDF extraction requires url-pdf. Read archive.zip to list children or archive.zip:path/to/file for a UTF-8 member. Use raw=true on the source path for original text. Images are attachments. Output is limited to 2000 lines or 1MB."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -6981,7 +6925,7 @@ impl Tool for ReadTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "File path, archive.zip:member/path, http(s) URL, internal resource URL, JSON source?q=<jq filter>, or SQLite path[:table[:key]][?q=<SQL>|where=<predicate>&order=column:asc&limit=N&offset=N]. Encode literal query ampersands as %26; + remains arithmetic."
+                    "description": "File path, archive.zip:member/path, http(s) URL, or internal resource URL. Structured JSON and SQLite query selectors are retired and rejected.",
                 },
                 "offset": {
                     "type": "integer",
@@ -6997,7 +6941,7 @@ impl Tool for ReadTool {
                 },
                 "raw": {
                     "type": "boolean",
-                    "description": "Read original source text instead of converting a document or querying data. Use the source path without query selectors, with hashline=true for editing JSON. This differs from &raw=true in a JSON query, which prints returned strings without quotes."
+                    "description": "Read original source text instead of converting a document. Use the source path without removed structured-query selectors.",
                 }
             },
             "required": ["path"]
@@ -7030,10 +6974,11 @@ impl Tool for ReadTool {
             ));
         }
 
-        if !input.raw
-            && let Some(request) = structured_json::parse_path(&input.path)?
-        {
-            return self.execute_json_query(&input, request).await;
+        if is_retired_structured_read_query(&input.path) {
+            return Err(Error::tool(
+                "read",
+                "[READ_QUERY_RETIRED] Structured JSON and SQLite queries/selectors have been retired; read the source path without query selectors.",
+            ));
         }
 
         // URL reads (bd-cv653.2.2): http(s) paths fetch + convert to
@@ -7051,29 +6996,20 @@ impl Tool for ReadTool {
             return self.execute_scheme_read(&input).await;
         }
 
-        let sqlite_request = if input.raw {
-            None
-        } else {
-            structured_sqlite::parse_path(&input.path)?
-        };
-        let file_path = sqlite_request
-            .as_ref()
-            .map_or(input.path.as_str(), |request| request.source_path.as_str());
-        let archive_path = crate::archive_read::parse_path(file_path)?
+        let archive_path = crate::archive_read::parse_path(&input.path)?
             .filter(|archive| !input.raw || !archive.member.is_empty());
         let source_path = archive_path
             .as_ref()
-            .map_or(file_path, |archive| archive.archive_path.as_str());
+            .map_or(input.path.as_str(), |archive| archive.archive_path.as_str());
         let path = resolve_read_path(source_path, &self.cwd);
         let path = enforce_read_scope(&path, &self.cwd, &self.workspace)?;
 
         let path_for_open = path.clone();
         let mut allowed_roots = self.workspace.snapshot_or(&self.cwd).all();
         allowed_roots.push(Config::global_dir());
-        let sqlite_roots = allowed_roots.clone();
         #[cfg(test)]
         let after_open_hook = self.after_open_hook.clone();
-        let (std_file, cache_file, meta, cache_deps, sqlite_magic) =
+        let (std_file, cache_file, meta, cache_deps) =
             asupersync::runtime::spawn_blocking_io(move || -> std::io::Result<_> {
                 let file =
                     open_regular_file_within_roots_with(&path_for_open, &allowed_roots, || {})?;
@@ -7086,47 +7022,10 @@ impl Tool for ReadTool {
                 let cache_deps = cache_file.as_ref().and_then(|cache_file| {
                     cache_dependency_for_open_file(&path_for_open, cache_file)
                 });
-                let mut prefix = [0_u8; 16];
-                let mut prefix_len = 0;
-                while prefix_len < prefix.len() {
-                    let read =
-                        positioned_file_read(&file, &mut prefix[prefix_len..], prefix_len as u64)?;
-                    if read == 0 {
-                        break;
-                    }
-                    prefix_len += read;
-                }
-                let sqlite_magic = structured_sqlite::is_sqlite(&prefix[..prefix_len]);
-                Ok((file, cache_file, metadata, cache_deps, sqlite_magic))
+                Ok((file, cache_file, metadata, cache_deps))
             })
             .await
             .map_err(|err| Error::tool("read", err.to_string()))?;
-
-        // WAL commits can change results without modifying the main file.
-        // Query the admitted immutable snapshot before the ordinary file cache.
-        if !input.raw && archive_path.is_none() && sqlite_magic {
-            if self.hashline_effective(&input) {
-                return Err(Error::tool(
-                    "read",
-                    "[SQLITE_HASHLINE] Database rows are read-only projections, not source edit anchors",
-                ));
-            }
-            let request = sqlite_request
-                .unwrap_or_else(|| structured_sqlite::QueryRequest::plain(input.path.clone()));
-            let mut outcome =
-                structured_sqlite::execute(request, std_file, path.clone(), sqlite_roots).await?;
-            outcome.metadata["path"] = serde_json::json!(path.to_string_lossy());
-            return document_read_output(&input, &outcome.content, outcome.metadata, true);
-        }
-        if sqlite_request
-            .as_ref()
-            .is_some_and(structured_sqlite::QueryRequest::has_selectors)
-        {
-            return Err(Error::tool(
-                "read",
-                "[SQLITE_READ] Table and SQL selectors require a SQLite format 3 database",
-            ));
-        }
 
         let cache_key = tool_cache_key("read", &self.cwd, &input_value);
         if let Some(output) = cached_tool_output(&cache_key, cache_deps.as_deref()) {
@@ -11454,6 +11353,8 @@ fn apply_unique_text_replacement(
     })
 }
 
+const HASHLINE_POST_EDIT_ANCHOR_LIMIT: usize = 16;
+
 /// Outcome of the shared hashline-op core.
 struct HashlineApplyOutcome {
     /// BOM-restored content ready to persist.
@@ -11462,8 +11363,71 @@ struct HashlineApplyOutcome {
     before_normalized: String,
     /// LF-normalized post-edit content (diff input).
     after_normalized: String,
+    /// Resulting line ranges affected by the applied edits.
+    affected_ranges: Vec<(usize, usize)>,
 }
 
+/// Render fresh model-visible anchors from the persisted post-edit bytes.
+/// The ranges are sorted by start; walk them and the file in one pass.
+fn hashline_post_edit_anchors(content: &str, width: u8, affected: &[(usize, usize)]) -> String {
+    use std::fmt::Write as _;
+
+    if affected.is_empty() {
+        return String::new();
+    }
+    let (without_bom, had_bom) = strip_bom(content);
+    let normalized = normalize_to_lf(without_bom);
+    let mut ranges = affected.iter().copied().peekable();
+    let mut out = String::new();
+    let mut emitted = 0;
+    for (idx, line) in normalized.lines().enumerate() {
+        while ranges
+            .peek()
+            .is_some_and(|(start, count)| idx >= start + count)
+        {
+            ranges.next();
+        }
+        let Some(&(start, _)) = ranges.peek() else {
+            break;
+        };
+        if idx < start {
+            continue;
+        }
+        if emitted == HASHLINE_POST_EDIT_ANCHOR_LIMIT {
+            out.push_str("[anchors truncated]\n");
+            break;
+        }
+        if emitted == 0 {
+            out.push_str("\n\nAnchors (post-edit; use these fresh tags):\n");
+        }
+        let tag = format_hashline_tag_with_bom_width(idx, line, had_bom, width);
+        let _ = writeln!(out, "{tag}");
+        emitted += 1;
+    }
+    out
+}
+
+fn physical_line_count(lines: &[String]) -> usize {
+    lines.iter().map(|line| line.split('\n').count()).sum()
+}
+
+fn shift_affected_ranges(
+    affected: &mut [(usize, usize)],
+    splice_at: usize,
+    removed: usize,
+    inserted: usize,
+) {
+    let removed_end = splice_at.saturating_add(removed);
+    for (start, _) in affected {
+        if *start >= removed_end {
+            if inserted >= removed {
+                *start = start.saturating_add(inserted - removed);
+            } else {
+                *start = start.saturating_sub(removed - inserted);
+            }
+        }
+    }
+}
 /// Shared hashline-op core for local and `ssh://` hashline edits
 /// (bd-cv653.6.5): validates every LINE#HASH anchor against the current
 /// lines, dedupes, resolves ranges, rejects overlaps, splices bottom-up,
@@ -11632,6 +11596,7 @@ fn apply_hashline_edits_to_content(
 
     // Apply splices bottom-up on a mutable Vec of lines
     let mut lines: Vec<String> = file_lines.iter().map(|s| (*s).to_string()).collect();
+    let mut affected_ranges = Vec::new();
     let mut any_change = false;
 
     for edit in &resolved {
@@ -11646,12 +11611,29 @@ fn apply_hashline_edits_to_content(
                     continue; // no-op
                 }
                 // Splice: remove old range, insert new lines
+                let removed_lines = physical_line_count(&lines[edit.start..=edit.end]);
+                let inserted_lines = physical_line_count(&edit.lines);
+                shift_affected_ranges(
+                    &mut affected_ranges,
+                    edit.start,
+                    removed_lines,
+                    inserted_lines,
+                );
                 lines.splice(edit.start..=edit.end, edit.lines.iter().cloned());
+                if inserted_lines > 0 {
+                    affected_ranges.push((edit.start, inserted_lines));
+                }
+                if edit.lines.is_empty() && !lines.is_empty() {
+                    affected_ranges.push((edit.start.min(lines.len() - 1), 1));
+                }
                 any_change = true;
             }
             "prepend" => {
                 // Insert before the target line
+                let inserted_lines = physical_line_count(&edit.lines);
+                shift_affected_ranges(&mut affected_ranges, edit.start, 0, inserted_lines);
                 lines.splice(edit.start..edit.start, edit.lines.iter().cloned());
+                affected_ranges.push((edit.start, inserted_lines));
                 if !edit.lines.is_empty() {
                     any_change = true;
                 }
@@ -11659,7 +11641,10 @@ fn apply_hashline_edits_to_content(
             "append" => {
                 // Insert after the target line
                 let insert_at = edit.start + 1;
+                let inserted_lines = physical_line_count(&edit.lines);
+                shift_affected_ranges(&mut affected_ranges, insert_at, 0, inserted_lines);
                 lines.splice(insert_at..insert_at, edit.lines.iter().cloned());
+                affected_ranges.push((insert_at, inserted_lines));
                 if !edit.lines.is_empty() {
                     any_change = true;
                 }
@@ -11685,10 +11670,13 @@ fn apply_hashline_edits_to_content(
         final_content = format!("\u{FEFF}{final_content}");
     }
 
+    affected_ranges.sort_unstable_by_key(|(start, _)| *start);
+
     Ok(HashlineApplyOutcome {
         final_content,
         before_normalized: normalized,
         after_normalized,
+        affected_ranges,
     })
 }
 
@@ -11774,6 +11762,11 @@ impl HashlineEditTool {
             )
         })?;
         let outcome = apply_hashline_edits_to_content(&raw_content, &input.edits, &input.path)?;
+        let anchors = hashline_post_edit_anchors(
+            &outcome.final_content,
+            self.hash_length,
+            &outcome.affected_ranges,
+        );
 
         let write_url = input.path.clone();
         let payload = outcome.final_content.clone();
@@ -11801,7 +11794,7 @@ impl HashlineEditTool {
 
         Ok(ToolOutput {
             content: vec![ContentBlock::Text(TextContent::new(format!(
-                "Successfully applied hashline edits to {}.",
+                "Successfully applied hashline edits to {}.{anchors}",
                 input.path
             )))],
             details: Some(serde_json::Value::Object(details)),
@@ -17092,8 +17085,11 @@ fn compute_line_hash(line_idx: usize, line: &str) -> [u8; 2] {
 fn tag_chars_for_hash(digest: u32, width: u8) -> String {
     let width = usize::from(width.clamp(HASHLINE_MIN_TAG_WIDTH, HASHLINE_MAX_TAG_WIDTH));
     let mut out = String::with_capacity(width);
+    // Preserve the legacy two-character prefix: the low byte is encoded as
+    // adjacent low/high nibbles by `hashline_dict`. Wider tags append
+    // subsequent nibbles in low-to-high order.
     for shift in 0..width {
-        let nibble = usize::from(((digest >> (8 * shift)) & 0x0F) as u8);
+        let nibble = usize::from(((digest >> (4 * shift)) & 0x0F) as u8);
         out.push(NIBBLE_STR[nibble] as char);
     }
     out
@@ -17624,6 +17620,11 @@ impl Tool for HashlineEditTool {
         })?;
 
         let outcome = apply_hashline_edits_to_content(&raw_content, &input.edits, &input.path)?;
+        let anchors = hashline_post_edit_anchors(
+            &outcome.final_content,
+            self.hash_length,
+            &outcome.affected_ranges,
+        );
         let final_content = outcome.final_content;
         let normalized = outcome.before_normalized;
         let new_normalized = outcome.after_normalized;
@@ -17684,7 +17685,7 @@ impl Tool for HashlineEditTool {
 
         Ok(ToolOutput {
             content: vec![ContentBlock::Text(TextContent::new(format!(
-                "Successfully applied hashline edits to {}.",
+                "Successfully applied hashline edits to {}.{anchors}",
                 input.path
             )))],
             details: Some(serde_json::Value::Object(details)),
@@ -25234,7 +25235,22 @@ mod tests {
             std::fs::write(&file, "line1\nline2\n").unwrap();
 
             let tool = HashlineEditTool::new(dir.path());
-            let tag2 = format_hashline_tag(1, "line2");
+            let read = ReadTool::new(dir.path())
+                .execute(
+                    "read",
+                    serde_json::json!({ "path": file.to_str().unwrap(), "hashline": true }),
+                    None,
+                )
+                .await
+                .unwrap();
+            let tag2 = get_text(&read.content)
+                .lines()
+                .find(|line| line.starts_with("2#"))
+                .unwrap()
+                .split(':')
+                .next()
+                .unwrap()
+                .to_string();
 
             // Replace line2, trailing newline should be preserved
             let input = serde_json::json!({
@@ -25248,10 +25264,201 @@ mod tests {
 
             let out = tool.execute("test", input, None).await.unwrap();
             assert!(!out.is_error);
+            let visible = get_text(&out.content);
+            let fresh_tag = visible
+                .lines()
+                .find(|line| line.starts_with("2#"))
+                .expect("post-edit anchor for changed line");
+            assert_eq!(fresh_tag, format_hashline_tag(1, "changed"));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "line1\nchanged\n");
 
-            let content = std::fs::read_to_string(&file).unwrap();
-            assert_eq!(content, "line1\nchanged\n");
+            // The model can reuse the first result directly; no read is needed.
+            let second = tool
+                .execute(
+                    "test",
+                    serde_json::json!({
+                        "path": file.to_str().unwrap(),
+                        "edits": [{
+                            "op": "replace",
+                            "pos": fresh_tag,
+                            "lines": ["changed again"]
+                        }]
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!second.is_error);
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "line1\nchanged again\n"
+            );
+
+            let stale = tool
+                .execute(
+                    "test",
+                    serde_json::json!({
+                        "path": file.to_str().unwrap(),
+                        "edits": [{
+                            "op": "replace",
+                            "pos": fresh_tag,
+                            "lines": ["stale"]
+                        }]
+                    }),
+                    None,
+                )
+                .await;
+            assert!(stale.is_err(), "old model-visible anchor must be rejected");
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "line1\nchanged again\n"
+            );
         });
+    }
+
+    #[test]
+    fn test_hashline_bof_prepend_anchor_is_reusable_without_read() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("test.txt");
+            std::fs::write(&file, "alpha\nbeta").unwrap();
+
+            let tool = HashlineEditTool::new(dir.path());
+            let first = tool
+                .execute(
+                    "test",
+                    serde_json::json!({
+                        "path": file.to_str().unwrap(),
+                        "edits": [{ "op": "prepend", "lines": ["intro"] }]
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!first.is_error);
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "intro\nalpha\nbeta"
+            );
+
+            // Reuse exactly what the first response exposed. There is no ReadTool
+            // call or tag recomputation; filesystem reads above/below are harness verification only.
+            let first_text = get_text(&first.content);
+            let returned_tag = first_text
+                .lines()
+                .find(|line| line.starts_with("1#"))
+                .expect("BOF prepend response includes its fresh line-1 anchor");
+            assert!(!returned_tag.contains(':'));
+            let second = tool
+                .execute(
+                    "test",
+                    serde_json::json!({
+                        "path": file.to_str().unwrap(),
+                        "edits": [{
+                            "op": "replace",
+                            "pos": returned_tag,
+                            "lines": ["INTRO"]
+                        }]
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!second.is_error);
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "INTRO\nalpha\nbeta"
+            );
+        });
+    }
+
+    #[test]
+    fn hashline_wide_tag_prefix_matches_legacy_and_reuses_with_validator() {
+        let samples = [
+            ("alpha", false),
+            ("two words", false),
+            ("punctuation !?", false),
+            ("unicode π", true),
+        ];
+        for (line, had_bom) in samples {
+            let legacy = format_hashline_tag_with_bom(0, line, had_bom);
+            let legacy_hash = legacy.split_once('#').unwrap().1;
+            for width in HASHLINE_MIN_TAG_WIDTH..=HASHLINE_MAX_TAG_WIDTH {
+                let emitted = format_hashline_tag_with_bom_width(0, line, had_bom, width);
+                let emitted_hash = emitted.split_once('#').unwrap().1;
+                assert_eq!(
+                    &emitted_hash[..2],
+                    legacy_hash,
+                    "line={line:?}, width={width}"
+                );
+                assert_eq!(emitted_hash.len(), usize::from(width));
+
+                // The current validator consumes only the canonical legacy pair;
+                // this proves reusable prefixes without claiming suffix validation.
+                let reference = format!("{emitted}:{line}");
+                assert_eq!(validate_line_ref(&reference, &[line], had_bom), Ok(0));
+            }
+        }
+    }
+
+    #[test]
+    fn hashline_post_edit_anchors_are_bounded_and_handle_newlines() {
+        let content = (0..32)
+            .map(|i| format!("row{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let affected = (0..20).map(|line| (line, 1)).collect::<Vec<_>>();
+        let anchors = hashline_post_edit_anchors(&content, HASHLINE_MIN_TAG_WIDTH, &affected);
+        let tags = anchors.lines().filter(|line| line.contains('#')).count();
+        assert_eq!(tags, HASHLINE_POST_EDIT_ANCHOR_LIMIT);
+        assert!(anchors.contains("[anchors truncated]"));
+
+        let missing_newline = hashline_post_edit_anchors("last", 2, &[(0, 1)]);
+        assert!(missing_newline.contains(&format!("{}\n", format_hashline_tag(0, "last"))));
+        assert!(!missing_newline.contains("2#"));
+
+        let final_separator = hashline_post_edit_anchors("last\n", 2, &[(0, 2)]);
+        assert!(final_separator.contains(&format!("{}\n", format_hashline_tag(0, "last"))));
+        assert!(!final_separator.contains("2#"));
+        assert!(hashline_post_edit_anchors("", 2, &[(0, 1)]).is_empty());
+    }
+
+    #[test]
+    fn hashline_post_edit_anchors_cover_deep_edits_without_prefix_tags() {
+        let source = "line\n".repeat(DEFAULT_MAX_LINES + 1);
+        let edits: Vec<HashlineOp> = serde_json::from_value(serde_json::json!([{
+            "op": "replace",
+            "pos": format_hashline_tag(DEFAULT_MAX_LINES, "line"),
+            "lines": ["changed"]
+        }]))
+        .unwrap();
+        let outcome = apply_hashline_edits_to_content(&source, &edits, "test").unwrap();
+        let anchors =
+            hashline_post_edit_anchors(&outcome.final_content, 2, &outcome.affected_ranges);
+        let expected = format_hashline_tag(DEFAULT_MAX_LINES, "changed");
+        let tags: Vec<_> = anchors.lines().filter(|line| line.contains('#')).collect();
+        assert_eq!(tags, vec![expected.as_str()]);
+    }
+
+    #[test]
+    fn hashline_anchors_follow_separated_edits_after_line_shifts() {
+        let source = "one\ntwo\nthree\nfour\nfive";
+        let edits: Vec<HashlineOp> = serde_json::from_value(serde_json::json!([
+            { "op": "replace", "pos": format_hashline_tag(1, "two"), "lines": ["TWO\nembedded"] },
+            { "op": "replace", "pos": format_hashline_tag(4, "five"), "lines": ["FIVE"] }
+        ]))
+        .unwrap();
+        let outcome = apply_hashline_edits_to_content(source, &edits, "test").unwrap();
+        assert_eq!(
+            outcome.final_content,
+            "one\nTWO\nembedded\nthree\nfour\nFIVE"
+        );
+        let anchors =
+            hashline_post_edit_anchors(&outcome.final_content, 2, &outcome.affected_ranges);
+        assert!(anchors.contains(&format!("{}\n", format_hashline_tag(1, "TWO"))));
+        assert!(anchors.contains(&format!("{}\n", format_hashline_tag(2, "embedded"))));
+        assert!(anchors.contains(&format!("{}\n", format_hashline_tag(5, "FIVE"))));
+        assert_eq!(outcome.affected_ranges, vec![(1, 2), (5, 1)]);
     }
 
     #[test]

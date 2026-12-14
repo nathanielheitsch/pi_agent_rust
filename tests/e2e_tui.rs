@@ -46,7 +46,6 @@ fn base_interactive_args() -> Vec<&'static str> {
         "--no-tools",
         "--no-skills",
         "--no-prompt-templates",
-        "--no-extensions",
         "--no-themes",
         "--system-prompt",
         "pi e2e tui test harness",
@@ -203,7 +202,6 @@ fn vcr_interactive_args() -> Vec<&'static str> {
         "read",
         "--no-skills",
         "--no-prompt-templates",
-        "--no-extensions",
         "--no-themes",
         "--thinking",
         "off",
@@ -222,7 +220,6 @@ fn vcr_interactive_args_no_tools() -> Vec<&'static str> {
         "--no-tools",
         "--no-skills",
         "--no-prompt-templates",
-        "--no-extensions",
         "--no-themes",
         "--thinking",
         "off",
@@ -1168,7 +1165,10 @@ fn e2e_tui_config_subcommand_save_persists_resource_filters() {
             "defaultProvider": "openai",
             "defaultModel": "gpt-4.1",
             "defaultThinkingLevel": "high",
-            "packages": ["config-ui-pkg"],
+            "packages": [{
+                "source": "config-ui-pkg",
+                "extensions": ["extensions/config-toggle.js"],
+            }],
         }))
         .expect("serialize config summary fixture"),
     )
@@ -1188,10 +1188,11 @@ fn e2e_tui_config_subcommand_save_persists_resource_filters() {
         "Expected settings summary in config UI; got:\n{startup}"
     );
 
-    let moved = session.send_key_and_wait("move_to_skill", "Down", "> [x] skill", COMMAND_TIMEOUT);
+    let selected_skill =
+        session.wait_and_capture("initial_native_skill_row", "> [x] skill", COMMAND_TIMEOUT);
     assert!(
-        moved.contains("skills/demo/SKILL.md"),
-        "Expected skill resource row after moving selection; got:\n{moved}"
+        !selected_skill.contains("extensions/config-toggle.js"),
+        "The legacy extension marker must not appear as a config row; got:\n{selected_skill}"
     );
 
     let toggled =
@@ -1268,6 +1269,7 @@ fn e2e_tui_config_subcommand_cancel_keeps_settings_unchanged() {
     };
 
     let project_settings = setup_config_ui_fixture(&session, "config-ui-cancel-pkg");
+    let original_settings = fs::read(&project_settings).expect("read initial project settings");
     session.launch(&["config"]);
     let startup = session.wait_and_capture("config_ui_startup", "Pi Config UI", STARTUP_TIMEOUT);
     let startup_flat = startup.replace(['\r', '\n'], "");
@@ -1275,16 +1277,18 @@ fn e2e_tui_config_subcommand_cancel_keeps_settings_unchanged() {
         startup_flat.contains("config-ui-cancel-pkg"),
         "Expected package name in config UI; got:\n{startup}"
     );
-
-    let toggled = session.send_key_and_wait(
-        "toggle_extension_off",
-        "Space",
-        "> [ ] extension",
-        COMMAND_TIMEOUT,
-    );
+    let selected_skill =
+        session.wait_and_capture("initial_native_skill_row", "> [x] skill", COMMAND_TIMEOUT);
     assert!(
-        toggled.contains("> [ ] extension"),
-        "Expected extension toggle to update row marker; got:\n{toggled}"
+        !selected_skill.contains("extensions/config-toggle.js"),
+        "The legacy extension marker must not appear as a config row; got:\n{selected_skill}"
+    );
+
+    let toggled =
+        session.send_key_and_wait("toggle_skill_off", "Space", "> [ ] skill", COMMAND_TIMEOUT);
+    assert!(
+        toggled.contains("> [ ] skill"),
+        "Expected native skill toggle to update row marker; got:\n{toggled}"
     );
 
     let cancelled =
@@ -1303,10 +1307,13 @@ fn e2e_tui_config_subcommand_cancel_keeps_settings_unchanged() {
         "Config session should exit after q/cancel"
     );
 
-    let settings: Value = serde_json::from_str(
-        &fs::read_to_string(&project_settings).expect("read project settings"),
-    )
-    .expect("parse project settings");
+    let settings_bytes = fs::read(&project_settings).expect("read project settings after cancel");
+    assert_eq!(
+        settings_bytes, original_settings,
+        "cancel should preserve the exact project settings bytes"
+    );
+    let settings: Value =
+        serde_json::from_slice(&settings_bytes).expect("parse project settings after cancel");
     assert_eq!(
         settings["packages"]
             .as_array()
@@ -1416,7 +1423,6 @@ fn e2e_tui_reload_resources_and_autocomplete_refresh() {
         "--no-tools",
         // We only need skills for this test; keep other resource categories empty for determinism.
         "--no-prompt-templates",
-        "--no-extensions",
         "--no-themes",
         "--system-prompt",
         "pi e2e reload resources + autocomplete refresh",
@@ -3353,7 +3359,6 @@ fn e2e_scenario_session_restore_explicit_path() {
         .arg("--no-tools")
         .arg("--no-skills")
         .arg("--no-prompt-templates")
-        .arg("--no-extensions")
         .arg("--no-themes")
         .arg("--session")
         .arg(&session_path_str)

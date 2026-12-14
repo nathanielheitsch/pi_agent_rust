@@ -58,41 +58,16 @@ Common fixes:
 - No network in CI: use `VCR_MODE=playback`.
 - Invalid `VCR_MODE`: only `record`, `playback`, or `auto` are accepted.
 
-## Packages and extensions
+## Local Declarative Resources
 
-**Symptom:** extensions or skills not found.
+Pi startup resolves resources only from package directories already present on local disk and declared
+in `settings.json`. Startup does not invoke npm or git, fetch remote packages, or install/update
+package contents; executable `pi install` and `pi update` commands are unavailable.
 
-**Fixes:**
-- Check package sources via `pi list`.
-- Confirm settings in `~/.pi/agent/settings.json` or `.pi/settings.json`.
-- Re-run `pi update` after adding a source.
-
-Extension discovery is tracked under **bd-1e0** (install + resolution). If an
-extension fails to load, expect diagnostics to improve as that bead lands.
-
-**Symptom:** project-local `.pi/settings.json` packages or `.pi/extensions/`
-entries are not loading, or a "Trust this workspace?" prompt appears.
-
-Project-local configuration can execute code (npm/git package installs run
-lifecycle scripts; project extensions run JavaScript at session startup), so
-Pi gates it behind a workspace trust decision (GH #151):
-
-- On the first interactive launch in a workspace that declares such
-  configuration, Pi lists what would execute and asks once. The answer is
-  remembered in `~/.pi/agent/workspace-trust.json`, keyed to the workspace
-  path **and** a content digest — editing `.pi/settings.json` or anything
-  under `.pi/extensions/` re-prompts.
-- Non-interactive launches (`--mode rpc`, `-p/--print`, piped stdin) fail
-  closed: project-local configuration is skipped for that run with a warning,
-  and nothing is persisted.
-- Automation: pass `--trust` once (persists the decision for the current
-  content), set `PI_WORKSPACE_TRUST=trusted`/`untrusted` for a one-shot
-  override, or set `"trustAllWorkspaces": true` in the **global**
-  `~/.pi/agent/settings.json`.
-- Explicit CLI resource paths (`-e/--extension`, `--skill`, ...) are treated
-  as user consent and are never gated.
-- To revoke trust, edit or delete the workspace's entry in
-  `~/.pi/agent/workspace-trust.json`.
+If a local resource is missing, confirm its declared directory and manifest paths exist. `pi list`
+displays configured resources; `pi remove` is unavailable. To stop using a resource, edit the relevant
+`settings.json` and remove its entry from the `packages` array. This does not uninstall or delete
+package files; remove those separately with your normal file-management tools if desired.
 
 ## Sessions (persistence + recovery)
 
@@ -100,6 +75,7 @@ Sessions live under:
 ```
 ~/.pi/agent/sessions/
 ```
+
 
 Overrides:
 - `PI_CODING_AGENT_DIR` (global base)

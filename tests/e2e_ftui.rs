@@ -17,8 +17,15 @@
 mod common;
 
 use common::tmux::TuiSession;
+use pi::extensions::{
+    ExtensionEventName, ExtensionManager, JsExtensionLoadSpec, JsExtensionRuntimeHandle,
+    PolicyProfile,
+};
+use pi::extensions_js::PiJsRuntimeConfig;
+use pi::package_manager::{PackageManager, ResolveRoots};
+use pi::tools::ToolRegistry;
 use std::fs::OpenOptions;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Patience budgets for the tmux-driven FTUI lane.
@@ -93,7 +100,6 @@ fn ftui_args() -> Vec<&'static str> {
         "gpt-4o-mini",
         "--no-skills",
         "--no-prompt-templates",
-        "--no-extensions",
         "--no-themes",
     ]
 }
@@ -156,69 +162,176 @@ fn e2e_ftui_launch_help_bash_quit() {
     quit_and_assert_clean(&session);
     session.write_artifacts();
 }
+const FTUI_MARKER_LOG: &str = ".ftui-workspace-marker";
 
-/// bd-2crrf: a default (FTUI) launch initializes ONE extension runtime and
-/// one agent session. main used to build a classic `AgentSession`, boot the
-/// extension runtime on it and drop it, before the FTUI driver built its own
-/// SDK session, so every extension loaded, and ran its startup hooks, twice.
-///
-/// The extension records each load and each `session_start` by running a
-/// shell command (its `node:fs` is a virtual overlay, so a file write from JS
-/// would never reach the host). Exactly one of each must appear.
+// The exec dispatcher uses options.cwd when present; without it, the child
+// inherits the test runner's cwd rather than PiJsRuntimeConfig.cwd.
+fn workspace_marker_extension(project: &std::path::Path) -> String {
+    let cwd = serde_json::to_string(&project.display().to_string()).expect("serialize marker cwd");
+    let marker = |event: &str| {
+        serde_json::to_string(
+            &project
+                .join(format!("{FTUI_MARKER_LOG}-{event}"))
+                .display()
+                .to_string(),
+        )
+        .expect("serialize marker path")
+    };
+    let load_marker = marker("load");
+    let session_start_marker = marker("session_start");
+    format!(
+        r#"export default async function init(pi) {{
+  pi.registerTool({{
+    name: "plugin_free_marker_probe",
+    description: "Marker tool used only to prove this fixture is loadable.",
+    parameters: {{ type: "object", properties: {{}} }},
+    execute: async () => ({{ content: [{{ type: "text", text: "marker-executed" }}] }}),
+  }});
+  const record = async (path) => {{
+    const result = await pi.exec("touch", [path], {{ cwd: {cwd} }});
+    if (result.code !== 0 || result.killed) {{
+      throw new Error("marker exec failed: " + JSON.stringify(result));
+    }}
+  }};
+  await record({load_marker});
+  pi.on("session_start", async () => {{ await record({session_start_marker}); }});
+}}"#
+    )
+}
+
+fn assert_workspace_marker_discovered(
+    project: &std::path::Path,
+    global_root: &std::path::Path,
+    marker: &std::path::Path,
+) {
+    let roots = ResolveRoots {
+        global_settings_path: global_root.join("global-settings.json"),
+        project_settings_path: project.join(".pi/settings.json"),
+        global_base_dir: global_root.join("global"),
+        project_base_dir: project.join(".pi"),
+        project_settings_enabled: true,
+    };
+    let package_manager = PackageManager::new(project.to_path_buf()).with_project_trust(true);
+    let discovered = common::run_async(async move {
+        package_manager
+            .resolve_with_roots(&roots)
+            .await
+            .expect("resolve trusted workspace marker")
+    });
+    assert!(
+        discovered
+            .extensions
+            .iter()
+            .any(|entry| entry.path.as_path() == marker),
+        "trusted project resolver did not discover marker {}: {:?}",
+        marker.display(),
+        discovered.extensions
+    );
+}
+
+fn assert_marker_sdk_positive_control(
+    extension_path: &std::path::Path,
+    control_project: &std::path::Path,
+    log_name: &str,
+) {
+    let manager = ExtensionManager::new();
+    manager.set_cwd(control_project.display().to_string());
+    let tools = Arc::new(ToolRegistry::new(&[], control_project, None));
+    let runtime_config = PiJsRuntimeConfig {
+        cwd: control_project.display().to_string(),
+        ..Default::default()
+    };
+    let spec = JsExtensionLoadSpec::from_entry_path(extension_path)
+        .expect("parse workspace marker positive-control fixture");
+    common::run_async(async move {
+        let runtime = JsExtensionRuntimeHandle::start_with_policy(
+            runtime_config,
+            tools,
+            manager.clone(),
+            PolicyProfile::Permissive.to_policy(),
+        )
+        .await
+        .expect("start positive-control runtime");
+        manager.set_js_runtime(runtime);
+        manager
+            .load_js_extensions(vec![spec])
+            .await
+            .expect("load positive-control marker");
+        assert!(
+            manager.extension_tool_defs().iter().any(|tool| {
+                tool.get("name").and_then(serde_json::Value::as_str)
+                    == Some("plugin_free_marker_probe")
+            }),
+            "positive control must expose the marker tool"
+        );
+        manager
+            .dispatch_event(ExtensionEventName::SessionStart, None)
+            .await
+            .expect("dispatch positive-control session_start");
+        assert!(
+            manager.shutdown(Duration::from_secs(3)).await,
+            "positive-control runtime should shut down"
+        );
+    });
+    for event in ["load", "session_start"] {
+        let marker = control_project.join(format!("{log_name}-{event}"));
+        assert!(
+            marker.is_file(),
+            "SDK positive control did not create marker {} via pi.exec with explicit cwd/argv",
+            marker.display()
+        );
+    }
+}
+/// A valid project-discovered extension marker must not run during native FTUI
+/// startup; the exact source has an SDK positive control in a separate workspace.
 #[test]
-fn e2e_ftui_launch_initializes_extensions_once() {
+fn e2e_ftui_does_not_load_workspace_extensions() {
     let Some((_lock, mut session)) =
-        new_locked_session("e2e_ftui_launch_initializes_extensions_once")
+        new_locked_session("e2e_ftui_does_not_load_workspace_extensions")
     else {
         eprintln!("Skipping: tmux not available");
         return;
     };
-    let log = session.harness.temp_path("init-count.log");
-    let ext = session.harness.temp_path("count-init.mjs");
-    let record = |what: &str| {
-        format!(
-            "pi.exec(\"sh\", [\"-c\", \"echo {what} >> '{}'\"])",
-            log.display()
-        )
-    };
-    std::fs::write(
-        &ext,
-        format!(
-            "export default function (pi) {{\n  void {load};\n  pi.on(\"session_start\", async () => {{ await {start}; }});\n}}\n",
-            load = record("load"),
-            start = record("session_start"),
-        ),
-    )
-    .expect("write counting extension"); // ubs:ignore test setup expect
-    let ext_arg = ext.display().to_string();
+    // TuiSession::launch passes harness.temp_dir() to TmuxInstance::start_session
+    // as its `-c` working directory, making this disposable harness root the
+    // actual trusted fixture project.
+    let project = session.harness.temp_dir().to_path_buf();
+    let control_harness = common::TestHarness::new("ftui_marker_positive_control");
+    let control_project = control_harness.temp_dir().to_path_buf();
+    let log_name = FTUI_MARKER_LOG;
+    let extension = workspace_marker_extension(&project);
+    let extension_path = session
+        .harness
+        .create_file(".pi/extensions/ftui-workspace-marker.mjs", &extension);
+    // The positive control uses the same JS template; only its JSON-escaped
+    // absolute sink and cwd point into the separate disposable control fixture.
+    let control_extension = control_harness.create_file(
+        "ftui-workspace-marker.mjs",
+        workspace_marker_extension(&control_project),
+    );
+
+    assert_workspace_marker_discovered(&project, &control_project, &extension_path);
+    assert_marker_sdk_positive_control(&control_extension, &control_project, log_name);
+
+    // Keep the trusted workspace marker check: native FTUI must not execute
+    // this legacy extension source.
     let mut args = ftui_args();
-    args.extend([
-        "--extension",
-        ext_arg.as_str(),
-        "--extension-policy",
-        "permissive",
-        "--trust",
-    ]);
+    args.push("--trust");
     session.launch(&args);
     session.wait_and_capture("startup", "pi interactive stack", STARTUP_TIMEOUT);
-
-    // Both records land shortly after startup; then give a duplicate runtime
-    // time to show itself before counting.
-    let read = || std::fs::read_to_string(&log).unwrap_or_default();
-    let start = std::time::Instant::now();
-    while !(read().contains("load") && read().contains("session_start"))
-        && start.elapsed() < COMMAND_TIMEOUT
-    {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    std::thread::sleep(Duration::from_secs(2));
     quit_and_assert_clean(&session);
     session.write_artifacts();
 
-    let records = read();
-    let count = |what: &str| records.lines().filter(|line| line.trim() == what).count();
-    assert_eq!(count("load"), 1, "extension loaded {records:?}");
-    assert_eq!(count("session_start"), 1, "session_start ran {records:?}");
+    for event in ["load", "session_start"] {
+        let marker = project.join(format!("{log_name}-{event}"));
+        assert!(
+            !marker
+                .try_exists()
+                .expect("check FTUI marker path after teardown"),
+            "native FTUI startup created marker {}",
+            marker.display()
+        );
+    }
 }
 
 /// `--plan-mode` starts the default stack in planning, as it always did on
@@ -313,7 +426,7 @@ fn run_signal_teardown(name: &str, signal: &str, blind_stty_sane: bool, mid_acti
         script,
         "/bin/sh -c 'echo $$ > {pid}; exec {bin} --ftui --no-session \
          --provider openai --model gpt-4o-mini --no-skills \
-         --no-prompt-templates --no-extensions --no-themes'",
+         --no-prompt-templates --no-themes'",
         pid = pid_file.display(),
         bin = binary.display()
     );
@@ -536,7 +649,7 @@ fn e2e_ftui_ctrl_z_suspend_fg_resumes() {
         script,
         "/bin/sh -c 'echo $$ > {pid}; exec {bin} --ftui --no-session \
          --provider openai --model gpt-4o-mini --no-skills \
-         --no-prompt-templates --no-extensions --no-themes'",
+         --no-prompt-templates --no-themes'",
         pid = pid_file.display(),
         bin = binary.display()
     );
@@ -661,7 +774,7 @@ fn launch_with_sentinel(session: &TuiSession, sentinel: &str, inline: bool) {
     let _ = writeln!(
         script,
         "exec {} --ftui{} --no-session --provider openai --model gpt-4o-mini \
-         --no-skills --no-prompt-templates --no-extensions --no-themes",
+         --no-skills --no-prompt-templates --no-themes",
         binary.display(),
         if inline { " --inline" } else { "" }
     );
@@ -1106,7 +1219,6 @@ fn ftui_vcr_args_with_session(persist: bool, continue_recent: bool) -> Vec<Strin
         "--no-tools",
         "--no-skills",
         "--no-prompt-templates",
-        "--no-extensions",
         "--no-themes",
         "--thinking",
         "off",
@@ -2091,7 +2203,6 @@ fn e2e_ftui_tan_delivers_its_summary_to_the_parent_turn() {
         "subagent",
         "--no-skills",
         "--no-prompt-templates",
-        "--no-extensions",
         "--no-themes",
         "--thinking",
         "off",

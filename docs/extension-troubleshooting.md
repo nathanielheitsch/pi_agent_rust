@@ -50,10 +50,8 @@ dangerous ones) or `Permissive` (allows everything with audit logging).
 
 **Diagnosis**:
 ```bash
-# Check effective policy
-pi info <extension-id>
-
-# Or inspect the resolved config
+# Historical only, unavailable in the current CLI: pi info <extension-id>
+# Inspect the resolved config with this supported command instead
 pi config show | grep -A 20 extensions.policy
 ```
 

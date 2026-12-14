@@ -4286,26 +4286,12 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
         let package_manager = self.package_manager.clone();
         let cwd = self.cwd.clone();
         let event_tx = self.event_tx.clone();
-        let extensions = self.extensions.clone();
         let runtime_handle = self.runtime_handle.clone();
         let task_cx = Cx::current().unwrap_or_else(Cx::for_request);
 
         runtime_handle.spawn(async move {
-            match ResourceLoader::load(&package_manager, &cwd, &config, &cli).await {
-                Ok(mut resources) => {
-                    if let Some(manager) = extensions {
-                        let discovered = manager.discover_resources(&cwd, "reload").await;
-                        if !discovered.is_empty()
-                            && let Err(err) = resources.extend_with_paths(&cwd, &discovered)
-                        {
-                            tracing::warn!(
-                                event = "pi.resources.reload.extension_paths_failed",
-                                error = %err,
-                                "Failed to apply extension-discovered resource paths"
-                            );
-                        }
-                    }
-
+            match ResourceLoader::load_declarative(&package_manager, &cwd, &config, &cli).await {
+                Ok(resources) => {
                     let auth_result = crate::auth::AuthStorage::load_async(Config::auth_path())
                         .await
                         .and_then(|mut auth| {
@@ -5152,9 +5138,13 @@ mod tests {
         let session = Arc::new(Mutex::new(Session::in_memory()));
         let (mut app, mut event_rx) = build_bash_test_app(session, cwd);
         app.resource_cli.no_prompt_templates = true;
-        app.resource_cli.no_extensions = true;
+        app.resource_cli.no_extensions = false;
         app.resource_cli.no_themes = true;
         app.resource_cli.skill_paths = vec![explicit_skill.to_string_lossy().to_string()];
+        let executable = cwd.join("explicit-extension.js");
+        std::fs::write(&executable, "throw new Error('must not load');")
+            .expect("write executable resource sentinel");
+        app.resource_cli.extension_paths = vec![executable.to_string_lossy().to_string()];
 
         assert!(app.handle_slash_reload().is_none());
         let untrusted = runtime().block_on(async {
@@ -5171,6 +5161,10 @@ mod tests {
         let PiMsg::ResourcesReloaded { resources, .. } = untrusted else {
             panic!("unexpected untrusted reload event: {untrusted:?}");
         };
+        assert!(
+            resources.extensions().is_empty(),
+            "explicit executable resources must not be discoverable during reload"
+        );
         assert!(
             resources
                 .skills()
@@ -5204,6 +5198,10 @@ mod tests {
         let PiMsg::ResourcesReloaded { resources, .. } = trusted else {
             panic!("unexpected trusted reload event: {trusted:?}");
         };
+        assert!(
+            resources.extensions().is_empty(),
+            "trust enables declarative assets, not executable resources"
+        );
         for expected in ["explicit-only", "project-only"] {
             assert!(
                 resources

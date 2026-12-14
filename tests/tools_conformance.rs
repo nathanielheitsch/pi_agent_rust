@@ -96,42 +96,28 @@ mod read_tool {
 
     #[cfg(all(unix, not(target_os = "openbsd")))]
     #[test]
-    fn sqlite_read_queries_committed_wal_without_mutating_source() {
+    fn sqlite_query_and_selector_inputs_are_rejected_without_mutating_source() {
         asupersync::test_utils::run_test(|| async {
             let directory = tempfile::tempdir().unwrap();
             let (image, wal) = stock_sqlite_wal_fixture(directory.path());
             let tool = pi::tools::ReadTool::new(directory.path());
-            let result = tool
-                .execute("schema", serde_json::json!({"path":"data.sqlite"}), None)
-                .await
-                .unwrap();
-            assert!(get_text_content(&result.content).contains("records"));
-            let result = tool
-                .execute(
-                    "row",
-                    serde_json::json!({"path":"data.sqlite:records:9223372036854775807"}),
-                    None,
-                )
-                .await
-                .unwrap();
-            let text = get_text_content(&result.content);
-            assert!(text.contains("9223372036854775807"));
-            assert!(text.contains("after"));
-            assert!(!text.contains("before"));
-            assert_eq!(result.details.as_ref().unwrap()["walFrames"], 1);
-            let result = tool
-                .execute(
-                    "page",
-                    serde_json::json!({"path":"data.sqlite:records?order=id:asc&limit=1&offset=1"}),
-                    None,
-                )
-                .await
-                .unwrap();
-            assert!(get_text_content(&result.content).contains("after"));
-            assert_eq!(result.details.as_ref().unwrap()["hasMoreRows"], false);
-            let result = tool.execute("projection", serde_json::json!({"path":"data.sqlite?q=SELECT name FROM records ORDER BY id DESC"}), None).await.unwrap();
-            let text = get_text_content(&result.content);
-            assert!(text.find("after").unwrap() < text.find("before").unwrap());
+
+            for (id, path, raw) in [
+                ("query", "data.sqlite?q=SELECT name FROM records", false),
+                ("selector", "data.sqlite:records", false),
+                ("page", "data.sqlite:records?order=id:asc&limit=1", false),
+                ("raw", "data.sqlite?q=SELECT name FROM records", true),
+            ] {
+                let error = tool
+                    .execute(id, serde_json::json!({"path":path,"raw":raw}), None)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("READ_QUERY_RETIRED"),
+                    "{path}: {error}",
+                );
+            }
+
             assert_eq!(
                 std::fs::read(directory.path().join("data.sqlite")).unwrap(),
                 image
@@ -141,57 +127,41 @@ mod read_tool {
                 wal
             );
             assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
-            assert!(
-                tool.execute(
-                    "anchors",
-                    serde_json::json!({"path":"data.sqlite:records","hashline":true}),
-                    None
-                )
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("SQLITE_HASHLINE")
-            );
-            assert!(
-                tool.execute(
-                    "write",
-                    serde_json::json!({"path":"data.sqlite?q=DELETE FROM records"}),
-                    None
-                )
-                .await
-                .is_err()
-            );
         });
     }
 
     #[test]
-    fn sqlite_selectors_preserve_plain_db_reads_and_enforce_workspace_scope() {
+    fn sqlite_selectors_are_rejected_without_affecting_plain_reads_or_scope() {
         asupersync::test_utils::run_test(|| async {
             let directory = tempfile::tempdir().unwrap();
             let outside = tempfile::tempdir().unwrap();
             std::fs::write(directory.path().join("plain.db"), "ordinary text database").unwrap();
-            std::fs::write(outside.path().join("private.sqlite"), b"SQLite format 3\0").unwrap();
+            std::fs::write(outside.path().join("private.txt"), "outside content").unwrap();
             let tool = pi::tools::ReadTool::new(directory.path());
+
             let output = tool
                 .execute("plain", serde_json::json!({"path":"plain.db"}), None)
                 .await
                 .unwrap();
             assert!(get_text_content(&output.content).contains("ordinary text database"));
+
+            for path in ["plain.db:records", "plain.db?limit=1"] {
+                let error = tool
+                    .execute("selector", serde_json::json!({"path":path}), None)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("READ_QUERY_RETIRED"),
+                    "{path}: {error}",
+                );
+            }
+
             let error = tool
                 .execute(
-                    "invalid",
-                    serde_json::json!({"path":"plain.db:records"}),
+                    "outside",
+                    serde_json::json!({"path":outside.path().join("private.txt")}),
                     None,
                 )
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("SQLite format 3"));
-            let path = format!(
-                "{}?q=SELECT name FROM records",
-                outside.path().join("private.sqlite").display()
-            );
-            let error = tool
-                .execute("outside", serde_json::json!({"path":path}), None)
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("Cannot read outside"), "{error}");
@@ -200,7 +170,7 @@ mod read_tool {
 
     #[cfg(all(unix, not(target_os = "openbsd")))]
     #[test]
-    fn json_read_filters_pages_and_keeps_source_edit_anchors_separate() {
+    fn json_queries_are_rejected_and_plain_reads_keep_hashline_anchors() {
         asupersync::test_utils::run_test(|| async {
             let directory = tempfile::tempdir().unwrap();
             let source = r#"{"items":[{"id":12345678901234567890,"name":"Ada","active":true},{"id":2,"name":"Grace","active":false},{"id":3,"name":"Lin","active":true}]}"#;
@@ -211,52 +181,55 @@ mod read_tool {
             )
             .unwrap();
             let tool = pi::tools::ReadTool::new(directory.path());
-            let result = tool
+
+            let plain_json = tool
+                .execute("plain-json", serde_json::json!({"path":"data.json"}), None)
+                .await
+                .unwrap();
+            let json_text = get_text_content(&plain_json.content);
+            assert!(json_text.contains("12345678901234567890"));
+            assert!(json_text.contains("Ada"));
+
+            let event_read = tool
                 .execute(
-                    "integer",
-                    serde_json::json!({"path":"data.json?q=.items[0].id"}),
+                    "plain-jsonl",
+                    serde_json::json!({"path":"events.jsonl"}),
                     None,
                 )
                 .await
                 .unwrap();
-            assert!(get_text_content(&result.content).contains("12345678901234567890"));
-            let result = tool
-                .execute(
-                    "filter",
-                    serde_json::json!({"path":"data.json?q=.items | map(select(.active)) | map(.name)&compact=true"}),
-                    None,
-                )
-                .await
-                .unwrap();
-            let text = get_text_content(&result.content);
-            assert!(text.contains("[\"Ada\",\"Lin\"]"));
-            assert!(!text.contains("Grace"));
-            let result = tool
-                .execute(
+            let event_text = get_text_content(&event_read.content);
+            assert!(event_text.contains("Ada"));
+            assert!(event_text.contains("Grace"));
+            assert!(event_text.contains("Lin"));
+
+            for (id, path, raw, hashline) in [
+                ("filter", "data.json?q=.items[0].id", false, false),
+                ("alias", "data.json?query=.items[0].id", false, false),
+                (
                     "page",
-                    serde_json::json!({"path":"events.jsonl?q=.name&raw=true&limit=1&offset=1"}),
-                    None,
-                )
-                .await
-                .unwrap();
-            let text = get_text_content(&result.content);
-            assert!(text.contains("Grace"));
-            assert!(!text.contains("Ada"));
-            assert!(!text.contains("Lin"));
-            assert_eq!(
-                result.details.as_ref().unwrap()["pagination"]["nextOffset"],
-                2
-            );
-            let error = tool
-                .execute(
-                    "anchors",
-                    serde_json::json!({"path":"data.json?q=.","hashline":true}),
-                    None,
-                )
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("JSON_QUERY_HASHLINE"));
-            let raw = tool
+                    "events.jsonl?q=.name&raw=true&limit=1&offset=1",
+                    false,
+                    false,
+                ),
+                ("raw", "data.json?q=.", true, false),
+                ("anchors", "data.json?q=.", false, true),
+            ] {
+                let error = tool
+                    .execute(
+                        id,
+                        serde_json::json!({"path":path,"raw":raw,"hashline":hashline}),
+                        None,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("READ_QUERY_RETIRED"),
+                    "{path}: {error}",
+                );
+            }
+
+            let anchored = tool
                 .execute(
                     "source",
                     serde_json::json!({"path":"data.json","hashline":true}),
@@ -264,7 +237,7 @@ mod read_tool {
                 )
                 .await
                 .unwrap();
-            assert!(get_text_content(&raw.content).contains("1#"));
+            assert!(get_text_content(&anchored.content).contains("1#"));
             assert_eq!(
                 std::fs::read_to_string(directory.path().join("data.json")).unwrap(),
                 source
@@ -273,18 +246,18 @@ mod read_tool {
     }
 
     #[test]
-    fn json_query_sources_still_enforce_workspace_scope() {
+    fn plain_json_reads_still_enforce_workspace_scope() {
         asupersync::test_utils::run_test(|| async {
             let directory = tempfile::tempdir().unwrap();
             let outside = tempfile::tempdir().unwrap();
             std::fs::write(outside.path().join("private.json"), "{\"secret\":true}").unwrap();
             let tool = pi::tools::ReadTool::new(directory.path());
-            let path = format!(
-                "{}?q=.secret",
-                outside.path().join("private.json").display()
-            );
             let error = tool
-                .execute("outside", serde_json::json!({"path":path}), None)
+                .execute(
+                    "outside",
+                    serde_json::json!({"path":outside.path().join("private.json")}),
+                    None,
+                )
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("Cannot read outside"), "{error}");

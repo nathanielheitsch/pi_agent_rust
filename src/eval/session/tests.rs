@@ -70,19 +70,22 @@ fn actual_registry_binding_isolates_and_restores_lexical_javascript_state() {
         cell(tool, "js", "const secret = 41; secret").await;
         select(&scope, "session-b");
         let absent = cell(tool, "js", "typeof secret").await;
-        assert_eq!(text(&absent).trim(), "\"undefined\"");
+        assert_eq!(
+            text(&absent).trim_end(),
+            "(js kernel started)\n\"undefined\""
+        );
         assert_eq!(absent.details.as_ref().unwrap()["cell"], 1);
         cell(tool, "js", "const secret = 99; secret").await;
         select(&scope, "session-a");
         let restored = cell(tool, "js", "secret + 1").await;
-        assert_eq!(text(&restored).trim(), "42");
+        assert_eq!(text(&restored).trim_end(), "42");
         let details = restored.details.unwrap();
         assert_eq!(details["cell"], 2);
         assert_eq!(details["restarted"], false);
         assert_eq!(details["kernelSession"]["namespaceRestored"], true);
         assert!(!details.to_string().contains("session-b"));
         select(&scope, "session-b");
-        assert_eq!(text(&cell(tool, "js", "secret").await).trim(), "99");
+        assert_eq!(text(&cell(tool, "js", "secret").await).trim_end(), "99");
     });
 }
 
@@ -98,17 +101,23 @@ fn python_namespaces_and_both_languages_survive_switch_back_independently() {
         cell(&tool, "js", "const secret = 43").await;
         select(&scope, "session-b");
         assert_eq!(
-            text(&cell(&tool, "python", "'secret' in globals()").await).trim(),
-            "False"
+            text(&cell(&tool, "python", "'secret' in globals()").await).trim_end(),
+            "(kernel started)\nFalse"
         );
         cell(&tool, "python", "secret = 99").await;
         cell(&tool, "js", "const secret = 100").await;
         select(&scope, "session-a");
-        assert_eq!(text(&cell(&tool, "python", "secret").await).trim(), "42");
-        assert_eq!(text(&cell(&tool, "js", "secret").await).trim(), "43");
+        assert_eq!(
+            text(&cell(&tool, "python", "secret").await).trim_end(),
+            "42"
+        );
+        assert_eq!(text(&cell(&tool, "js", "secret").await).trim_end(), "43");
         select(&scope, "session-b");
-        assert_eq!(text(&cell(&tool, "python", "secret").await).trim(), "99");
-        assert_eq!(text(&cell(&tool, "js", "secret").await).trim(), "100");
+        assert_eq!(
+            text(&cell(&tool, "python", "secret").await).trim_end(),
+            "99"
+        );
+        assert_eq!(text(&cell(&tool, "js", "secret").await).trim_end(), "100");
     });
 }
 
@@ -131,9 +140,9 @@ fn reset_and_ordinary_failure_touch_only_the_selected_session() {
             .unwrap();
         assert!(failed.is_error);
         select(&scope, "session-a");
-        assert_eq!(text(&cell(&tool, "js", "keep").await).trim(), "42");
+        assert_eq!(text(&cell(&tool, "js", "keep").await).trim_end(), "42");
         select(&scope, "session-b");
-        assert_eq!(text(&cell(&tool, "js", "keep").await).trim(), "9");
+        assert_eq!(text(&cell(&tool, "js", "keep").await).trim_end(), "9");
         let reset = tool
             .execute(
                 "reset",
@@ -148,7 +157,7 @@ fn reset_and_ordinary_failure_touch_only_the_selected_session() {
         assert!(text(&reset).contains("undefined"));
         assert_eq!(reset.details.unwrap()["cell"], 1);
         select(&scope, "session-a");
-        assert_eq!(text(&cell(&tool, "js", "keep").await).trim(), "42");
+        assert_eq!(text(&cell(&tool, "js", "keep").await).trim_end(), "42");
     });
 }
 
@@ -177,7 +186,7 @@ fn queued_cell_cannot_follow_a_session_switch_or_apply_its_reset() {
             Some("session-a")
         );
         select(&scope, "session-a");
-        assert_eq!(text(&cell(&tool, "js", "keep").await).trim(), "42");
+        assert_eq!(text(&cell(&tool, "js", "keep").await).trim_end(), "42");
     });
 }
 
@@ -210,7 +219,7 @@ fn missing_or_oversized_identity_refuses_before_admission_without_state_loss() {
         }
         drop(lease);
         select(&scope, "session-a");
-        assert_eq!(text(&cell(&tool, "js", "keep").await).trim(), "42");
+        assert_eq!(text(&cell(&tool, "js", "keep").await).trim_end(), "42");
     });
 }
 
@@ -231,7 +240,7 @@ fn invalid_input_and_failed_source_preflight_do_not_activate_another_namespace()
             assert!(retained.dormant.is_empty());
         }
         select(&scope, "session-a");
-        assert_eq!(text(&cell(&tool, "js", "keep").await).trim(), "42");
+        assert_eq!(text(&cell(&tool, "js", "keep").await).trim_end(), "42");
     });
 }
 
@@ -245,7 +254,7 @@ fn idle_cache_is_bounded_lru_and_evicted_sessions_restart_explicitly() {
             cell(&tool, "js", &format!("const keep = {index}")).await;
         }
         select(&scope, "s0");
-        assert_eq!(text(&cell(&tool, "js", "keep").await).trim(), "0");
+        assert_eq!(text(&cell(&tool, "js", "keep").await).trim_end(), "0");
         select(&scope, "new-session");
         let fresh = cell(&tool, "js", "typeof keep").await;
         assert_eq!(
@@ -257,10 +266,13 @@ fn idle_cache_is_bounded_lru_and_evicted_sessions_restart_explicitly() {
             MAX_RETAINED_SESSIONS - 1
         );
         select(&scope, "s0");
-        assert_eq!(text(&cell(&tool, "js", "keep").await).trim(), "0");
+        assert_eq!(text(&cell(&tool, "js", "keep").await).trim_end(), "0");
         select(&scope, "s1");
         let evicted = cell(&tool, "js", "typeof keep").await;
-        assert_eq!(text(&evicted).trim(), "\"undefined\"");
+        assert_eq!(
+            text(&evicted).trim_end(),
+            "(js kernel started)\n\"undefined\""
+        );
         let details = evicted.details.unwrap();
         assert_eq!(details["restarted"], true);
         assert_eq!(details["cell"], 1);
@@ -280,7 +292,10 @@ fn rebinding_the_tool_to_a_registry_retires_the_previous_storage_incarnation() {
     for session_id in ["session-a", "session-b"] {
         select(&scope, session_id);
         let fresh = run(cell(&tool, "js", "typeof keep"));
-        assert_eq!(text(&fresh).trim(), "\"undefined\"");
+        assert_eq!(
+            text(&fresh).trim_end(),
+            "(js kernel started)\n\"undefined\""
+        );
         assert_eq!(fresh.details.unwrap()["restarted"], true);
     }
 }
@@ -306,7 +321,7 @@ fn dropping_a_queued_reset_does_not_rotate_the_namespace_cache() {
             Some("session-a")
         );
         select(&scope, "session-a");
-        assert_eq!(text(&cell(&tool, "js", "keep").await).trim(), "42");
+        assert_eq!(text(&cell(&tool, "js", "keep").await).trim_end(), "42");
     });
 }
 
@@ -339,11 +354,14 @@ fn quiet_active_javascript_stops_without_touching_the_new_sessions_kernel() {
         assert_eq!(stopped.details.as_ref().unwrap()["stateReset"], true);
         assert!(tool.execution.try_lock().is_some());
         let preserved = cell(&tool, "js", "keep").await;
-        assert_eq!(text(&preserved).trim(), "99");
+        assert_eq!(text(&preserved).trim_end(), "99");
         assert_eq!(preserved.details.as_ref().unwrap()["restarted"], false);
         select(&scope, "session-a");
         let fresh = cell(&tool, "js", "typeof keep").await;
-        assert_eq!(text(&fresh).trim(), "\"undefined\"");
+        assert_eq!(
+            text(&fresh).trim_end(),
+            "(js kernel started)\n\"undefined\""
+        );
         assert_eq!(fresh.details.unwrap()["cell"], 1);
     });
 }
@@ -382,7 +400,10 @@ fn javascript_callback_switch_keeps_partial_output_without_publishing_an_archive
         "no running update after ownership loss"
     );
     assert!(!dir.path().join("interrupted.jsonl").exists());
-    assert_eq!(text(&run(cell(&tool, "js", "42"))).trim(), "42");
+    assert_eq!(
+        text(&run(cell(&tool, "js", "42"))).trim_end(),
+        "(js kernel started)\n42"
+    );
 }
 
 #[test]
@@ -420,11 +441,11 @@ fn python_callback_switch_refuses_the_next_bridge_and_preserves_other_namespaces
         assert!(error.to_string().contains("switch-before-read"));
         assert!(!dir.path().join("after-read").exists());
         assert!(tool.execution.try_lock().is_some());
-        assert_eq!(text(&cell(&tool, "python", "keep").await).trim(), "99");
+        assert_eq!(text(&cell(&tool, "python", "keep").await).trim_end(), "99");
         select(&scope, "session-a");
-        assert_eq!(text(&cell(&tool, "js", "keep").await).trim(), "43");
+        assert_eq!(text(&cell(&tool, "js", "keep").await).trim_end(), "43");
         let fresh = cell(&tool, "python", "'keep' in globals()").await;
-        assert_eq!(text(&fresh).trim(), "False");
+        assert_eq!(text(&fresh).trim_end(), "(kernel started)\nFalse");
         assert_eq!(fresh.details.unwrap()["cell"], 1);
     });
 }
@@ -454,8 +475,8 @@ fn unavailable_identity_during_execution_fails_closed_and_releases_admission() {
         assert!(tool.execution.try_lock().is_some());
         select(&scope, "session-a");
         assert_eq!(
-            text(&cell(&tool, "js", "typeof keep").await).trim(),
-            "\"undefined\""
+            text(&cell(&tool, "js", "typeof keep").await).trim_end(),
+            "(js kernel started)\n\"undefined\""
         );
     });
 }
@@ -492,8 +513,8 @@ fn active_cell_deadline_includes_a_resolver_that_becomes_permanently_pending() {
         assert!(tool.execution.try_lock().is_some());
         blocked.store(false, Ordering::SeqCst);
         assert_eq!(
-            text(&cell(&tool, "js", "typeof keep").await).trim(),
-            "\"undefined\""
+            text(&cell(&tool, "js", "typeof keep").await).trim_end(),
+            "(js kernel started)\n\"undefined\""
         );
     });
 }

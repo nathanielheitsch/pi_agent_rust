@@ -236,13 +236,18 @@ fn both_native_kernels_return_typed_results_and_host_owned_usage_receipts() {
         let provider = RecordedProvider::new([]);
         let tool = EvalTool::new(dir.path()).with_judge(provider.judge());
         runtime().block_on(async {
-            for cell in 1..=2 {
+            let expected = if kernel == "js" {
+                [(1, "(js kernel started)\n0.8"), (2, "0.8")]
+            } else {
+                [(1, "(kernel started)\n0.8"), (2, "0.8")]
+            };
+            for (cell, expected) in expected {
                 let output = tool
                     .execute("judge", json!({"kernel":kernel,"code":code(kernel)}), None)
                     .await
                     .unwrap();
                 assert!(!output.is_error, "{}", text(&output));
-                assert_eq!(text(&output).trim(), "0.8");
+                assert_eq!(text(&output).trim_end(), expected);
                 let details = output.details.unwrap();
                 assert_eq!(details["cell"], cell);
                 let attempts = details["judgments"]["attempts"].as_array().unwrap();

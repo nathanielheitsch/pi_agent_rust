@@ -47,7 +47,11 @@ fn write_fixture(root: &Path, relative_path: &str, content: &str) -> TestResult 
 }
 
 fn run_fixture_git(root: &Path, args: &[&str]) -> TestResult {
-    let output = Command::new("git").args(args).current_dir(root).output()?;
+    let mut command = Command::new("git");
+    if args.contains(&"commit") {
+        command.args(["-c", "commit.gpgsign=false"]);
+    }
+    let output = command.args(args).current_dir(root).output()?;
     if !output.status.success() {
         return Err(format!(
             "git {} failed: stdout={} stderr={}",

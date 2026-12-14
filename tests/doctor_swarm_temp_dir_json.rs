@@ -62,7 +62,15 @@ fn run_consumer_doctor(
     }
     fs::write(agent.join("settings.json"), "{}")?;
     if let Some(file) = broken_file {
-        fs::write(agent.join(file), "{ invalid json")?;
+        // AuthStorage deliberately quarantines malformed JSON and returns an
+        // empty store. Oversize auth data instead exercises its real load
+        // error path without asking the test to override that recovery policy.
+        let content = if file == "auth.json" {
+            " ".repeat(1024 * 1024 + 1)
+        } else {
+            "{ invalid json".to_string()
+        };
+        fs::write(agent.join(file), content)?;
     }
     if beads_checkout {
         fs::create_dir_all(cwd.join(".beads"))?;
@@ -447,34 +455,79 @@ fn consumer_doctor_selection_ignores_unselected_ordinary_failures() -> TestResul
 
 #[cfg(unix)]
 #[test]
-fn consumer_doctor_extension_selection_does_not_enable_environment_checks() -> TestResult {
-    for (selection, expected, code) in [
-        (vec!["missing-extension.ts"], "extensions", 1),
-        (vec!["--only", "extensions"], "extensions", 1),
-        (vec!["missing-extension.ts", "--only", "auth"], "auth", 0),
+fn consumer_doctor_rejects_extension_inputs_and_preserves_native_controls() -> TestResult {
+    // Clap guarantees a Usage section for syntactic argument errors. The
+    // custom --only value parser reports its rejection without that section.
+    for (args, diagnostic, usage) in [
+        (vec!["missing-extension.ts"], "missing-extension.ts", true),
+        (vec!["--policy", "safe"], "--policy", true),
+        (
+            vec!["--only", "extensions"],
+            "extension preflight is not available",
+            false,
+        ),
+        (
+            vec!["--only", "ext"],
+            "extension preflight is not available",
+            false,
+        ),
     ] {
-        let mut args = selection;
-        args.extend(["--format", "json"]);
-        let run = run_consumer_doctor(&args, Some("settings.json"), true)?;
+        let run = run_consumer_doctor(&args, None, true)?;
         require_eq(
             &run.output.status.code(),
-            &Some(code),
-            "extension selection exit",
+            &Some(2),
+            "extension doctor input must be rejected as usage",
+        )?;
+        let stderr = String::from_utf8(run.output.stderr)?;
+        if usage {
+            require(
+                stderr.contains("Usage:"),
+                "Clap syntax rejection must print usage",
+            )?;
+        }
+        require(
+            stderr.contains(diagnostic),
+            "usage diagnostic must identify the rejected input",
         )?;
         require(
             run.probed_tools.is_empty(),
-            "extension selection must not launch probes",
+            "rejected extension input must not launch native probes",
         )?;
-        let report: Value = serde_json::from_slice(&run.output.stdout)?;
-        require_report_exit(&report, run.output.status.code())?;
-        let findings = field(&report, "findings")?
-            .as_array()
-            .ok_or("findings array")?;
         require(
-            findings.iter().all(|f| f["category"] == expected),
-            "extension/default selection must not run unrelated checks",
+            run.output.stdout.is_empty(),
+            "rejected extension input must not emit a doctor report",
         )?;
     }
+
+    let native = run_consumer_doctor(
+        &["--only", "auth", "--format", "json"],
+        Some("auth.json"),
+        true,
+    )?;
+    require_eq(
+        &native.output.status.code(),
+        &Some(1),
+        "native auth failure remains a doctor failure",
+    )?;
+    require(
+        native.probed_tools.is_empty(),
+        "native auth-only check must not probe swarm tools",
+    )?;
+    let report: Value = serde_json::from_slice(&native.output.stdout)?;
+    require_report_exit(&report, native.output.status.code())?;
+    let findings = field(&report, "findings")?
+        .as_array()
+        .ok_or("findings array")?;
+    require(
+        findings
+            .iter()
+            .any(|finding| finding["category"] == "auth" && finding["severity"] == "fail"),
+        "native auth category remains selectable and reports its failure",
+    )?;
+    require(
+        findings.iter().all(|finding| finding["category"] == "auth"),
+        "native category selection excludes unselected checks",
+    )?;
     Ok(())
 }
 
@@ -873,7 +926,14 @@ fn create_expected_root_test_dir(name: &str) -> TestResult<(PathBuf, bool)> {
         .join(format!("{}-{name}", std::process::id()));
     match fs::create_dir_all(&dir) {
         Ok(()) => Ok((dir, true)),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => Ok((dir, false)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Ok((dir, false))
+        }
         Err(err) => Err(err.into()),
     }
 }

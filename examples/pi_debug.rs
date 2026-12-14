@@ -74,11 +74,11 @@ async fn run_debug(mut cli: cli::Cli, runtime_handle: RuntimeHandle) -> Result<(
     let resource_cli = ResourceCliOptions {
         no_skills: cli.no_skills,
         no_prompt_templates: cli.no_prompt_templates,
-        no_extensions: cli.no_extensions,
+        no_extensions: false,
         no_themes: cli.no_themes,
         skill_paths: cli.skill.clone(),
         prompt_paths: cli.prompt_template.clone(),
-        extension_paths: cli.extension.clone(),
+        extension_paths: Vec::new(),
         theme_paths: cli.theme_path.clone(),
     };
     let resources = match ResourceLoader::load(&package_manager, &cwd, &config, &resource_cli).await

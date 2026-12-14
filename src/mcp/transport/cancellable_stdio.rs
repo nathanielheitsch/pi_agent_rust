@@ -104,7 +104,9 @@ mod tests {
     use std::collections::VecDeque;
     use std::io::BufReader;
     use std::os::fd::BorrowedFd;
+    use std::process::{Child, Command, Stdio};
     use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::time::Instant;
 
     fn live() -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(true))
@@ -422,6 +424,116 @@ mod tests {
 
     #[test]
     fn idle_native_reader_stops_with_writer_retained_and_retires_its_fd() {
+        const OUTPUT_LIMIT: u64 = 16 * 1024;
+        const WATCHDOG_LIMIT: Duration = Duration::from_secs(45);
+        let log = tempfile::NamedTempFile::new().expect("child diagnostic log");
+        let output = log.reopen().expect("open child diagnostic output");
+        let child = Command::new(std::env::current_exe().expect("unit-test executable"))
+            .args([
+                "--exact",
+                "mcp::transport::cancellable_stdio::tests::idle_native_reader_retirement_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(
+                output.try_clone().expect("clone child output handle"),
+            ))
+            .stderr(Stdio::from(output))
+            .spawn()
+            .expect("spawn isolated stdio retirement test");
+        let mut child = ChildGuard(Some(child));
+        let started = Instant::now();
+        let status = loop {
+            match child
+                .0
+                .as_mut()
+                .expect("child guard owns the running child")
+                .try_wait()
+            {
+                Ok(Some(status)) => {
+                    let _ = child.0.take();
+                    break status;
+                }
+                Ok(None) => {}
+                Err(error) => panic!("poll isolated stdio retirement child: {error}"),
+            }
+            let output_len = log
+                .as_file()
+                .metadata()
+                .expect("child output metadata")
+                .len();
+            if output_len > OUTPUT_LIMIT {
+                child.terminate();
+                let (trace, truncated) = bounded_child_output(log.path(), OUTPUT_LIMIT);
+                panic!(
+                    "isolated child output exceeded {} bytes (truncated={truncated}):\n{trace}",
+                    OUTPUT_LIMIT
+                );
+            }
+            if started.elapsed() >= WATCHDOG_LIMIT {
+                child.terminate();
+                let (trace, truncated) = bounded_child_output(log.path(), OUTPUT_LIMIT);
+                panic!(
+                    "isolated stdio retirement child exceeded watchdog (truncated={truncated}):\n{trace}"
+                );
+            }
+            std::thread::park_timeout(Duration::from_millis(10));
+        };
+        let (trace, truncated) = bounded_child_output(log.path(), OUTPUT_LIMIT);
+        assert!(
+            status.success()
+                && !truncated
+                && trace.contains("CANCELLABLE_STDIO_CHILD_ENTERED")
+                && trace.contains("CANCELLABLE_STDIO_CHILD_COMPLETED"),
+            "isolated stdio retirement child failed or did not complete its body: {status} (truncated={truncated})\n{trace}"
+        );
+    }
+
+    struct ChildGuard(Option<Child>);
+
+    impl ChildGuard {
+        fn terminate(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            self.terminate();
+        }
+    }
+
+    fn bounded_child_output(path: &std::path::Path, limit: u64) -> (String, bool) {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .expect("open bounded child diagnostics")
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .expect("read bounded child diagnostics");
+        let truncated = bytes.len() as u64 > limit;
+        bytes.truncate(usize::try_from(limit).expect("16 KiB diagnostic cap fits usize"));
+        (String::from_utf8_lossy(&bytes).into_owned(), truncated)
+    }
+
+    #[test]
+    #[ignore = "invoked only by idle_native_reader_stops_with_writer_retained_and_retires_its_fd"]
+    fn idle_native_reader_retirement_child() {
+        println!("CANCELLABLE_STDIO_CHILD_ENTERED");
+        std::io::stdout()
+            .flush()
+            .expect("flush child entered marker");
+        idle_native_reader_retirement_body();
+        println!("CANCELLABLE_STDIO_CHILD_COMPLETED");
+        std::io::stdout()
+            .flush()
+            .expect("flush child completed marker");
+    }
+
+    fn idle_native_reader_retirement_body() {
         for _ in 0..8 {
             let (reader, mut writer) = io::pipe().expect("native pipe");
             let alive = live();

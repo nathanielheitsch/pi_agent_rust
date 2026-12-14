@@ -20,9 +20,9 @@ use pi::auth::AuthStorage;
 use pi::config::Config;
 use pi::extensions::{ExtensionManager, ExtensionRegion, ExtensionUiRequest};
 use pi::http::client::Client;
-#[cfg(unix)]
-use pi::model::Message;
 use pi::model::{AssistantMessage, ContentBlock, StopReason, TextContent, Usage, UserContent};
+#[cfg(unix)]
+use pi::model::{Cost, Message, ToolCall, ToolResultMessage, UserMessage};
 use pi::models::ModelEntry;
 use pi::provider::{Context, InputType, Model, ModelCost, Provider, StreamEvent, StreamOptions};
 use pi::providers::openai::OpenAIProvider;
@@ -37,6 +37,7 @@ use pi::vcr::{VcrMode, VcrRecorder};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 #[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -2059,7 +2060,6 @@ fn rpc_binary_sigint_exits_orderly_and_preserves_session() -> std::io::Result<()
             "ollama",
             "--model",
             "qwen2.5:0.5b",
-            "--no-extensions",
             "--no-skills",
             "--no-prompt-templates",
             "--no-themes",
@@ -4222,6 +4222,14 @@ fn rpc_session_switch_events_are_emitted_for_new_and_resume() {
             .as_ref()
             .map(|p| p.display().to_string())
             .expect("target session path");
+        let expected_target_path = target
+            .path
+            .as_ref()
+            .expect("target session path")
+            .canonicalize()
+            .expect("canonical target session path")
+            .display()
+            .to_string();
 
         let (agent_session, manager) = build_agent_session_with_js_extension(
             current,
@@ -4282,7 +4290,7 @@ fn rpc_session_switch_events_are_emitted_for_new_and_resume() {
 
         assert_eq!(events[1]["reason"], "resume");
         assert_eq!(events[1]["previousSessionFile"], Value::Null);
-        assert_eq!(events[1]["targetSessionFile"], target_path);
+        assert_eq!(events[1]["targetSessionFile"], expected_target_path);
         assert!(
             events[1]["sessionId"]
                 .as_str()
@@ -4290,6 +4298,113 @@ fn rpc_session_switch_events_are_emitted_for_new_and_resume() {
             "expected resume event to include sessionId: {:?}",
             events[1]
         );
+
+        drop(in_tx);
+        let result = server.await;
+        assert!(result.is_ok(), "rpc server error: {result:?}");
+    });
+}
+
+#[test]
+fn rpc_native_new_and_resume_session_state_switches() {
+    let harness = TestHarness::new("rpc_native_new_and_resume_session_state_switches");
+    let cassette_dir = cassette_root();
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("build test runtime");
+    let handle = runtime.handle();
+
+    runtime.block_on(async move {
+        let current_root = tempfile::tempdir().expect("current session dir");
+        let mut current = Session::create_with_dir(Some(current_root.path().to_path_buf()));
+        current.append_message(SessionMessage::User {
+            content: UserContent::Text("current".to_string()),
+            timestamp: Some(1_700_000_000_000),
+        });
+        current.save().await.expect("save current session");
+        let current_session_id = current.header.id.clone();
+
+        let target_root = tempfile::tempdir().expect("target session dir");
+        let mut target = Session::create_with_dir(Some(target_root.path().to_path_buf()));
+        target.append_message(SessionMessage::User {
+            content: UserContent::Text("target".to_string()),
+            timestamp: Some(1_700_000_000_100),
+        });
+        target.save().await.expect("save target session");
+        let target_session_id = target.header.id.clone();
+        let target_path = target
+            .path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .expect("target session path");
+
+        let agent_session = build_agent_session(current, &cassette_dir);
+        let options = build_options(&handle, harness.temp_path("auth.json"), vec![], vec![]);
+        let (in_tx, in_rx) = asupersync::channel::mpsc::channel::<String>(16);
+        let (out_tx, out_rx) = rpc_output_channel();
+        let out_rx = Arc::new(Mutex::new(out_rx));
+
+        let server =
+            handle.spawn(async move { Box::pin(run(agent_session, options, in_rx, out_tx)).await });
+
+        let initial_state = send_recv(
+            &in_tx,
+            &out_rx,
+            r#"{"id":"0","type":"get_state"}"#,
+            "get_state(initial)",
+        )
+        .await;
+        assert_ok(&initial_state, "get_state");
+        assert_eq!(initial_state["data"]["sessionId"], current_session_id);
+
+        let new_resp = send_recv(
+            &in_tx,
+            &out_rx,
+            r#"{"id":"1","type":"new_session"}"#,
+            "new_session(native)",
+        )
+        .await;
+        assert_ok(&new_resp, "new_session");
+        assert_eq!(new_resp["data"]["cancelled"], false);
+
+        let new_state = send_recv(
+            &in_tx,
+            &out_rx,
+            r#"{"id":"2","type":"get_state"}"#,
+            "get_state(after native new_session)",
+        )
+        .await;
+        assert_ok(&new_state, "get_state");
+        let new_session_id = new_state["data"]["sessionId"]
+            .as_str()
+            .expect("new session id");
+        assert_ne!(new_session_id, current_session_id);
+
+        let switch_cmd = json!({
+            "id": "3",
+            "type": "switch_session",
+            "sessionPath": target_path,
+        })
+        .to_string();
+        let switch_resp = send_recv(
+            &in_tx,
+            &out_rx,
+            &switch_cmd,
+            "switch_session(native resume)",
+        )
+        .await;
+        assert_ok(&switch_resp, "switch_session");
+        assert_eq!(switch_resp["data"]["cancelled"], false);
+
+        let resumed_state = send_recv(
+            &in_tx,
+            &out_rx,
+            r#"{"id":"4","type":"get_state"}"#,
+            "get_state(after native resume)",
+        )
+        .await;
+        assert_ok(&resumed_state, "get_state");
+        assert_eq!(resumed_state["data"]["sessionId"], target_session_id);
 
         drop(in_tx);
         let result = server.await;
@@ -5588,4 +5703,582 @@ fn rpc_late_extension_mcp_registration_reaches_the_session_at_the_next_prompt() 
         let result = server.await;
         assert!(result.is_ok(), "rpc server error: {result:?}");
     });
+}
+#[cfg(unix)]
+struct NativeFoldRpcChild {
+    child: Child,
+    input: Option<std::process::ChildStdin>,
+    frames: Receiver<Result<Value, String>>,
+    reader: Option<JoinHandle<()>>,
+    stderr_path: PathBuf,
+}
+
+#[cfg(unix)]
+impl NativeFoldRpcChild {
+    fn start(
+        harness: &TestHarness,
+        session_path: &Path,
+        model_file: &Path,
+        config: &Path,
+        run: &str,
+    ) -> Self {
+        let stderr_path = harness.temp_path(format!("{run}.stderr.log"));
+        let stderr = std::fs::File::create(&stderr_path).expect("create child stderr log");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .args([
+                "--rpc",
+                "--trust",
+                "--provider",
+                "fold-fixture",
+                "--model",
+                "fold-fixture-model",
+                "--api-key",
+                "loopback-only-test-key",
+                "--session",
+            ])
+            .arg(session_path)
+            .args([
+                "--no-mcp",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-themes",
+                "--no-migrations",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", harness.temp_dir())
+            .env(
+                "PI_CODING_AGENT_DIR",
+                model_file.parent().expect("agent dir"),
+            )
+            .env("PI_CONFIG_PATH", config)
+            .env(
+                "PI_SESSIONS_DIR",
+                session_path.parent().expect("sessions dir"),
+            )
+            .env("PI_PACKAGE_DIR", harness.temp_path("packages"))
+            .env("PI_NO_AUTO_UPDATE_CHECK", "1")
+            .env("PI_TEST_MODE", "1")
+            .current_dir(harness.temp_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr));
+        let mut child = command.spawn().expect("start actual pi RPC executable");
+        let input = child.stdin.take().expect("RPC stdin");
+        let stdout = child.stdout.take().expect("RPC stdout");
+        let (sender, frames) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let frame = serde_json::from_str(&line)
+                            .map_err(|error| format!("invalid RPC frame: {error}"));
+                        let failed = frame.is_err();
+                        if sender.send(frame).is_err() || failed {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(error.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            child,
+            input: Some(input),
+            frames,
+            reader: Some(reader),
+            stderr_path,
+        }
+    }
+
+    fn send(&mut self, request: &Value) {
+        let input = self.input.as_mut().expect("RPC stdin open");
+        serde_json::to_writer(&mut *input, request).expect("serialize RPC request");
+        input.write_all(b"\n").expect("write RPC newline");
+        input.flush().expect("flush RPC request");
+    }
+
+    fn next_frame(&self, deadline: Instant, label: &str) -> Value {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "{label}: RPC deadline elapsed; stderr: {}",
+            self.stderr_tail()
+        );
+        self.frames
+            .recv_timeout(remaining)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{label}: RPC frame wait failed: {error}; stderr: {}",
+                    self.stderr_tail()
+                )
+            })
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{label}: invalid RPC frame: {error}; stderr: {}",
+                    self.stderr_tail()
+                )
+            })
+    }
+
+    fn request(&mut self, request: &Value) -> Value {
+        let id = request["id"].as_str().expect("RPC request id").to_owned();
+        self.send(request);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let frame = self.next_frame(deadline, &format!("RPC response {id}"));
+            if frame["type"] == "response" && frame["id"] == id {
+                return frame;
+            }
+        }
+    }
+
+    fn prompt(&mut self, id: &str, text: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        self.send(&json!({"id":id,"type":"prompt","message":text}));
+        let mut response = None;
+        let mut agent_end = false;
+        while response.is_none() || !agent_end {
+            let frame = self.next_frame(deadline, &format!("RPC prompt {id}"));
+            if frame["type"] == "response" && frame["id"] == id {
+                assert_eq!(
+                    frame["success"],
+                    true,
+                    "prompt rejected: {frame}; stderr: {}",
+                    self.stderr_tail()
+                );
+                response = Some(frame);
+            } else if frame["type"] == "agent_end" {
+                assert!(
+                    frame.get("error").is_none_or(
+                        |error| error.is_null() || error.as_str().is_some_and(str::is_empty)
+                    ),
+                    "agent turn failed: {frame}; stderr: {}",
+                    self.stderr_tail()
+                );
+                agent_end = true;
+            }
+        }
+
+        let mut state_probe = 0_u64;
+        loop {
+            let state_id = format!("{id}-get-state-{state_probe}");
+            state_probe = state_probe
+                .checked_add(1)
+                .expect("get_state probe identifier overflow");
+            self.send(&json!({"id":state_id,"type":"get_state"}));
+            loop {
+                let frame = self.next_frame(deadline, &format!("RPC settle state {state_id}"));
+                if frame["type"] != "response" || frame["id"] != state_id {
+                    continue;
+                }
+                assert_eq!(
+                    frame["success"],
+                    true,
+                    "get_state rejected while settling prompt: {frame}; stderr: {}",
+                    self.stderr_tail()
+                );
+                let is_streaming = frame["data"]["isStreaming"].as_bool().unwrap_or_else(|| {
+                    panic!(
+                        "get_state isStreaming must be boolean: {frame}; stderr: {}",
+                        self.stderr_tail()
+                    )
+                });
+                let is_compacting = frame["data"]["isCompacting"].as_bool().unwrap_or_else(|| {
+                    panic!(
+                        "get_state isCompacting must be boolean: {frame}; stderr: {}",
+                        self.stderr_tail()
+                    )
+                });
+                if !is_streaming && !is_compacting {
+                    return response.expect("prompt response received");
+                }
+                break;
+            }
+        }
+    }
+
+    fn stderr_tail(&self) -> String {
+        const STDERR_TAIL_BYTES: u64 = 16 * 1024;
+        let Ok(file) = std::fs::File::open(&self.stderr_path) else {
+            return "<stderr unavailable>".into();
+        };
+        let Ok(metadata) = file.metadata() else {
+            return "<stderr metadata unavailable>".into();
+        };
+        let start = metadata.len().saturating_sub(STDERR_TAIL_BYTES);
+        let mut file = file;
+        if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start)).is_err() {
+            return "<stderr seek failed>".into();
+        }
+        let mut bounded = std::io::Read::take(file, STDERR_TAIL_BYTES);
+        let mut tail = Vec::new();
+        if std::io::Read::read_to_end(&mut bounded, &mut tail).is_err() {
+            return "<stderr read failed>".into();
+        }
+        String::from_utf8_lossy(&tail).into_owned()
+    }
+
+    fn stop(mut self) {
+        self.input.take();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().expect("poll pi shutdown") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!(
+                    "actual pi RPC process timed out after stdin EOF; stderr: {}",
+                    self.stderr_tail()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            status.success(),
+            "actual pi RPC exited with {status}; stderr: {}",
+            self.stderr_tail()
+        );
+        if let Some(reader) = self.reader.take() {
+            reader.join().expect("RPC stdout reader");
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NativeFoldRpcChild {
+    fn drop(&mut self) {
+        self.input.take();
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        // The reader sends over an unbounded channel, so cleanup cannot deadlock on a full queue.
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn native_fold_sse_response(text: &str) -> common::MockHttpResponse {
+    use common::MockHttpResponse;
+    use std::fmt::Write as _;
+    let chunks = [
+        json!({"id":"fold-e2e","object":"chat.completion.chunk","created":1_700_000_000,"model":"fold-fixture-model","choices":[{"index":0,"delta":{"role":"assistant","content":text},"finish_reason":null}]}),
+        json!({"id":"fold-e2e","object":"chat.completion.chunk","created":1_700_000_000,"model":"fold-fixture-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}),
+    ];
+    let mut body = String::with_capacity(512);
+    for chunk in &chunks {
+        write!(&mut body, "data: {chunk}\n\n").expect("append SSE data frame");
+    }
+    body.push_str("data: [DONE]\n\n");
+    MockHttpResponse {
+        status: 200,
+        headers: vec![("Content-Type".into(), "text/event-stream".into())],
+        body: body.into_bytes(),
+    }
+}
+
+#[cfg(unix)]
+fn native_fold_fixture(harness: &TestHarness, mock: &common::MockHttpServer) -> (PathBuf, PathBuf) {
+    let agent_dir = harness.create_dir("agent");
+    let models_path = agent_dir.join("models.json");
+    let models = json!({"providers":{"fold-fixture":{"api":"openai-completions",
+        "baseUrl":format!("{}/v1", mock.base_url()), "apiKey":"loopback-only-test-key",
+        "models":[{"id":"fold-fixture-model","contextWindow":128_000}]}}});
+    std::fs::write(
+        &models_path,
+        serde_json::to_vec(&models).expect("serialize custom model"),
+    )
+    .expect("write custom model");
+    let config_path = harness.temp_path("settings.json");
+    let settings = json!({"compaction":{"enabled":true,"policy":"lossless-fold","keepRecentTokens":1},
+        "checkForUpdates":false});
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&settings).expect("serialize settings"),
+    )
+    .expect("write lossless-fold settings");
+    (models_path, config_path)
+}
+
+#[cfg(unix)]
+fn seed_native_fold_session(sessions_dir: &Path) -> (PathBuf, Vec<Value>) {
+    let mut session = Session::create_with_dir(Some(sessions_dir.to_path_buf()));
+    session.header.version = Some(4);
+    session.append_model_message(Message::User(UserMessage {
+        content: UserContent::Text(format!(
+            "FOLD_OLD_USER_CANARY {}",
+            "old-context ".repeat(250)
+        )),
+        timestamp: 1,
+    }));
+    session.append_model_message(Message::Assistant(Arc::new(AssistantMessage {
+        content: vec![ContentBlock::ToolCall(ToolCall {
+            id: "fold-call-0".into(),
+            name: "read".into(),
+            arguments: json!({"path":"old.txt"}),
+            thought_signature: None,
+        })],
+        api: "openai-completions".into(),
+        provider: "fold-fixture".into(),
+        model: "fold-fixture-model".into(),
+        usage: Usage {
+            input: 5000,
+            output: 40,
+            cache_read: 0,
+            cache_write: 0,
+            total_tokens: 5040,
+            cost: Cost::default(),
+        },
+        stop_reason: StopReason::ToolUse,
+        stop_details: None,
+        error_message: None,
+        timestamp: 2,
+    })));
+    session.append_model_message(Message::ToolResult(Arc::new(ToolResultMessage {
+        tool_call_id: "fold-call-0".into(),
+        tool_name: "read".into(),
+        content: vec![ContentBlock::Text(TextContent::new(format!(
+            "FOLD_OLD_RESULT_CANARY {}",
+            "old-result ".repeat(250)
+        )))],
+        details: Some(json!({"source":"old.txt"})),
+        is_error: false,
+        timestamp: 3,
+    })));
+    session.append_model_message(Message::User(UserMessage {
+        content: UserContent::Text("FOLD_RETAINED_TURN_CANARY".into()),
+        timestamp: 4,
+    }));
+    session.append_model_message(Message::Assistant(Arc::new(AssistantMessage {
+        content: vec![ContentBlock::Text(TextContent::new(
+            "retained assistant response",
+        ))],
+        api: "openai-completions".into(),
+        provider: "fold-fixture".into(),
+        model: "fold-fixture-model".into(),
+        usage: Usage::default(),
+        stop_reason: StopReason::Stop,
+        stop_details: None,
+        error_message: None,
+        timestamp: 5,
+    })));
+    let path = common::run_async(async move {
+        session.save().await.expect("save v4 fixture");
+        session.path.clone().expect("saved session path")
+    });
+    let messages = native_fold_message_rows(&path);
+    assert_eq!(messages.len(), 5, "seed has the exact authored transcript");
+    (path, messages)
+}
+
+#[cfg(unix)]
+fn native_fold_message_rows(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .expect("read session JSONL")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("valid session JSONL row"))
+        .filter(|row| row["type"] == "message")
+        .collect()
+}
+
+#[cfg(unix)]
+fn assert_native_fold_row(path: &Path, operation: &str) {
+    let rows = std::fs::read_to_string(path).expect("read session rows");
+    assert!(
+        rows.lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("valid session JSONL row"))
+            .any(|row| row["type"] == "context_fold" && row["operation"] == operation),
+        "persisted context fold operation: {operation}"
+    );
+}
+
+#[cfg(unix)]
+fn assert_native_seed_messages_unchanged(path: &Path, seed: &[Value]) {
+    let messages = native_fold_message_rows(path);
+    assert!(messages.len() >= seed.len(), "seed messages remain present");
+    assert_eq!(
+        &messages[..seed.len()],
+        seed,
+        "seed transcript rows stay ordered and unchanged"
+    );
+}
+
+#[cfg(unix)]
+fn native_provider_body(mock: &common::MockHttpServer, index: usize) -> Value {
+    let requests = mock.requests();
+    serde_json::from_slice(&requests.get(index).expect("provider request captured").body)
+        .expect("decode OpenAI provider request")
+}
+
+#[cfg(unix)]
+fn assert_folded_provider_projection(body: &Value) {
+    let messages = body["messages"].as_array().expect("OpenAI messages array");
+    let transcript = serde_json::to_string(messages).expect("serialize folded messages");
+    assert!(
+        transcript.contains("Context folded losslessly"),
+        "fold marker missing: {transcript}"
+    );
+    for archived in [
+        "FOLD_OLD_USER_CANARY",
+        "fold-call-0",
+        "FOLD_OLD_RESULT_CANARY",
+    ] {
+        assert!(
+            !transcript.contains(archived),
+            "folded provider context leaked {archived}"
+        );
+    }
+    assert!(
+        transcript.contains("FOLD_RETAINED_TURN_CANARY"),
+        "retained context missing"
+    );
+}
+
+#[cfg(unix)]
+fn assert_unfolded_provider_projection(body: &Value) {
+    let messages = body["messages"].as_array().expect("OpenAI messages array");
+    let expected_user = format!("FOLD_OLD_USER_CANARY {}", "old-context ".repeat(250));
+    let expected_result = format!("FOLD_OLD_RESULT_CANARY {}", "old-result ".repeat(250));
+    let user = messages
+        .iter()
+        .position(|message| {
+            message["role"] == "user"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content == expected_user)
+        })
+        .expect("complete original authored user turn restored");
+    let assistant = messages
+        .iter()
+        .position(|message| {
+            message["role"] == "assistant"
+                && message["tool_calls"][0]["id"] == "fold-call-0"
+                && message["tool_calls"][0]["function"]["name"] == "read"
+                && message["tool_calls"][0]["function"]["arguments"]
+                    .as_str()
+                    .is_some_and(|arguments| {
+                        serde_json::from_str::<Value>(arguments)
+                            .is_ok_and(|value| value == json!({"path":"old.txt"}))
+                    })
+        })
+        .expect("original assistant tool call restored");
+    let result = messages
+        .iter()
+        .position(|message| {
+            message["role"] == "tool"
+                && message["tool_call_id"] == "fold-call-0"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content == expected_result)
+        })
+        .expect("complete matching successful tool result restored");
+    assert!(
+        user < assistant && assistant < result,
+        "restored transcript order: {messages:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_rpc_binary_folds_reopens_and_unfolds_tool_transcript() {
+    let harness = TestHarness::new("real_rpc_binary_folds_reopens_and_unfolds_tool_transcript");
+    let sessions_dir = harness.create_dir("sessions");
+    let _packages_dir = harness.create_dir("packages");
+    let mock = harness.start_mock_http_server();
+    mock.add_route_queue(
+        "POST",
+        "/v1/chat/completions",
+        vec![
+            native_fold_sse_response("fold projection observed"),
+            native_fold_sse_response("unfold projection observed"),
+        ],
+    );
+    let (models_path, config_path) = native_fold_fixture(&harness, &mock);
+    let (session_path, original_messages) = seed_native_fold_session(&sessions_dir);
+
+    let mut compact_client = NativeFoldRpcChild::start(
+        &harness,
+        &session_path,
+        &models_path,
+        &config_path,
+        "compact",
+    );
+    let folded =
+        compact_client.request(&json!({"id":"fold-now","type":"compact","keepRecentTokens":1}));
+    assert_eq!(folded["success"], true, "binary compact response: {folded}");
+    let fold_id = folded["data"]["foldId"]
+        .as_str()
+        .expect("fold identity")
+        .to_owned();
+    let compact_reply = serde_json::to_string(&folded).expect("serialize compact response");
+    assert!(
+        !compact_reply.contains("FOLD_OLD_USER_CANARY")
+            && !compact_reply.contains("FOLD_OLD_RESULT_CANARY")
+    );
+    assert!(
+        mock.requests().is_empty(),
+        "compact alone must not call provider"
+    );
+    compact_client.stop();
+
+    assert_native_fold_row(&session_path, "fold");
+    assert_native_seed_messages_unchanged(&session_path, &original_messages);
+
+    let mut resumed = NativeFoldRpcChild::start(
+        &harness,
+        &session_path,
+        &models_path,
+        &config_path,
+        "resume",
+    );
+    resumed.prompt("fold-probe", "FOLD_PROJECTION_PROBE");
+    assert_eq!(
+        mock.requests().len(),
+        1,
+        "one local provider exchange after fold"
+    );
+    assert_folded_provider_projection(&native_provider_body(&mock, 0));
+
+    let unfolded =
+        resumed.request(&json!({"id":"unfold-after-reopen","type":"unfold","foldId":fold_id}));
+    assert_eq!(
+        unfolded["success"], true,
+        "binary unfold response: {unfolded}"
+    );
+    assert_eq!(
+        mock.requests().len(),
+        1,
+        "unfold alone must not call provider"
+    );
+    resumed.prompt("unfold-probe", "UNFOLD_PROJECTION_PROBE");
+    let requests = mock.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "second local provider exchange after unfold"
+    );
+    let unfolded_body: Value =
+        serde_json::from_slice(&requests[1].body).expect("decode restored OpenAI request");
+    assert_unfolded_provider_projection(&unfolded_body);
+    resumed.stop();
+
+    assert_native_fold_row(&session_path, "unfold");
+    assert_native_seed_messages_unchanged(&session_path, &original_messages);
+    assert_eq!(
+        mock.requests().len(),
+        2,
+        "both exchanges used the loopback mock"
+    );
 }

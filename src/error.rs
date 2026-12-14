@@ -369,7 +369,7 @@ impl Error {
             Self::Extension(message) => build_hints(
                 "Extension failed to load or run.",
                 vec![
-                    "Try `--no-extensions` to isolate the issue.".to_string(),
+                    "Check the extension manifest and workspace trust settings.".to_string(),
                     "Check the extension manifest and dependencies.".to_string(),
                 ],
                 vec![("details", message.clone())],

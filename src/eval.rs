@@ -833,7 +833,7 @@ impl Tool for EvalTool {
                 },
                 "judge_model": {
                     "type": "object",
-                    "description": "Explicit model for this cell's judgment/completion calls, including __pi_judge_start, __pi_judge_batch_start, __pi_model_complete_start and __pi_complete_start; host registry credentials only, no fallback. Omit when the host already binds a Judge. Foreground and background requests share 16 reserved attempts in this launching cell. Foreground calls keep the cell deadline; explicitly started jobs freeze this binding under their own bounded timeout. Later cells must select a model again for new requests.",
+                    "description": "Explicit model for this cell's judgment/completion calls, including __pi_judge_start, __pi_judge_batch_start, __pi_model_complete_start and __pi_complete_start; host registry credentials only, no fallback. When a schema is supplied, successful __pi_complete calls return schema-validated data with schemaValid=true. Omit when the host already binds a Judge. Foreground and background requests share 16 reserved attempts in this launching cell. Foreground calls keep the cell deadline; explicitly started jobs freeze this binding under their own bounded timeout. Later cells must select a model again for new requests.",
                     "properties": {
                         "provider": {"type":"string", "minLength":1, "maxLength":256},
                         "model": {"type":"string", "minLength":1, "maxLength":256}

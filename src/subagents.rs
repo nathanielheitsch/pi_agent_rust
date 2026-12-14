@@ -1106,7 +1106,6 @@ fn child_options(
         args.extend(
             [
                 "--no-mcp",
-                "--no-extensions",
                 "--no-skills",
                 "--no-context-files",
                 "--no-prompt-templates",

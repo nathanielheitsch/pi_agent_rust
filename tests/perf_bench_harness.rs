@@ -1387,11 +1387,46 @@ fn benchmark_sample_validation_rejects_survivor_bias() {
 
 #[cfg(unix)]
 fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time before unix epoch")
-        .as_nanos();
-    std::env::temp_dir().join(format!("pi-{prefix}-{nanos}"))
+    tempfile::Builder::new()
+        .prefix(&format!("pi-{prefix}-"))
+        .tempdir()
+        .expect("reserve unique temp directory")
+        .keep()
+}
+
+#[cfg(unix)]
+#[test]
+fn unique_temp_dir_reserves_isolated_roots_for_same_prefix() {
+    let first = unique_temp_dir("same-prefix-isolation");
+    let second = unique_temp_dir("same-prefix-isolation");
+    assert_ne!(
+        first, second,
+        "same-prefix roots must be independently reserved"
+    );
+    assert!(first.is_dir(), "first helper result must already exist");
+    assert!(second.is_dir(), "second helper result must already exist");
+
+    let first_marker = first.join("marker");
+    let second_marker = second.join("marker");
+    fs::write(&first_marker, b"first root").expect("write first root marker");
+    fs::write(&second_marker, b"second root").expect("write second root marker");
+    fs::write(second.join("second-only"), b"isolated").expect("write second-root-only file");
+
+    assert_eq!(
+        fs::read(&first_marker).expect("read first root marker"),
+        b"first root"
+    );
+    assert_eq!(
+        fs::read(&second_marker).expect("read second root marker"),
+        b"second root"
+    );
+    assert!(
+        !first.join("second-only").exists(),
+        "operations in the second root must not appear in the first root"
+    );
+
+    let _ = fs::remove_dir_all(first);
+    let _ = fs::remove_dir_all(second);
 }
 
 #[cfg(unix)]

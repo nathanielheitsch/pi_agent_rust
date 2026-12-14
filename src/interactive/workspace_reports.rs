@@ -1,9 +1,8 @@
 //! Workspace slash commands shared by the interactive stacks: `/rules`,
 //! `/omfg`, `/commit`, `/review`, `/handoff`, `/approval`, `/advisor`, and
-//! (default stack) `/memory`, `/hub`, `/security`, `/plugins`. Each takes
-//! what it reads (working directory, session, approval state, package
-//! manager) and returns what to show; the stacks differ only in where they
-//! put it.
+//! (default stack) `/memory`, `/hub`, and `/security`. Each takes
+//! what it reads (working directory, session, and approval state) and returns
+//! what to show; the stacks differ only in where they put it.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -508,32 +507,6 @@ pub fn security(cwd: &Path, args: &str) -> Report {
     Report::card(card, format!("{} security finding(s)", active.len()))
 }
 
-/// `/plugins`: the packages (extensions, skills, prompts, themes) installed
-/// at user and project scope.
-pub fn plugins(manager: &crate::package_manager::PackageManager) -> Report {
-    use crate::package_manager::PackageScope;
-    let packages = match manager.list_packages_blocking() {
-        Ok(packages) => packages,
-        Err(e) => return Report::status(format!("Could not list packages: {e}")),
-    };
-    if packages.is_empty() {
-        return Report::status("No packages installed. `pi install <source>` adds one.");
-    }
-    let mut card = format!("### 📦 Installed packages ({})\n\n", packages.len());
-    for package in &packages {
-        let scope = match package.scope {
-            PackageScope::User => "user",
-            PackageScope::Project => "project",
-            PackageScope::Temporary => "temporary",
-        };
-        let _ = writeln!(card, "- `{}` ({scope})", package.source);
-    }
-    card.push_str(
-        "\n`pi install <source>` / `pi remove <source>` manage them; `/reload` applies changes.",
-    );
-    Report::card(card, format!("{} package(s)", packages.len()))
-}
-
 /// `/hub [id]`: this session's subagent children (bd-cv653.5.3), or one
 /// child's transcript tail.
 pub fn hub(args: &str) -> Report {
@@ -830,19 +803,6 @@ mod tests {
         let card = found.card.expect("a findings card");
         assert!(card.contains("`leak.py:2`"), "{card}");
         assert!(card.contains("secret.generic-api-key"), "{card}");
-    }
-
-    #[test]
-    fn plugins_lists_nothing_for_an_empty_project() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let manager = crate::package_manager::PackageManager::new(dir.path().to_path_buf());
-        let report = plugins(&manager);
-        // The user's own global packages may be listed; the call must not
-        // fail, and an empty result says how to add one.
-        assert!(
-            report.card.is_some() || report.status.starts_with("No packages installed"),
-            "{report:?}"
-        );
     }
 
     #[test]

@@ -302,15 +302,19 @@ fn native_reader_process() {
 #[cfg(unix)]
 #[test]
 fn native_chain_reads_accepted_sibling_result() {
-    run_native_chain("alpha\nbeta\ngamma");
+    run_native_chain_in_isolated_test(
+        "agent_hub::ipc::results::tests::native_chain_reads_accepted_sibling_result_fixture",
+        "small",
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn native_chain_reads_large_sibling_result_without_reopening_or_truncation() {
-    let answer = format!("alpha\nbeta\ngamma\n{}", "雪🙂x".repeat(20_000));
-    assert!(answer.len() > MAX_COMPLETE_BYTES);
-    run_native_chain(&answer);
+    run_native_chain_in_isolated_test(
+        "agent_hub::ipc::results::tests::native_chain_reads_large_sibling_result_fixture",
+        "large",
+    );
 }
 
 #[cfg(unix)]
@@ -385,5 +389,129 @@ esac
         std::fs::read_to_string(root.join("reader-result.jsonl"))
             .unwrap()
             .contains("accepted peer result read")
+    );
+}
+#[cfg(unix)]
+#[test]
+#[ignore = "invoked by native_chain_reads_accepted_sibling_result"]
+fn native_chain_reads_accepted_sibling_result_fixture() {
+    println!("PI_AGENT_RESULT_FIXTURE_ENTERED:small");
+    run_native_chain("alpha\nbeta\ngamma");
+    println!("PI_AGENT_RESULT_FIXTURE_COMPLETED:small");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "invoked by native_chain_reads_large_sibling_result_without_reopening_or_truncation"]
+fn native_chain_reads_large_sibling_result_fixture() {
+    println!("PI_AGENT_RESULT_FIXTURE_ENTERED:large");
+    let answer = format!("alpha\nbeta\ngamma\n{}", "雪🙂x".repeat(20_000));
+    assert!(answer.len() > MAX_COMPLETE_BYTES);
+    run_native_chain(&answer);
+    println!("PI_AGENT_RESULT_FIXTURE_COMPLETED:large");
+}
+
+#[cfg(unix)]
+fn run_native_chain_in_isolated_test(test_name: &str, fixture: &str) {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::process::{Child, Command, Stdio};
+
+    const CAPTURE_LIMIT: u64 = 16 * 1024;
+    const SPOOL_LIMIT: u64 = 4 * 1024 * 1024;
+    const CHILD_LIMIT: Duration = Duration::from_secs(20);
+
+    struct OwnedChild(Option<Child>);
+
+    impl OwnedChild {
+        fn terminate(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            self.terminate();
+        }
+    }
+
+    fn bounded_output(path: &std::path::Path, tail: bool) -> (String, bool) {
+        let mut file = std::fs::File::open(path).expect("open fixture output");
+        let length = file.metadata().expect("fixture output metadata").len();
+        let truncated = length > CAPTURE_LIMIT;
+        let count = length.min(CAPTURE_LIMIT);
+        if tail {
+            file.seek(SeekFrom::End(
+                -i64::try_from(count).expect("16 KiB capture fits signed offset"),
+            ))
+            .expect("seek to fixture diagnostic tail");
+        }
+        let mut bytes = Vec::with_capacity(count as usize);
+        file.take(count)
+            .read_to_end(&mut bytes)
+            .expect("read bounded fixture output");
+        (String::from_utf8_lossy(&bytes).into_owned(), truncated)
+    }
+
+    let directory = tempfile::tempdir().expect("isolated fixture output directory");
+    let stdout_path = directory.path().join("stdout.txt");
+    let stderr_path = directory.path().join("stderr.txt");
+    let stdout_file = std::fs::File::create(&stdout_path).expect("create fixture stdout");
+    let stderr_file = std::fs::File::create(&stderr_path).expect("create fixture stderr");
+    let child = Command::new(std::env::current_exe().expect("current test executable"))
+        .args(["--exact", test_name, "--ignored", "--nocapture"])
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn isolated result fixture");
+    let mut child = OwnedChild(Some(child));
+    let deadline = Instant::now() + CHILD_LIMIT;
+    let status = loop {
+        let status = child
+            .0
+            .as_mut()
+            .expect("owned child is running")
+            .try_wait()
+            .expect("wait for isolated fixture");
+        if let Some(status) = status {
+            let _ = child.0.take();
+            break Some(status);
+        }
+        let stdout_len = std::fs::metadata(&stdout_path)
+            .expect("fixture stdout metadata")
+            .len();
+        let stderr_len = std::fs::metadata(&stderr_path)
+            .expect("fixture stderr metadata")
+            .len();
+        if stdout_len > SPOOL_LIMIT || stderr_len > SPOOL_LIMIT {
+            child.terminate();
+            break None;
+        }
+        if Instant::now() >= deadline {
+            child.terminate();
+            break None;
+        }
+        std::thread::park_timeout(Duration::from_millis(10));
+    };
+    let stdout_len = std::fs::metadata(&stdout_path)
+        .expect("fixture stdout metadata after exit")
+        .len();
+    let stderr_len = std::fs::metadata(&stderr_path)
+        .expect("fixture stderr metadata after exit")
+        .len();
+    let (stdout, stdout_truncated) = bounded_output(&stdout_path, false);
+    let (stderr, stderr_truncated) = bounded_output(&stderr_path, true);
+    let entered = format!("PI_AGENT_RESULT_FIXTURE_ENTERED:{fixture}");
+    let completed = format!("PI_AGENT_RESULT_FIXTURE_COMPLETED:{fixture}");
+    assert!(
+        status.is_some_and(|status| status.success())
+            && stdout_len <= SPOOL_LIMIT
+            && stderr_len <= SPOOL_LIMIT
+            && stdout.lines().any(|line| line == entered)
+            && stdout.lines().any(|line| line == completed),
+        "isolated {fixture} fixture did not complete (status={status:?}, timeout={}s, stdout_bytes={stdout_len}, stderr_bytes={stderr_len}, stdout_truncated={stdout_truncated}, stderr_truncated={stderr_truncated}); stdout (capped): {stdout}; stderr tail (capped): {stderr}",
+        CHILD_LIMIT.as_secs(),
     );
 }

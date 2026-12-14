@@ -244,11 +244,6 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 json5 = "1.3.1"
 
-# Native jq-compatible Read filters run in resource-bounded Pi workers.
-jaq-core = "=3.1.1"
-jaq-std = "=3.0.3"
-jaq-json = "=2.0.3"
-jaq-fmts = { version = "=0.1.1", default-features = false, features = ["tabular"] }
 
 # Error handling
 anyhow = "1.0.104"
@@ -331,7 +326,11 @@ crossbeam-queue = "0.3"
 # built on asupersync 0.5, the version pi itself uses, so the second copy of
 # asupersync (0.4.11) and its franken-kernel/decision/evidence 0.4.11
 # companions leave the dependency graph.
-fsqlite = { version = "0.4.10", default-features = false, features = ["native", "fts5"] }
+# Probe candidate fsqlite 0.6.0 with default features disabled and exactly the
+# native+fts5 features Pi consumes. The published graph adds asupersync 0.7
+# beside Pi's 0.5; resource, binary-size, and build-cost impact is unmeasured.
+#
+fsqlite = { version = "0.6.0", default-features = false, features = ["native", "fts5"] }
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }

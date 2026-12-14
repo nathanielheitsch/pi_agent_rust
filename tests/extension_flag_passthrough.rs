@@ -1,236 +1,62 @@
-//! Integration tests for extension CLI flag pass-through functionality.
-//!
-//! Tests that extension flags from the CLI are properly passed through
-//! to extensions and applied correctly.
+//! Tests that the CLI rejects unrecognized options while extension flag
+//! application remains available through its explicit library API.
 
 use serde_json::{Value, json};
-use std::collections::HashMap;
 
-use pi::cli::{ExtensionCliFlag, parse_with_extension_flags};
+use clap::Parser;
+use pi::cli::{Cli, ExtensionCliFlag};
 
-/// Test that extension CLI flags are parsed correctly from command line arguments.
 #[test]
-fn test_extension_flag_parsing_basic() {
-    let args = vec![
-        "pi".to_string(),
-        "--debug".to_string(),
-        "true".to_string(),
-        "Hello world".to_string(),
-    ];
-
-    let parsed = parse_with_extension_flags(args).expect("Should parse successfully");
-
-    // The --debug flag should be extracted as an extension flag
-    assert_eq!(parsed.extension_flags.len(), 1);
-    assert_eq!(parsed.extension_flags[0].name, "debug");
-    assert_eq!(parsed.extension_flags[0].value, Some("true".to_string()));
-
-    // The message should still be parsed correctly
-    assert_eq!(parsed.cli.message_args(), vec!["Hello world"]);
+fn unknown_options_are_rejected_before_and_after_prompt_text() {
+    for args in [
+        ["pi", "--extension-custom", "value"].as_slice(),
+        ["pi", "prompt", "--extension-custom", "value"].as_slice(),
+    ] {
+        let error = Cli::try_parse_from(args).expect_err("unknown root option must fail");
+        assert!(
+            error.to_string().contains("unexpected argument")
+                && error.to_string().contains("--extension-custom"),
+            "unexpected clap error: {error}"
+        );
+    }
 }
 
-/// Test parsing extension flags without values (boolean flags).
 #[test]
-fn test_extension_flag_parsing_boolean() {
-    let args = vec![
-        "pi".to_string(),
-        "--trace".to_string(),
-        "--dry-run".to_string(),
-        "--print".to_string(),
-        "test message".to_string(),
-    ];
-
-    let parsed = parse_with_extension_flags(args).expect("Should parse successfully");
-
-    assert_eq!(parsed.extension_flags.len(), 2);
-
-    let trace_flag = parsed
-        .extension_flags
-        .iter()
-        .find(|f| f.name == "trace")
-        .expect("Should have trace flag");
-    assert_eq!(trace_flag.value, None);
-
-    let dry_run_flag = parsed
-        .extension_flags
-        .iter()
-        .find(|f| f.name == "dry-run")
-        .expect("Should have dry-run flag");
-    assert_eq!(dry_run_flag.value, None);
-    assert!(parsed.cli.print);
-    assert_eq!(parsed.cli.message_args(), vec!["test message"]);
+fn delimiter_preserves_flag_like_prompt_arguments() {
+    let cli = Cli::try_parse_from(["pi", "prompt", "--", "--extension-custom", "value"])
+        .expect("tokens after -- are literal prompt arguments");
+    assert_eq!(
+        cli.message_args(),
+        vec!["prompt", "--extension-custom", "value"]
+    );
 }
 
-/// Test parsing extension flags with equals syntax.
 #[test]
-fn test_extension_flag_parsing_equals_syntax() {
-    let args = vec![
-        "pi".to_string(),
-        "--level=debug".to_string(),
-        "--format=json".to_string(),
-        "test".to_string(),
-    ];
-
-    let parsed = parse_with_extension_flags(args).expect("Should parse successfully");
-
-    assert_eq!(parsed.extension_flags.len(), 2);
-
-    let level_flag = parsed
-        .extension_flags
-        .iter()
-        .find(|f| f.name == "level")
-        .expect("Should have level flag");
-    assert_eq!(level_flag.value, Some("debug".to_string()));
-
-    let format_flag = parsed
-        .extension_flags
-        .iter()
-        .find(|f| f.name == "format")
-        .expect("Should have format flag");
-    assert_eq!(format_flag.value, Some("json".to_string()));
+fn native_options_after_prompt_remain_native() {
+    let cli = Cli::try_parse_from(["pi", "prompt", "--model", "gpt-4o", "--print"])
+        .expect("recognized root options remain available after prompt text");
+    assert_eq!(cli.model.as_deref(), Some("gpt-4o"));
+    assert!(cli.print);
+    assert_eq!(cli.message_args(), vec!["prompt"]);
 }
 
-/// Test that known CLI flags are not extracted as extension flags.
 #[test]
-fn test_known_flags_not_extracted() {
-    let args = vec![
-        "pi".to_string(),
-        "--model".to_string(),
-        "gpt-4".to_string(),
-        "--thinking".to_string(),
-        "high".to_string(),
-        "--custom-flag".to_string(),
-        "value".to_string(),
-        "Hello".to_string(),
-    ];
-
-    let parsed = parse_with_extension_flags(args).expect("Should parse successfully");
-
-    // Only --custom-flag should be extracted as extension flag
-    assert_eq!(parsed.extension_flags.len(), 1);
-    assert_eq!(parsed.extension_flags[0].name, "custom-flag");
-    assert_eq!(parsed.extension_flags[0].value, Some("value".to_string()));
-
-    // Known flags should be parsed normally by clap
-    assert_eq!(parsed.cli.model, Some("gpt-4".to_string()));
-    assert_eq!(parsed.cli.thinking, Some("high".to_string()));
+fn subcommand_options_are_validated_by_the_subcommand() {
+    let error = Cli::try_parse_from(["pi", "install", "--bogus", "npm:pkg"])
+        .expect_err("unknown install option must fail");
+    assert!(
+        error.to_string().contains("unexpected argument"),
+        "unexpected clap error: {error}"
+    );
 }
 
-/// Test extension flag display names.
 #[test]
-fn test_extension_flag_display_names() {
+fn extension_flag_display_names_remain_available_to_library_callers() {
     let flag = ExtensionCliFlag {
         name: "test-flag".to_string(),
         value: Some("test-value".to_string()),
     };
-
     assert_eq!(flag.display_name(), "--test-flag");
-}
-
-/// Test edge cases in extension flag parsing.
-#[test]
-fn test_extension_flag_parsing_edge_cases() {
-    // Empty value
-    let args1 = vec![
-        "pi".to_string(),
-        "--empty".to_string(),
-        String::new(),
-        "message".to_string(),
-    ];
-
-    let parsed1 = parse_with_extension_flags(args1).expect("Should parse empty value");
-    assert_eq!(parsed1.extension_flags.len(), 1);
-    assert_eq!(parsed1.extension_flags[0].value, Some(String::new()));
-
-    // Flag at end without value
-    let args2 = vec![
-        "pi".to_string(),
-        "message".to_string(),
-        "--end-flag".to_string(),
-    ];
-
-    let parsed2 = parse_with_extension_flags(args2).expect("Should parse flag at end");
-    assert_eq!(parsed2.extension_flags.len(), 1);
-    assert_eq!(parsed2.extension_flags[0].name, "end-flag");
-    assert_eq!(parsed2.extension_flags[0].value, None);
-}
-
-/// Test parsing multiple extension flags with mixed formats.
-#[test]
-fn test_extension_flag_parsing_mixed_formats() {
-    let args = vec![
-        "pi".to_string(),
-        "--flag1".to_string(),
-        "value1".to_string(),
-        "--flag2".to_string(),
-        "--flag3=value3".to_string(),
-        "--flag4".to_string(),
-        "value4".to_string(),
-        "final message".to_string(),
-    ];
-
-    let parsed = parse_with_extension_flags(args).expect("Should parse mixed formats");
-
-    assert_eq!(parsed.extension_flags.len(), 4);
-
-    let flags: HashMap<String, Option<String>> = parsed
-        .extension_flags
-        .into_iter()
-        .map(|f| (f.name, f.value))
-        .collect();
-
-    assert_eq!(flags["flag1"], Some("value1".to_string()));
-    assert_eq!(flags["flag2"], None);
-    assert_eq!(flags["flag3"], Some("value3".to_string()));
-    assert_eq!(flags["flag4"], Some("value4".to_string()));
-
-    assert_eq!(parsed.cli.message_args(), vec!["final message"]);
-}
-
-/// Test that subcommands don't interfere with extension flag parsing.
-#[test]
-fn test_extension_flags_with_subcommands() {
-    let args = vec![
-        "pi".to_string(),
-        "--global-flag".to_string(),
-        "value".to_string(),
-        "install".to_string(),
-        "package-name".to_string(),
-    ];
-
-    let parsed = parse_with_extension_flags(args);
-
-    // Should handle gracefully even with subcommands
-    // Note: This might fail parsing due to subcommand, but extension flags should still be extracted
-    if let Ok(p) = parsed {
-        // If parsing succeeds, extension flag should be extracted
-        assert!(p.extension_flags.iter().any(|f| f.name == "global-flag"));
-    } else {
-        // If parsing fails due to subcommand, that's expected
-        // The important thing is that the preprocessing works
-    }
-}
-
-/// Test that negative numbers are not treated as extension flags.
-#[test]
-fn test_negative_numbers_not_extension_flags() {
-    let args = vec![
-        "pi".to_string(),
-        "--real-flag".to_string(),
-        "value".to_string(),
-        "--".to_string(),
-        "-42".to_string(),
-        "message".to_string(),
-    ];
-
-    let parsed = parse_with_extension_flags(args).expect("Should parse with negative number");
-
-    // Only --real-flag should be an extension flag
-    assert_eq!(parsed.extension_flags.len(), 1);
-    assert_eq!(parsed.extension_flags[0].name, "real-flag");
-
-    // -42 should be part of the message
-    assert!(parsed.cli.message_args().contains(&"-42"));
 }
 
 #[cfg(test)]

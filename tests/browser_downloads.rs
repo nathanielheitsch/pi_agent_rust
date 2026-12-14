@@ -764,6 +764,16 @@ fn generated_downloads_preserve_bytes_but_never_return_payloads_or_handles() {
             Fault::Signed,
         ] {
             let (result, observed, bytes) = run(scene, fault);
+            #[cfg(not(all(unix, not(any(target_os = "espidf", target_os = "redox")))))]
+            if fault == Fault::DataEmpty {
+                let failure = result.unwrap_err().to_string();
+                assert!(failure.contains("unsupported without descriptor-confined publication"));
+                assert!(!failure.contains("PRIVATE-CANARY"));
+                assert!(bytes.is_none());
+                assert_eq!(observed.policies, ["deny", "allowAndName", "deny"]);
+                assert_eq!(observed.cancelled, ["job"]);
+                continue;
+            }
             let result = result.unwrap();
             assert!(!result.is_error);
             let text = serde_json::to_string(&result.content).unwrap();
@@ -860,6 +870,15 @@ fn oversized_data_events_fail_before_publication_without_echoing_inline_bytes() 
 fn duplicate_notifications_and_genuinely_empty_transfers_remain_valid() {
     for fault in [Fault::Duplicate, Fault::Empty] {
         let (result, observed, bytes) = run(Scene::Nested, fault);
+        #[cfg(not(all(unix, not(any(target_os = "espidf", target_os = "redox")))))]
+        if fault == Fault::Empty {
+            let failure = result.unwrap_err().to_string();
+            assert!(failure.contains("unsupported without descriptor-confined publication"));
+            assert!(bytes.is_none());
+            assert_eq!(observed.policies, ["deny", "allowAndName", "deny"]);
+            assert_eq!(observed.cancelled, ["job"]);
+            continue;
+        }
         assert!(!result.unwrap().is_error);
         assert_eq!(
             bytes.as_deref(),

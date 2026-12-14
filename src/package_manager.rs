@@ -494,6 +494,157 @@ impl PackageManager {
         Ok(global.chain(project).collect())
     }
 
+    /// Resolve installed packages and standard directories for declarative resources only.
+    ///
+    /// This startup-safe path does not enumerate extension sources, install/update packages,
+    /// reconcile trust ledgers, or emit compatibility ledgers. Stale sources are skipped; global
+    /// npm packages are diagnosed and skipped because a trusted filesystem-only npm root is not
+    /// known (and startup must not invoke `npm root -g`).
+    pub fn resolve_declarative_resources_blocking(&self) -> Result<ResolvedPaths> {
+        let roots = self.effective_roots();
+        self.resolve_declarative_resources_with_roots_blocking(&roots)
+    }
+
+    /// Root-injectable form of [`Self::resolve_declarative_resources_blocking`].
+    pub fn resolve_declarative_resources_with_roots_blocking(
+        &self,
+        roots: &ResolveRoots,
+    ) -> Result<ResolvedPaths> {
+        // Injected roots are still subject to this manager's established trust decision.
+        let roots = self.apply_project_trust(roots.clone());
+        let global = read_settings_snapshot(&roots.global_settings_path)?;
+        let project = read_project_settings_snapshot(&roots)?;
+        let mut packages = global
+            .packages
+            .iter()
+            .cloned()
+            .map(|pkg| ScopedPackage {
+                pkg,
+                scope: PackageScope::User,
+            })
+            .collect::<Vec<_>>();
+        if roots.project_settings_enabled {
+            packages.extend(project.packages.iter().cloned().map(|pkg| ScopedPackage {
+                pkg,
+                scope: PackageScope::Project,
+            }));
+        }
+        let packages = self.dedupe_packages(packages);
+        let mut accumulator = ResourceAccumulator::new();
+
+        self.collect_installed_declarative_resources(packages, &mut accumulator)?;
+        self.resolve_declarative_local_resources(&roots, &global, &project, &mut accumulator);
+        Ok(accumulator.into_resolved_paths())
+    }
+
+    fn collect_installed_declarative_resources(
+        &self,
+        packages: Vec<ScopedPackage>,
+        accumulator: &mut ResourceAccumulator,
+    ) -> Result<()> {
+        // Preserve package -> explicit local -> automatic discovery precedence. The
+        // filesystem-only project npm root is known; global npm's root is not.
+        for entry in packages {
+            let source = entry.pkg.source.trim();
+            if source.is_empty() {
+                continue;
+            }
+            let path = match parse_source(source, &self.cwd) {
+                ParsedSource::Local { path } => path,
+                ParsedSource::Npm { .. } if entry.scope == PackageScope::User => {
+                    warn!(
+                        scope = scope_label(entry.scope),
+                        source,
+                        "Skipping global npm package during startup resolution: global npm root is not available without invoking npm; a filesystem-only root policy is an open design point"
+                    );
+                    continue;
+                }
+                ParsedSource::Npm { name, .. } => self.npm_install_dir(&name, entry.scope, None)?,
+                ParsedSource::Git { host, path, .. } => {
+                    self.checked_git_install_path(&host, &path, entry.scope)?
+                }
+            };
+            if !path.is_dir() {
+                warn!(
+                    scope = scope_label(entry.scope),
+                    source,
+                    path = %path.display(),
+                    "Skipping stale or non-directory package source during startup declarative resolution"
+                );
+                continue;
+            }
+            let metadata = PathMetadata {
+                source: source.to_string(),
+                scope: entry.scope,
+                origin: ResourceOrigin::Package,
+                base_dir: Some(path.clone()),
+            };
+            let count_before = declarative_resource_count(accumulator);
+            Self::collect_package_resources_for_types(
+                &path,
+                accumulator,
+                entry.pkg.filter.as_ref(),
+                &metadata,
+                &ResourceType::declarative(),
+            )?;
+            if declarative_resource_count(accumulator) == count_before {
+                warn!(
+                    scope = scope_label(entry.scope),
+                    source,
+                    path = %path.display(),
+                    "Skipping package source with no discovered declarative resources"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_declarative_local_resources(
+        &self,
+        roots: &ResolveRoots,
+        global: &SettingsSnapshot,
+        project: &SettingsSnapshot,
+        accumulator: &mut ResourceAccumulator,
+    ) {
+        for resource_type in ResourceType::declarative() {
+            Self::resolve_local_entries(
+                global.entries_for(resource_type),
+                resource_type,
+                accumulator.target_mut(resource_type),
+                &PathMetadata {
+                    source: "local".to_string(),
+                    scope: PackageScope::User,
+                    origin: ResourceOrigin::TopLevel,
+                    base_dir: Some(roots.global_base_dir.clone()),
+                },
+                &roots.global_base_dir,
+            );
+            if roots.project_settings_enabled {
+                Self::resolve_local_entries(
+                    project.entries_for(resource_type),
+                    resource_type,
+                    accumulator.target_mut(resource_type),
+                    &PathMetadata {
+                        source: "local".to_string(),
+                        scope: PackageScope::Project,
+                        origin: ResourceOrigin::TopLevel,
+                        base_dir: Some(roots.project_base_dir.clone()),
+                    },
+                    &roots.project_base_dir,
+                );
+            }
+        }
+        self.add_auto_discovered_resources(
+            accumulator,
+            global,
+            project,
+            &roots.global_base_dir,
+            &roots.project_base_dir,
+            roots.project_settings_enabled,
+            &ResourceType::declarative(),
+        );
+    }
+
     /// Best-effort synchronous package resource resolution for startup/config fast paths.
     ///
     /// Returns `Ok(Some(...))` when all package resources can be resolved from local state
@@ -785,6 +936,7 @@ impl PackageManager {
                 &roots.global_base_dir,
                 &roots.project_base_dir,
                 roots.project_settings_enabled,
+                &ResourceType::all(),
             );
 
             let resolved = accumulator.clone().into_resolved_paths();
@@ -1807,6 +1959,10 @@ impl ResourceType {
         [Self::Extensions, Self::Skills, Self::Prompts, Self::Themes]
     }
 
+    const fn declarative() -> [Self; 3] {
+        [Self::Skills, Self::Prompts, Self::Themes]
+    }
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::Extensions => "extensions",
@@ -1857,6 +2013,12 @@ impl ResourceAccumulator {
             themes: self.themes.items,
         }
     }
+}
+
+const fn declarative_resource_count(accumulator: &ResourceAccumulator) -> usize {
+    accumulator.skills.items.len()
+        + accumulator.prompts.items.len()
+        + accumulator.themes.items.len()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -2084,6 +2246,7 @@ impl PackageManager {
         global_base_dir: &Path,
         project_base_dir: &Path,
         project_settings_enabled: bool,
+        resource_types: &[ResourceType],
     ) {
         let user_metadata = PathMetadata {
             source: "auto".to_string(),
@@ -2101,7 +2264,7 @@ impl PackageManager {
         let user_dirs = AutoDirs::new(global_base_dir);
         let project_dirs = AutoDirs::new(project_base_dir);
 
-        for resource_type in ResourceType::all() {
+        for resource_type in resource_types.iter().copied() {
             let target = accumulator.target_mut(resource_type);
             let (user_paths, user_overrides) = match resource_type {
                 ResourceType::Extensions => (
@@ -2160,8 +2323,24 @@ impl PackageManager {
         filter: Option<&PackageFilter>,
         metadata: &PathMetadata,
     ) -> Result<bool> {
+        Self::collect_package_resources_for_types(
+            package_root,
+            accumulator,
+            filter,
+            metadata,
+            &ResourceType::all(),
+        )
+    }
+
+    fn collect_package_resources_for_types(
+        package_root: &Path,
+        accumulator: &mut ResourceAccumulator,
+        filter: Option<&PackageFilter>,
+        metadata: &PathMetadata,
+        resource_types: &[ResourceType],
+    ) -> Result<bool> {
         if let Some(filter) = filter {
-            for resource_type in ResourceType::all() {
+            for resource_type in resource_types.iter().copied() {
                 let target = accumulator.target_mut(resource_type);
                 let patterns = match resource_type {
                     ResourceType::Extensions => filter.extensions.as_ref(),
@@ -2186,7 +2365,7 @@ impl PackageManager {
         }
 
         if let Some(manifest) = read_pi_manifest(package_root)? {
-            for resource_type in ResourceType::all() {
+            for resource_type in resource_types.iter().copied() {
                 let entries = manifest.entries_for(resource_type);
                 Self::add_manifest_entries(
                     entries.as_deref(),
@@ -2200,7 +2379,7 @@ impl PackageManager {
         }
 
         let mut has_any_dir = false;
-        for resource_type in ResourceType::all() {
+        for resource_type in resource_types.iter().copied() {
             let dir = package_root.join(resource_type.as_str());
             if dir.exists() {
                 let files = collect_resource_files(&dir, resource_type);
@@ -4883,6 +5062,191 @@ mod tests {
         );
         assert!(host_bucket.exists(), "host bucket should be preserved");
         assert!(repo_dir.exists(), "nested repo should be preserved");
+    }
+
+    struct DeclarativeResolverFixture {
+        _temp: tempfile::TempDir,
+        cwd: PathBuf,
+        package: PathBuf,
+        roots: ResolveRoots,
+    }
+
+    fn declarative_resolver_fixture() -> DeclarativeResolverFixture {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cwd = temp.path().join("project");
+        let global_base = temp.path().join("global");
+        let project_base = cwd.join(".pi");
+        let package = temp.path().join("installed-package");
+        let global_package = temp.path().join("global-installed-package");
+        for path in [
+            package.join("extensions"),
+            package.join("skills/project"),
+            package.join("prompts"),
+            package.join("themes"),
+            global_package.join("skills/global"),
+            global_base.join("extensions"),
+            global_base.join("skills"),
+            project_base.join("extensions"),
+            project_base.join("skills"),
+        ] {
+            fs::create_dir_all(path).expect("create fixture directory");
+        }
+        fs::write(package.join("extensions/exec.native.json"), "{}").expect("extension");
+        fs::write(global_base.join("extensions/global.ts"), "export {}; ").expect("extension");
+        fs::write(project_base.join("extensions/project.ts"), "export {}; ").expect("extension");
+        let stale_extension = temp.path().join("legacy-extension.ts");
+        fs::write(&stale_extension, "export {}; ").expect("stale extension source");
+        for path in [
+            global_package.join("skills/global/SKILL.md"),
+            package.join("skills/project/SKILL.md"),
+            package.join("prompts/global.md"),
+            package.join("prompts/project.md"),
+            package.join("themes/global.json"),
+            package.join("themes/project.json"),
+            global_base.join("skills/global.md"),
+            project_base.join("skills/project.md"),
+        ] {
+            fs::write(path, "declarative").expect("write declarative fixture");
+        }
+
+        let global_settings = temp.path().join("global-settings.json");
+        let project_settings = project_base.join("settings.json");
+        fs::write(
+            &global_settings,
+            serde_json::to_vec(&json!({"packages": [
+                {"source": global_package, "skills": ["skills/global/SKILL.md"]},
+                stale_extension.to_string_lossy(),
+                "./missing-plugin-package"
+            ]}))
+            .expect("serialize global settings"),
+        )
+        .expect("write global settings");
+        fs::write(
+            &project_settings,
+            serde_json::to_vec(&json!({"packages": [{
+                "source": package, "skills": ["skills/project/SKILL.md"],
+                "prompts": ["prompts/project.md"], "themes": ["themes/project.json"]
+            }]}))
+            .expect("serialize project settings"),
+        )
+        .expect("write project settings");
+        let roots = ResolveRoots {
+            global_settings_path: global_settings,
+            project_settings_path: project_settings,
+            global_base_dir: global_base,
+            project_base_dir: project_base,
+            project_settings_enabled: true,
+        };
+        DeclarativeResolverFixture {
+            _temp: temp,
+            cwd,
+            package,
+            roots,
+        }
+    }
+
+    #[test]
+    fn declarative_resolver_skips_extensions_and_preserves_scoped_package_filters() {
+        let DeclarativeResolverFixture {
+            _temp,
+            cwd,
+            package,
+            roots,
+        } = declarative_resolver_fixture();
+        let resolved = PackageManager::new(cwd.clone())
+            .resolve_declarative_resources_with_roots_blocking(&roots)
+            .expect("declarative resolution");
+
+        assert!(
+            resolved.extensions.is_empty(),
+            "extension directories and package extension filters are not inspected"
+        );
+        assert!(
+            resolved
+                .skills
+                .iter()
+                .any(|entry| entry.path.ends_with("skills/project/SKILL.md"))
+        );
+        assert!(
+            resolved
+                .skills
+                .iter()
+                .any(|entry| entry.path.ends_with("skills/global/SKILL.md"))
+        );
+        assert!(
+            resolved
+                .prompts
+                .iter()
+                .any(|entry| entry.path.ends_with("prompts/project.md"))
+        );
+        assert!(
+            resolved
+                .themes
+                .iter()
+                .any(|entry| entry.path.ends_with("themes/project.json"))
+        );
+        assert!(
+            resolved
+                .skills
+                .iter()
+                .any(|entry| entry.path.ends_with("skills/project.md")),
+            "top-level declarative discovery remains enabled"
+        );
+        assert!(
+            resolved
+                .skills
+                .iter()
+                .filter(|entry| entry.path.starts_with(&package))
+                .all(|entry| entry.metadata.scope == PackageScope::Project)
+        );
+        let untrusted = PackageManager::new(cwd)
+            .with_project_trust(false)
+            .resolve_declarative_resources_with_roots_blocking(&roots)
+            .expect("untrusted declarative resolution");
+        assert!(
+            untrusted
+                .skills
+                .iter()
+                .any(|entry| entry.path.ends_with("skills/global/SKILL.md"))
+        );
+        assert!(
+            !untrusted
+                .skills
+                .iter()
+                .any(|entry| entry.path.ends_with("skills/project/SKILL.md"))
+        );
+        assert!(
+            !untrusted
+                .skills
+                .iter()
+                .any(|entry| entry.path.ends_with("skills/project.md"))
+        );
+    }
+
+    #[test]
+    fn declarative_resolver_reports_missing_local_package_without_fallback() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cwd = temp.path().to_path_buf();
+        let settings = temp.path().join("settings.json");
+        fs::write(
+            &settings,
+            serde_json::to_vec(&json!({"packages": ["./missing-package"]}))
+                .expect("serialize settings"),
+        )
+        .expect("write settings");
+        let roots = ResolveRoots {
+            global_settings_path: settings,
+            project_settings_path: temp.path().join("project-settings.json"),
+            global_base_dir: temp.path().join("global"),
+            project_base_dir: temp.path().join("project"),
+            project_settings_enabled: false,
+        };
+        let resolved = PackageManager::new(cwd)
+            .resolve_declarative_resources_with_roots_blocking(&roots)
+            .expect("missing package is inert");
+        assert!(resolved.skills.is_empty());
+        assert!(resolved.prompts.is_empty());
+        assert!(resolved.themes.is_empty());
     }
 
     #[test]

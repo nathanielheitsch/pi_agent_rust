@@ -263,7 +263,7 @@ fn typed_preparation_refusals_preserve_state_and_cell_sequence_even_with_reset()
         .unwrap();
         for rejected in [
             "globalThis.keep = 99; const x: number = ;",
-            "globalThis.keep = 99; import { unused } from './unread.js';",
+            "globalThis.keep = 99; import unused = require('./unread.js');",
             "globalThis.keep = 99; export const answer: number = 42;",
             "globalThis.keep = 99; const origin = import.meta.url;",
         ] {
@@ -291,6 +291,54 @@ fn typed_preparation_refusals_preserve_state_and_cell_sequence_even_with_reset()
         assert!(!kept.is_error);
         assert_eq!(text(&kept).trim(), "7");
         assert_eq!(kept.details.as_ref().unwrap()["cell"], 2);
+    });
+}
+
+#[test]
+fn typed_script_static_import_link_failure_is_runtime_after_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("missing-import.ts"),
+        "import { absent } from './unread.js'; globalThis.keep = 99;",
+    )
+    .unwrap();
+    let tool = EvalTool::new(dir.path());
+    run(async {
+        tool.execute(
+            "seed",
+            json!({"kernel":"js", "code":"globalThis.keep = 7"}),
+            None,
+        )
+        .await
+        .unwrap();
+        let failed = tool
+            .execute(
+                "missing-import",
+                json!({"kernel":"js", "code":"%load missing-import.ts", "reset":true}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(failed.is_error, "{}", text(&failed));
+        assert!(
+            text(&failed).contains("EVAL_MODULE_PATH"),
+            "{}",
+            text(&failed)
+        );
+        assert!(
+            text(&failed).contains("EVAL_STATE_RESET"),
+            "{}",
+            text(&failed)
+        );
+        assert_eq!(failed.details.as_ref().unwrap()["reset"], true);
+        assert_eq!(failed.details.as_ref().unwrap()["cell"], 1);
+        let next = tool
+            .execute("next", json!({"kernel":"js", "code":"typeof keep"}), None)
+            .await
+            .unwrap();
+        assert!(!next.is_error, "{}", text(&next));
+        assert_eq!(text(&next).trim(), "\"undefined\"");
+        assert_eq!(next.details.as_ref().unwrap()["cell"], 2);
     });
 }
 

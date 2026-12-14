@@ -161,11 +161,12 @@ fn ensure_regular_sqlite_artifact_if_present(path: &Path) -> Result<bool> {
 fn open_sqlite_connection_read_only(path: &Path) -> Result<SqliteConnection> {
     ensure_regular_sqlite_artifact_if_present(path)?;
     crate::session::ensure_session_file_readable(path).map_err(|err| Error::Io(Box::new(err)))?;
-    let all_sidecars_exist = ensure_preexisting_sqlite_sidecar_access(path, false)?;
     // Validates the database header bytes even though fsqlite reads through
     // both WAL and rollback-journal databases.
-    let _uses_wal = sqlite_database_uses_wal(path)?;
-    if !all_sidecars_exist {
+    let uses_wal = sqlite_database_uses_wal(path)?;
+    let all_required_sidecars_exist =
+        ensure_preexisting_sqlite_sidecar_access(path, false, uses_wal)?;
+    if !all_required_sidecars_exist {
         // fsqlite creates any missing namespace/WAL sidecars even for a
         // read-only open, which requires a writable parent directory.
         // Existing sidecars only need to be openable in place.
@@ -211,7 +212,7 @@ fn open_sqlite_connection_read_write(path: &Path) -> Result<SqliteConnection> {
         crate::session::ensure_session_file_read_write(path)
             .map_err(|err| Error::Io(Box::new(err)))?;
     }
-    ensure_preexisting_sqlite_sidecar_access(path, true)?;
+    ensure_preexisting_sqlite_sidecar_access(path, true, true)?;
     map_sqlite_result(SqliteConnection::open_read_write(path))
 }
 
@@ -311,15 +312,23 @@ fn append_sidecar_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(sidecar)
 }
 
-fn ensure_preexisting_sqlite_sidecar_access(path: &Path, writable: bool) -> Result<bool> {
-    let mut missing_runtime_sidecars = false;
+fn ensure_preexisting_sqlite_sidecar_access(
+    path: &Path,
+    writable: bool,
+    uses_wal: bool,
+) -> Result<bool> {
+    let mut missing_required_sidecars = false;
     for suffix in SQLITE_SIDECAR_SUFFIXES {
         let sidecar = append_sidecar_suffix(path, suffix);
         if !ensure_regular_sqlite_artifact_if_present(&sidecar)? {
-            // A rollback journal only exists transiently during recovery; its
-            // absence never forces sidecar creation on open.
-            if suffix != "-journal" {
-                missing_runtime_sidecars = true;
+            // Only known WAL/checkpoint artifacts are irrelevant to a database
+            // whose verified header selects rollback-journal mode.
+            let wal_artifact = matches!(suffix, "-wal" | "-shm" | "-wal-cert" | "-wal-cert-head");
+            let optional_without_wal = !uses_wal && wal_artifact;
+            if suffix != "-journal" && !optional_without_wal {
+                // Fail closed for unknown future suffixes; only known WAL-only
+                // artifacts are optional in a verified rollback-journal DB.
+                missing_required_sidecars = true;
             }
             continue;
         }
@@ -336,7 +345,7 @@ fn ensure_preexisting_sqlite_sidecar_access(path: &Path, writable: bool) -> Resu
         };
         access.map_err(|err| Error::Io(Box::new(err)))?;
     }
-    Ok(!missing_runtime_sidecars)
+    Ok(!missing_required_sidecars)
 }
 
 #[cfg(unix)]
@@ -730,6 +739,28 @@ mod tests {
         })
     }
 
+    fn keep_committed_wal(path: &Path, wal_cwd: &str) -> Result<()> {
+        run_on_sqlite_thread(|| {
+            let conn = map_sqlite_result(SqliteConnection::open_read_write(path))?;
+            let mut header = read_stored_header(&conn)?
+                .ok_or_else(|| Error::session("SQLite fixture is missing its header"))?;
+            header.cwd = wal_cwd.to_string();
+            let header_json = serde_json::to_string(&header)?;
+
+            map_sqlite_result(conn.execute_raw("BEGIN IMMEDIATE"))?;
+            let updated = map_sqlite_result(conn.execute_sync(
+                "UPDATE pi_session_header SET json = ?1 WHERE id = ?2",
+                &[SqliteValue::from(header_json), SqliteValue::from(header.id)],
+            ))?;
+            assert_eq!(updated, 1, "WAL transaction must update one session header");
+            map_sqlite_result(conn.execute_raw("COMMIT"))?;
+            map_sqlite_result(futures::executor::block_on(
+                conn.conn.close_without_checkpoint(),
+            ))?;
+            Ok(())
+        })
+    }
+
     #[cfg(unix)]
     struct UnixModeGuard {
         path: PathBuf,
@@ -740,7 +771,6 @@ mod tests {
     impl UnixModeGuard {
         fn apply(path: &Path, mode: u32) -> Self {
             use std::os::unix::fs::PermissionsExt as _;
-
             let original = std::fs::metadata(path)
                 .expect("permission fixture metadata")
                 .permissions();
@@ -1765,6 +1795,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn readonly_open_accepts_readable_existing_wal_and_shm() {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("readonly-shm.sqlite");
         let header = SessionHeader {
@@ -1775,22 +1806,71 @@ mod tests {
             save_session(&path, &header, &[message_entry()], true).await
         })
         .expect("seed sqlite session");
+        let snapshot = |artifact: &Path| {
+            let bytes = std::fs::read(artifact).expect("snapshot SQLite artifact bytes");
+            let metadata = std::fs::metadata(artifact).expect("snapshot SQLite artifact metadata");
+            let modified = metadata.modified().expect("SQLite artifact modified time");
+            (bytes, metadata.len(), modified)
+        };
+        let database_before_wal_setup = snapshot(&path);
 
-        // fsqlite's WAL and SHM sidecars persist after a checkpointing close,
-        // so the seeded session already has both on disk.
+        let expected_wal_cwd = dir
+            .path()
+            .join("wal-only-committed-header")
+            .display()
+            .to_string();
+        keep_committed_wal(&path, &expected_wal_cwd)
+            .expect("retain a committed header update in WAL");
+        assert_eq!(
+            snapshot(&path),
+            database_before_wal_setup,
+            "retained-WAL setup must not checkpoint the committed header into the database"
+        );
+        // A committed native transaction and close_without_checkpoint retain the
+        // real WAL and SHM sidecars needed by this readonly-open fixture.
         let wal_path = append_sidecar_suffix(&path, "-wal");
-        let shm_path = append_sidecar_suffix(&path, "-shm");
         assert!(wal_path.exists(), "WAL sidecar must persist after close");
+        let shm_path = append_sidecar_suffix(&path, "-shm");
         assert!(shm_path.exists(), "SHM sidecar must persist after close");
+
         let mut wal_mode_guard = UnixModeGuard::apply(&wal_path, 0o400);
         let mut shm_mode_guard = UnixModeGuard::apply(&shm_path, 0o400);
+        for sidecar in [&wal_path, &shm_path] {
+            let mode = std::fs::metadata(sidecar)
+                .expect("read-only sidecar metadata")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o222,
+                0,
+                "sidecar must not be writable: {}",
+                sidecar.display()
+            );
+        }
+
+        let before_database = snapshot(&path);
+        let before_wal = snapshot(&wal_path);
+        let before_shm = snapshot(&shm_path);
         let result = futures::executor::block_on(async { load_session(&path).await });
+        let after_database = snapshot(&path);
+        let after_wal = snapshot(&wal_path);
+        let after_shm = snapshot(&shm_path);
+        // Restore modes before asserting on the load result; Drop also restores
+        // them if loading or snapshotting panics.
         wal_mode_guard.restore();
         shm_mode_guard.restore();
+
+        assert_eq!(
+            after_database, before_database,
+            "read-only load mutated database"
+        );
+        assert_eq!(after_wal, before_wal, "read-only load mutated WAL");
+        assert_eq!(after_shm, before_shm, "read-only load mutated SHM");
 
         let (loaded_header, loaded_entries) =
             result.expect("readable existing WAL and SHM must support a read-only open");
         assert_eq!(loaded_header.id, header.id);
+        assert_eq!(loaded_header.cwd, expected_wal_cwd);
         assert_eq!(loaded_entries.len(), 1);
     }
 
@@ -1808,23 +1888,40 @@ mod tests {
                 save_session(&path, &header, &[message_entry()], true).await
             })
             .expect("seed sqlite session");
-            // fsqlite persists its full sidecar family after close; removing
-            // one simulates a database copied without every sidecar, which
-            // forces the read-only open to recreate it in the parent.
+            let wal_cwd = dir
+                .path()
+                .join("wal-only-negative-fixture")
+                .display()
+                .to_string();
+            keep_committed_wal(&path, &wal_cwd).expect("retain a committed WAL transaction");
+            // Retain committed WAL state before removing one real sidecar to
+            // exercise the missing-required-sidecar permission guard.
             let missing_path = append_sidecar_suffix(&path, missing_suffix);
             assert!(
                 missing_path.exists(),
                 "seeded session must have the {missing_suffix} sidecar"
             );
             std::fs::remove_file(&missing_path).expect("remove sidecar fixture");
+            let snapshot_database = || {
+                let bytes = std::fs::read(&path).expect("snapshot SQLite database bytes");
+                let metadata = std::fs::metadata(&path).expect("snapshot SQLite database metadata");
+                let modified = metadata.modified().expect("SQLite database modified time");
+                (bytes, metadata.len(), modified)
+            };
+            let database_before_denied_open = snapshot_database();
 
             let mut mode_guard = UnixModeGuard::apply(dir.path(), 0o577);
             let result = futures::executor::block_on(async { load_session(&path).await });
+            let database_after_denied_open = snapshot_database();
             mode_guard.restore();
 
             let error =
                 result.expect_err("an absent runtime sidecar requires a writable parent directory");
             assert_permission_denied(&error);
+            assert_eq!(
+                database_after_denied_open, database_before_denied_open,
+                "denied readonly open mutated the SQLite database"
+            );
             assert!(path.exists(), "denied open must preserve the database");
         }
     }

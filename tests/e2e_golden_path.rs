@@ -8,6 +8,7 @@
 mod common;
 
 use common::TestHarness;
+use pi::extensions::{ExtensionPolicyMode, PolicyProfile};
 use serde_json::json;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -183,6 +184,64 @@ impl GoldenPathHarness {
     }
 }
 
+fn assert_doctor_usage_rejection(harness: &GoldenPathHarness, args: &[&str], diagnostic: &str) {
+    assert_doctor_rejection(harness, args, diagnostic, true);
+}
+
+fn assert_doctor_value_parser_rejection(
+    harness: &GoldenPathHarness,
+    args: &[&str],
+    diagnostic: &str,
+) {
+    assert_doctor_rejection(harness, args, diagnostic, false);
+}
+
+fn assert_doctor_rejection(
+    harness: &GoldenPathHarness,
+    args: &[&str],
+    diagnostic: &str,
+    require_usage: bool,
+) {
+    let result = harness.run(args);
+    assert_eq!(
+        result.exit_code, 2,
+        "expected usage rejection: {}",
+        result.stderr
+    );
+    assert!(
+        result.stdout.is_empty(),
+        "usage rejection must not print a report: {:?}",
+        result.stdout
+    );
+    if require_usage {
+        assert!(
+            result.stderr.contains("Usage:"),
+            "usage must be shown: {:?}",
+            result.stderr
+        );
+    }
+    assert!(
+        result.stderr.contains(diagnostic),
+        "usage diagnostic must identify {diagnostic:?}: {:?}",
+        result.stderr
+    );
+}
+
+fn run_library_extension_preflight(
+    harness: &GoldenPathHarness,
+    extension_path: &str,
+    policy_override: Option<&str>,
+) -> pi::doctor::DoctorReport {
+    let options = pi::doctor::DoctorOptions {
+        cwd: harness.harness.temp_dir(),
+        extension_path: Some(extension_path),
+        policy_override,
+        fix: false,
+        only: None,
+    };
+    pi::doctor::run_doctor(&options).expect("extension preflight report")
+}
+
 // ============================================================================
 // Phase 1: Install — first thing a user does
 // ============================================================================
@@ -225,359 +284,242 @@ fn golden_path_config_command_works() {
 }
 
 #[test]
-fn golden_path_explain_extension_policy_default() {
-    let h = GoldenPathHarness::new("golden_path_explain_policy");
-    let r = h.run(&["--explain-extension-policy"]);
-    assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
-    // Should show policy details.
-    assert!(
-        r.stdout.contains("mode") || r.stdout.contains("policy") || r.stdout.contains("Mode"),
-        "explain output should describe policy: {:?}",
-        r.stdout
-    );
+fn golden_path_sdk_extension_policy_default_profile_is_inspectable() {
+    let explanation = PolicyProfile::Permissive
+        .to_policy()
+        .explain_effective_policy(None);
+    assert_eq!(explanation.mode, ExtensionPolicyMode::Permissive);
+    assert!(explanation.dangerous_allowed.contains(&"exec".to_string()));
+    assert!(explanation.dangerous_allowed.contains(&"env".to_string()));
 }
 
 #[test]
-fn golden_path_explain_extension_policy_with_override() {
-    let h = GoldenPathHarness::new("golden_path_explain_policy_override");
-    let r = h.run(&["--explain-extension-policy", "--extension-policy", "safe"]);
-    assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
-    let lower = r.stdout.to_lowercase();
-    assert!(
-        lower.contains("safe") || lower.contains("strict"),
-        "should mention safe/strict profile: {:?}",
-        r.stdout
-    );
+fn golden_path_sdk_extension_policy_safe_profile_is_inspectable() {
+    let explanation = PolicyProfile::Safe
+        .to_policy()
+        .explain_effective_policy(None);
+    assert_eq!(explanation.mode, ExtensionPolicyMode::Strict);
+    assert!(explanation.dangerous_denied.contains(&"exec".to_string()));
+    assert!(explanation.dangerous_denied.contains(&"env".to_string()));
 }
 
-// ============================================================================
-// Phase 3: Run — user creates and checks an extension
-// ============================================================================
-
 #[test]
-fn golden_path_doctor_clean_extension_passes() {
-    let h = GoldenPathHarness::new("golden_path_doctor_clean");
-    let ext_dir = h.write_extension(
+fn golden_path_library_doctor_preserves_extension_preflight_scenarios() {
+    use pi::doctor::{CheckCategory, Severity};
+
+    let h = GoldenPathHarness::new("golden_path_library_doctor_preflight");
+
+    let clean_dir = h.write_extension(
         "hello-ext",
-        r#"
-import path from "node:path";
+        r#"import path from "node:path";
 export default function(pi) {
     pi.tool({ name: "hello", description: "Say hello" });
-}
-"#,
+}"#,
     );
-    let r = h.run(&["doctor", ext_dir.to_str().unwrap()]);
-    assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+    let clean = run_library_extension_preflight(&h, clean_dir.to_str().unwrap(), None);
+    assert_eq!(clean.overall, Severity::Pass);
     assert!(
-        r.stdout.contains("PASS"),
-        "clean extension should pass: {:?}",
-        r.stdout
+        clean
+            .findings
+            .iter()
+            .all(|finding| finding.category == CheckCategory::Extensions)
     );
-}
 
-#[test]
-fn golden_path_doctor_json_format() {
-    let h = GoldenPathHarness::new("golden_path_doctor_json");
-    let ext_dir = h.write_extension(
-        "json-ext",
-        r#"export default function(pi) { pi.tool({ name: "t" }); }"#,
-    );
-    let r = h.run(&["doctor", ext_dir.to_str().unwrap(), "--format", "json"]);
-    assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
-    let parsed: serde_json::Value = serde_json::from_str(&r.stdout).expect("should be valid JSON");
-    assert_eq!(parsed["overall"], "pass", "should be pass: {}", r.stdout);
-    assert!(
-        parsed["findings"].is_array(),
-        "findings should be an array: {}",
-        r.stdout
-    );
-    assert!(
-        parsed["summary"].is_object(),
-        "summary should be an object: {}",
-        r.stdout
-    );
-}
-
-#[test]
-fn golden_path_doctor_markdown_format() {
-    let h = GoldenPathHarness::new("golden_path_doctor_md");
-    let ext_dir = h.write_extension(
-        "md-ext",
-        r#"export default function(pi) { pi.tool({ name: "t" }); }"#,
-    );
-    let r = h.run(&["doctor", ext_dir.to_str().unwrap(), "--format", "markdown"]);
-    assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
-    assert!(
-        r.stdout.contains("# Pi Doctor Report"),
-        "markdown should contain Pi Doctor Report header: {:?}",
-        r.stdout
-    );
-    assert!(
-        r.stdout.contains("**Overall"),
-        "markdown should contain Overall line: {:?}",
-        r.stdout
-    );
-}
-
-#[test]
-fn golden_path_doctor_warns_on_partial_module() {
-    let h = GoldenPathHarness::new("golden_path_doctor_partial");
-    let ext_dir = h.write_extension(
+    let partial_dir = h.write_extension(
         "crypto-ext",
-        r#"
-import crypto from "node:crypto";
-export default function(pi) {
-    pi.tool({ name: "hash", description: "Hash stuff" });
-}
-"#,
+        r#"import crypto from "node:crypto";
+export default function(pi) { pi.tool({ name: "hash" }); }"#,
     );
-    let r = h.run(&["doctor", ext_dir.to_str().unwrap()]);
-    assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
-    // crypto is partial — should appear as finding or info.
-    // The key is the doctor runs successfully without crashing.
-    h.harness
-        .log()
-        .info("result", format!("stdout: {}", r.stdout));
-}
+    let partial = run_library_extension_preflight(&h, partial_dir.to_str().unwrap(), None);
+    assert!(
+        !partial.findings.is_empty(),
+        "partial built-in analysis should report findings"
+    );
+    assert!(
+        partial
+            .findings
+            .iter()
+            .all(|finding| finding.category == CheckCategory::Extensions)
+    );
 
-#[test]
-fn golden_path_doctor_fails_on_incompatible_extension() {
-    let h = GoldenPathHarness::new("golden_path_doctor_fail");
-    let ext_dir = h.write_extension(
+    let incompatible_dir = h.write_extension(
         "net-ext",
-        r#"
-import net from "node:net";
+        r#"import net from "node:net";
 import dns from "node:dns";
-const server = net.createServer();
-export default function(pi) {}
-"#,
+export default function(pi) {}"#,
     );
-    let r = h.run(&["doctor", ext_dir.to_str().unwrap()]);
-    // Doctor exits with code 1 when overall is FAIL.
+    let incompatible =
+        run_library_extension_preflight(&h, incompatible_dir.to_str().unwrap(), None);
+    assert!(matches!(
+        incompatible.overall,
+        Severity::Fail | Severity::Warn
+    ));
+    assert!(incompatible.findings.iter().any(|finding| {
+        finding.title.contains("node:net") || finding.title.contains("node:dns")
+    }));
+
+    let missing_path = h.harness.temp_dir().join("missing-extension");
+    let missing = run_library_extension_preflight(&h, missing_path.to_str().unwrap(), None);
     assert!(
-        r.exit_code == 0 || r.exit_code == 1,
-        "doctor should exit cleanly (0 or 1): exit={}, stderr: {}",
-        r.exit_code,
-        r.stderr
+        !missing.findings.is_empty(),
+        "missing extension path must be reported"
     );
     assert!(
-        r.stdout.contains("FAIL") || r.stdout.contains("WARN"),
-        "incompatible extension should fail or warn: {:?}",
-        r.stdout
+        missing
+            .findings
+            .iter()
+            .all(|finding| finding.category == CheckCategory::Extensions)
+    );
+    let missing_text = missing.render_text().to_lowercase();
+    assert!(
+        missing_text.contains("not found") || missing_text.contains("no such file"),
+        "missing path diagnostic should remain explicit: {missing_text:?}",
     );
 }
 
 #[test]
-fn golden_path_doctor_nonexistent_path_errors() {
-    let h = GoldenPathHarness::new("golden_path_doctor_nopath");
-    let r = h.run(&["doctor", "/tmp/nonexistent-ext-abc123"]);
-    assert_ne!(r.exit_code, 0, "should fail on missing path");
-    let combined = format!("{}{}", r.stdout, r.stderr);
-    assert!(
-        combined.contains("not found") || combined.contains("No such file"),
-        "should report path not found: {combined:?}",
-    );
-}
+fn golden_path_library_doctor_enforces_extension_capability_policy() {
+    use pi::doctor::{CheckCategory, Severity};
 
-// ============================================================================
-// Phase 4: Configure Policy — user tunes extension policy
-// ============================================================================
+    let h = GoldenPathHarness::new("golden_path_library_doctor_policy");
 
-#[test]
-fn golden_path_doctor_with_safe_policy() {
-    let h = GoldenPathHarness::new("golden_path_doctor_safe");
-    let ext_dir = h.write_extension(
+    let exec_dir = h.write_extension(
         "exec-ext",
-        r#"
-const { exec } = require("child_process");
-export default function(pi) {
-    pi.exec("ls");
-}
-"#,
+        r#"export default function(pi) { pi.exec("ls"); }"#,
     );
-    let r = h.run(&["doctor", ext_dir.to_str().unwrap(), "--policy", "safe"]);
-    // Doctor exits with code 1 when overall is FAIL.
+    let safe = run_library_extension_preflight(&h, exec_dir.to_str().unwrap(), Some("safe"));
+    let denied_exec = safe
+        .findings
+        .iter()
+        .find(|finding| {
+            finding
+                .title
+                .starts_with("Capability `exec` is denied by policy")
+        })
+        .expect("safe policy must report the exec capability denial");
+    assert_eq!(denied_exec.category, CheckCategory::Extensions);
+    assert_eq!(denied_exec.severity, Severity::Fail);
     assert!(
-        r.exit_code == 0 || r.exit_code == 1,
-        "doctor should exit cleanly (0 or 1): exit={}, stderr: {}",
-        r.exit_code,
-        r.stderr
+        safe.findings
+            .iter()
+            .any(|finding| finding.title.contains("incompatible"))
     );
-    let out_lower = r.stdout.to_lowercase();
+    let permissive =
+        run_library_extension_preflight(&h, exec_dir.to_str().unwrap(), Some("permissive"));
+    let allowed_exec = permissive
+        .findings
+        .iter()
+        .find(|finding| finding.title == "Extension exec-ext: compatible")
+        .expect("permissive policy must report the extension as compatible");
+    assert_eq!(allowed_exec.category, CheckCategory::Extensions);
+    assert_eq!(allowed_exec.severity, Severity::Pass);
     assert!(
-        out_lower.contains("fail") || out_lower.contains("warn"),
-        "safe policy should flag exec extension: {:?}",
-        r.stdout
+        !permissive.findings.iter().any(|finding| {
+            finding
+                .title
+                .starts_with("Capability `exec` is denied by policy")
+        }),
+        "permissive policy must not report a denied exec capability"
     );
+
+    assert_ne!(permissive.overall, Severity::Fail);
+
+    let env_dir = h.write_extension(
+        "env-ext",
+        r#"const key = process.env.API_KEY;
+export default function(pi) { pi.tool({ name: "auth" }); }"#,
+    );
+    let safe_env = run_library_extension_preflight(&h, env_dir.to_str().unwrap(), Some("safe"));
     assert!(
-        out_lower.contains("denied")
-            || out_lower.contains("error")
-            || out_lower.contains("incompatible"),
-        "should mention denial or incompatibility: {:?}",
-        r.stdout
+        safe_env.findings.iter().any(|finding| {
+            finding.category == CheckCategory::Extensions
+                && finding.severity == Severity::Fail
+                && finding
+                    .title
+                    .starts_with("Capability `env` is denied by policy")
+        }),
+        "safe policy must deny env access: {safe_env:?}"
     );
+    let permissive_env =
+        run_library_extension_preflight(&h, env_dir.to_str().unwrap(), Some("permissive"));
+    assert!(
+        permissive_env.findings.iter().any(|finding| {
+            finding.category == CheckCategory::Extensions
+                && finding.severity == Severity::Pass
+                && finding.title == "Extension env-ext: compatible"
+        }),
+        "permissive policy must allow env access: {permissive_env:?}"
+    );
+    assert!(!permissive_env.findings.iter().any(|finding| {
+        finding
+            .title
+            .starts_with("Capability `env` is denied by policy")
+    }));
 }
 
 #[test]
-fn golden_path_doctor_with_permissive_policy() {
-    let h = GoldenPathHarness::new("golden_path_doctor_permissive");
-    let ext_dir = h.write_extension(
-        "exec-ext-p",
-        r#"
-const { exec } = require("child_process");
-export default function(pi) {
-    pi.exec("ls");
-}
-"#,
+fn golden_path_library_doctor_supports_remediation_and_recheck() {
+    use pi::doctor::Severity;
+
+    let h = GoldenPathHarness::new("golden_path_library_doctor_remediation");
+
+    let remediation_dir = h.write_extension(
+        "zlib-ext",
+        r#"import zlib from "node:zlib";
+export default function(pi) {}"#,
     );
-    let r = h.run(&[
-        "doctor",
-        ext_dir.to_str().unwrap(),
-        "--policy",
-        "permissive",
-    ]);
-    assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
-    // Permissive should pass or warn, not fail on exec.
+    let remediation = run_library_extension_preflight(&h, remediation_dir.to_str().unwrap(), None);
+    let remediation_text = remediation.render_text().to_lowercase();
     assert!(
-        !r.stdout.contains("FAIL"),
-        "permissive should not fail exec: {:?}",
-        r.stdout
+        remediation_text.contains("node:zlib") && remediation_text.contains("warn"),
+        "zlib partial-support warning should remain actionable: {remediation_text:?}",
     );
-}
 
-// ============================================================================
-// Phase 5: Recover — user fixes issues and retries
-// ============================================================================
-
-#[test]
-fn golden_path_fix_extension_then_recheck() {
-    let h = GoldenPathHarness::new("golden_path_fix_recheck");
-
-    // Step 1: Create extension with incompatible import.
-    let ext_dir = h.write_extension(
+    let fix_dir = h.write_extension(
         "fixable-ext",
-        r#"
-import net from "node:net";
-export default function(pi) {
-    pi.tool({ name: "connect" });
-}
-"#,
+        r#"import net from "node:net";
+export default function(pi) { pi.tool({ name: "connect" }); }"#,
     );
-    let r1 = h.run(&["doctor", ext_dir.to_str().unwrap()]);
-    // Doctor exits with code 1 when overall is FAIL.
-    assert!(
-        r1.exit_code == 0 || r1.exit_code == 1,
-        "doctor should exit cleanly (0 or 1): exit={}, stderr: {}",
-        r1.exit_code,
-        r1.stderr
-    );
-    h.harness
-        .log()
-        .info("step1", format!("Before fix: {}", r1.stdout));
-    let had_issues = r1.stdout.contains("FAIL") || r1.stdout.contains("WARN");
-    assert!(had_issues, "should have issues before fix");
-
-    // Step 2: User fixes the extension (removes net import).
-    let fixed_source = r#"
-import path from "node:path";
-export default function(pi) {
-    pi.tool({ name: "connect", description: "Uses fetch instead" });
-}
-"#;
+    let before = run_library_extension_preflight(&h, fix_dir.to_str().unwrap(), None);
+    assert!(matches!(before.overall, Severity::Fail | Severity::Warn));
     fs::write(
-        ext_dir.join("extensions").join("fixable-ext.js"),
-        fixed_source,
+        fix_dir.join("extensions").join("fixable-ext.js"),
+        r#"import path from "node:path";
+export default function(pi) { pi.tool({ name: "connect" }); }"#,
     )
     .unwrap();
-
-    // Step 3: Re-run doctor — should pass now.
-    let r2 = h.run(&["doctor", ext_dir.to_str().unwrap()]);
-    assert_eq!(r2.exit_code, 0);
-    h.harness
-        .log()
-        .info("step2", format!("After fix: {}", r2.stdout));
-    assert!(
-        r2.stdout.contains("PASS"),
-        "fixed extension should pass: {:?}",
-        r2.stdout
-    );
-}
-
-#[test]
-fn golden_path_escalate_policy_to_resolve_denial() {
-    let h = GoldenPathHarness::new("golden_path_escalate_policy");
-
-    let ext_dir = h.write_extension(
-        "env-ext",
-        r#"
-const key = process.env.API_KEY;
-export default function(pi) {
-    pi.tool({ name: "auth" });
-}
-"#,
-    );
-
-    // Step 1: Check with safe policy — should fail or warn about env.
-    let r1 = h.run(&["doctor", ext_dir.to_str().unwrap(), "--policy", "safe"]);
-    // Doctor exits with code 1 when overall is FAIL.
-    assert!(
-        r1.exit_code == 0 || r1.exit_code == 1,
-        "doctor should exit cleanly (0 or 1): exit={}, stderr: {}",
-        r1.exit_code,
-        r1.stderr
-    );
-    h.harness.log().info("safe", format!("Safe: {}", r1.stdout));
-    let safe_has_issues = r1.stdout.contains("FAIL") || r1.stdout.contains("WARN");
-    assert!(
-        safe_has_issues,
-        "safe policy should flag env access: {:?}",
-        r1.stdout
-    );
-
-    // Step 2: Escalate to permissive — denial should be resolved.
-    let r2 = h.run(&[
-        "doctor",
-        ext_dir.to_str().unwrap(),
-        "--policy",
-        "permissive",
-    ]);
-    assert_eq!(r2.exit_code, 0);
-    h.harness
-        .log()
-        .info("permissive", format!("Permissive: {}", r2.stdout));
-    // Permissive should allow env.
-    assert!(
-        !r2.stdout.contains("denied"),
-        "permissive should not deny env: {:?}",
-        r2.stdout
-    );
-}
-
-#[test]
-fn golden_path_doctor_shows_remediation() {
-    let h = GoldenPathHarness::new("golden_path_remediation");
-    // Use node:zlib — a stub module that the path-based scanner detects
-    // and produces a warning with remediation.
-    let ext_dir = h.write_extension(
-        "zlib-ext",
-        r#"
-import zlib from "node:zlib";
-export default function(pi) {}
-"#,
-    );
-    let r = h.run(&["doctor", ext_dir.to_str().unwrap()]);
-    assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
-    // Doctor should show some guidance (remediation or suggested actions).
-    let out_lower = r.stdout.to_lowercase();
-    assert!(
-        out_lower.contains("fix") || out_lower.contains("warn") || out_lower.contains("stub"),
-        "should show remediation guidance: {:?}",
-        r.stdout
-    );
+    let after = run_library_extension_preflight(&h, fix_dir.to_str().unwrap(), None);
+    assert_eq!(after.overall, Severity::Pass, "fixed extension should pass");
 }
 
 // ============================================================================
-// Phase 6: Full journey — complete onboarding simulation
+// Phase 3: Extension preflight remains a library API, not executable CLI
+// ============================================================================
+
+#[test]
+fn golden_path_doctor_rejects_retired_extension_inputs() {
+    let h = GoldenPathHarness::new("golden_path_doctor_extension_inputs");
+    let ext_path = h.harness.temp_dir().join("external-extension");
+    let ext_path = ext_path.to_str().unwrap();
+
+    assert_doctor_usage_rejection(&h, &["doctor", ext_path], "unexpected argument");
+    assert_doctor_usage_rejection(&h, &["doctor", "--policy", "safe"], "--policy");
+    assert_doctor_value_parser_rejection(
+        &h,
+        &["doctor", "--only", "extensions"],
+        "extension preflight is not available",
+    );
+    assert_doctor_value_parser_rejection(
+        &h,
+        &["doctor", "--only", "ext"],
+        "extension preflight is not available",
+    );
+}
+
+// Direct preflight scenarios above use run_doctor and the independent tests in
+// src/doctor.rs; executable CLI behavior is checked here as usage rejection.
+// ============================================================================
+// Phase 4: Full journey — complete onboarding simulation
 // ============================================================================
 
 #[test]
@@ -599,10 +541,14 @@ fn golden_path_complete_first_time_user_journey() {
     let r = h.run(&["config"]);
     assert_eq!(r.exit_code, 0);
 
-    // Step 4: User checks the default extension policy.
-    h.harness.log().info("journey", "Step 4: understand policy");
-    let r = h.run(&["--explain-extension-policy"]);
-    assert_eq!(r.exit_code, 0);
+    // Step 4: User checks the default policy through the supported SDK API.
+    h.harness
+        .log()
+        .info("journey", "Step 4: understand policy via SDK");
+    let default_policy = PolicyProfile::Permissive
+        .to_policy()
+        .explain_effective_policy(None);
+    assert_eq!(default_policy.mode, ExtensionPolicyMode::Permissive);
 
     // Step 5: User creates a simple extension.
     h.harness.log().info("journey", "Step 5: create extension");
@@ -620,32 +566,52 @@ export default function(pi) {
 }
 "#,
     );
+    assert_doctor_usage_rejection(
+        &h,
+        &["doctor", ext_dir.to_str().unwrap()],
+        "unexpected argument",
+    );
 
-    // Step 6: User runs doctor to verify.
-    h.harness.log().info("journey", "Step 6: doctor (text)");
-    let r = h.run(&["doctor", ext_dir.to_str().unwrap()]);
-    assert_eq!(r.exit_code, 0);
+    // Step 6: User runs native doctor checks; extension verification remains an SDK/library API.
+    h.harness
+        .log()
+        .info("journey", "Step 6: native doctor (text)");
+    let r = h.run(&["doctor", "--only", "dirs", "--fix"]);
+    assert_eq!(
+        r.exit_code, 0,
+        "native directory check should pass: {}",
+        r.stderr
+    );
     assert!(
         r.stdout.contains("PASS"),
-        "first extension should pass: {:?}",
+        "native doctor should report PASS: {:?}",
         r.stdout
     );
 
-    // Step 7: User also checks JSON output for automation.
-    h.harness.log().info("journey", "Step 7: doctor (json)");
-    let r = h.run(&["doctor", ext_dir.to_str().unwrap(), "--format", "json"]);
-    assert_eq!(r.exit_code, 0);
+    // Step 7: The same native health surface supports JSON automation.
+    h.harness
+        .log()
+        .info("journey", "Step 7: native doctor (json)");
+    let r = h.run(&["doctor", "--only", "dirs", "--format", "json"]);
+    assert_eq!(
+        r.exit_code, 0,
+        "native JSON doctor should pass: {}",
+        r.stderr
+    );
     let parsed: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
     assert_eq!(parsed["overall"], "pass");
     assert!(
         parsed["findings"].is_array(),
         "findings should be present in JSON output"
     );
-
-    // Step 8: User tries the safe policy to understand constraints.
-    h.harness.log().info("journey", "Step 8: check safe policy");
-    let r = h.run(&["--explain-extension-policy", "--extension-policy", "safe"]);
-    assert_eq!(r.exit_code, 0);
+    // Step 8: Inspect the safe profile directly instead of a retired CLI switch.
+    h.harness
+        .log()
+        .info("journey", "Step 8: check safe policy via SDK");
+    let safe_policy = PolicyProfile::Safe
+        .to_policy()
+        .explain_effective_policy(None);
+    assert_eq!(safe_policy.mode, ExtensionPolicyMode::Strict);
 
     h.harness
         .log()
@@ -672,35 +638,15 @@ export default function(pi) {
 "#,
     );
 
-    // Step 2: Doctor finds problems.
+    // Step 2: Extension paths are rejected before any preflight can run.
     h.harness
         .log()
-        .info("journey", "Step 2: doctor finds problems");
-    let r = h.run(&["doctor", ext_dir.to_str().unwrap(), "--format", "json"]);
-    // Doctor exits with code 1 when overall is FAIL.
-    assert!(
-        r.exit_code == 0 || r.exit_code == 1,
-        "doctor should exit cleanly (0 or 1): exit={}, stderr: {}",
-        r.exit_code,
-        r.stderr
+        .info("journey", "Step 2: reject extension doctor path");
+    assert_doctor_usage_rejection(
+        &h,
+        &["doctor", ext_dir.to_str().unwrap(), "--format", "json"],
+        "unexpected argument",
     );
-    let report: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
-    assert_eq!(
-        report["overall"], "fail",
-        "broken extension overall should be fail: {}",
-        r.stdout
-    );
-
-    // Step 3: Doctor shows findings.
-    let findings = report["findings"].as_array().unwrap();
-    assert!(
-        !findings.is_empty(),
-        "should have findings for broken extension"
-    );
-    h.harness.log().info_ctx("findings", "Found issues", |ctx| {
-        ctx.push(("count".into(), findings.len().to_string()));
-    });
-
     // Step 4: User fixes the extension.
     h.harness.log().info("journey", "Step 4: fix the extension");
     let fixed = r#"
@@ -714,28 +660,15 @@ export default function(pi) {
 "#;
     fs::write(ext_dir.join("extensions").join("broken-ext.js"), fixed).unwrap();
 
-    // Step 5: Re-check — should pass now.
+    // Step 5: Verify the native doctor journey still works after editing the file.
     h.harness
         .log()
-        .info("journey", "Step 5: verify fix with doctor");
-    let r = h.run(&["doctor", ext_dir.to_str().unwrap(), "--format", "json"]);
-    assert_eq!(
-        r.exit_code, 0,
-        "fixed extension should exit 0: {}",
-        r.stderr
-    );
-    let fixed_report: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
-    assert_eq!(
-        fixed_report["overall"], "pass",
-        "fixed extension should pass: {}",
-        r.stdout
-    );
-    // Summary should show only pass findings after fix.
-    assert!(
-        fixed_report["summary"]["fail"].as_u64().unwrap_or(0) == 0,
-        "fixed extension should have no failures: {}",
-        r.stdout
-    );
+        .info("journey", "Step 5: run native doctor after fix");
+    // The isolated harness starts with missing agent, sessions, and package dirs; repair them before requiring PASS.
+    let r = h.run(&["doctor", "--only", "dirs", "--fix", "--format", "json"]);
+    assert_eq!(r.exit_code, 0, "native doctor should pass: {}", r.stderr);
+    let report: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(report["overall"], "pass");
 
     h.harness.log().info("journey", "Recovery journey complete");
 }
@@ -745,7 +678,7 @@ export default function(pi) {
 // ============================================================================
 
 #[test]
-fn golden_path_empty_extension_dir_passes_doctor() {
+fn golden_path_empty_extension_dir_is_rejected_by_doctor() {
     let h = GoldenPathHarness::new("golden_path_empty_ext");
     let ext_dir = h.harness.temp_dir().join("empty-ext");
     let _ = fs::create_dir_all(&ext_dir);
@@ -755,8 +688,11 @@ fn golden_path_empty_extension_dir_passes_doctor() {
     )
     .unwrap();
 
-    let r = h.run(&["doctor", ext_dir.to_str().unwrap()]);
-    assert_eq!(r.exit_code, 0, "empty ext should not crash: {}", r.stderr);
+    assert_doctor_usage_rejection(
+        &h,
+        &["doctor", ext_dir.to_str().unwrap()],
+        "unexpected argument",
+    );
 }
 
 #[test]
@@ -770,35 +706,16 @@ fn golden_path_list_models_flag() {
 #[test]
 fn golden_path_multiple_formats_consistent() {
     let h = GoldenPathHarness::new("golden_path_formats_consistent");
-    let ext_dir = h.write_extension(
-        "format-test",
-        r#"
-import chokidar from "chokidar";
-export default function(pi) { pi.tool({ name: "watch" }); }
-"#,
-    );
+    let text_r = h.run(&["doctor", "--only", "dirs", "--fix"]);
+    let json_r = h.run(&["doctor", "--only", "dirs", "--fix", "--format", "json"]);
+    let md_r = h.run(&["doctor", "--only", "dirs", "--fix", "--format", "markdown"]);
 
-    let text_r = h.run(&["doctor", ext_dir.to_str().unwrap()]);
-    let json_r = h.run(&["doctor", ext_dir.to_str().unwrap(), "--format", "json"]);
-    let md_r = h.run(&["doctor", ext_dir.to_str().unwrap(), "--format", "markdown"]);
+    assert_eq!(text_r.exit_code, 0, "{}", text_r.stderr);
+    assert_eq!(json_r.exit_code, 0, "{}", json_r.stderr);
+    assert_eq!(md_r.exit_code, 0, "{}", md_r.stderr);
 
-    assert_eq!(text_r.exit_code, 0);
-    assert_eq!(json_r.exit_code, 0);
-    assert_eq!(md_r.exit_code, 0);
-
-    // Parse JSON overall verdict.
     let json_parsed: serde_json::Value = serde_json::from_str(&json_r.stdout).unwrap();
     let json_verdict = json_parsed["overall"].as_str().unwrap().to_uppercase();
-
-    // All formats should agree on verdict.
-    assert!(
-        text_r.stdout.contains(&json_verdict),
-        "text and JSON verdicts should agree: text={:?} json={json_verdict}",
-        text_r.stdout
-    );
-    assert!(
-        md_r.stdout.contains(&json_verdict),
-        "markdown and JSON verdicts should agree: md={:?} json={json_verdict}",
-        md_r.stdout
-    );
+    assert!(text_r.stdout.contains(&json_verdict));
+    assert!(md_r.stdout.to_uppercase().contains(&json_verdict));
 }

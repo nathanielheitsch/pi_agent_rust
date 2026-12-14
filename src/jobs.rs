@@ -301,6 +301,41 @@ impl ArtifactCleanupOutcome {
     }
 }
 
+type TailSnapshotParts = (String, usize, usize, bool);
+
+fn tail_snapshot_parts(tail: &TailBuffer) -> TailSnapshotParts {
+    (
+        tail.text(),
+        tail.total_bytes,
+        tail.line_count(),
+        tail.total_bytes > tail.buf.len(),
+    )
+}
+
+const fn unavailable_tail_snapshot() -> TailSnapshotParts {
+    (String::new(), 0, 0, true)
+}
+
+fn tail_snapshot_best_effort(
+    tail: &Mutex<TailBuffer>,
+    wait_if_contended: bool,
+    on_contended: impl FnOnce(),
+) -> TailSnapshotParts {
+    match tail.try_lock() {
+        Ok(tail) => tail_snapshot_parts(&tail),
+        Err(std::sync::TryLockError::WouldBlock) if wait_if_contended => {
+            on_contended();
+            tail.lock().map_or_else(
+                |_| unavailable_tail_snapshot(),
+                |tail| tail_snapshot_parts(&tail),
+            )
+        }
+        Err(std::sync::TryLockError::WouldBlock | std::sync::TryLockError::Poisoned(_)) => {
+            unavailable_tail_snapshot()
+        }
+    }
+}
+
 impl JobSnapshot {
     fn limit_output_tail(&mut self, max_bytes: usize) {
         if self.output_tail.len() > max_bytes {
@@ -314,18 +349,19 @@ impl JobSnapshot {
     }
 
     fn from_source_best_effort(source: &JobSnapshotSource) -> Self {
-        let (output_tail, output_bytes, output_lines, tail_truncated) = source
-            .tail
-            .try_lock()
-            .map(|tail| {
-                (
-                    tail.text(),
-                    tail.total_bytes,
-                    tail.line_count(),
-                    tail.total_bytes > tail.buf.len(),
-                )
-            })
-            .unwrap_or_else(|_| (String::new(), 0, 0, true));
+        Self::from_source_best_effort_with_tail_hook(source, || {})
+    }
+
+    fn from_source_best_effort_with_tail_hook(
+        source: &JobSnapshotSource,
+        on_contended_tail: impl FnOnce(),
+    ) -> Self {
+        // Complete terminal snapshots follow pump joins and tail sealing. Waiting
+        // for this memory-only lock avoids caching a transient reader miss; the
+        // artifact mutex below remains best-effort because it guards filesystem I/O.
+        let complete_tail = source.status.settled() && source.output_complete;
+        let (output_tail, output_bytes, output_lines, tail_truncated) =
+            tail_snapshot_best_effort(&source.tail, complete_tail, on_contended_tail);
         let (artifact_truncated, artifact_error) = source.artifact.try_lock().map_or_else(
             |_| {
                 (
@@ -5167,6 +5203,151 @@ mod tests {
             .jobs
             .remove(&id);
         let _ = take_completion_notices(TEST_SESSION_ID);
+    }
+
+    #[test]
+    fn complete_terminal_snapshot_waits_for_contended_memory_tail() {
+        let _guard = process_test_guard();
+        let root = temp_root();
+        let id = format!("job-complete-tail-{}", uuid::Uuid::new_v4().simple());
+        let entry = synthetic_entry(&id, root.join(format!("{id}.log")), 0, false);
+        {
+            let mut tail = entry.tail.lock().expect("initialize tail");
+            tail.cap = 5;
+            tail.push(b"abc\ndef\n");
+        }
+        let mut source = JobSnapshotSource::from_entry(&entry);
+        source.status = JobStatus::Exited;
+        source.exit_code = Some(0);
+        source.output_complete = true;
+
+        let tail = Arc::clone(&entry.tail);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _guard = tail.lock().expect("reader tail lock");
+            held_tx.send(()).expect("signal held tail");
+            release_rx.recv().expect("release tail reader");
+        });
+        held_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader acquired tail before snapshot");
+
+        assert_eq!(
+            tail_snapshot_best_effort(&entry.tail, false, || panic!("best-effort path hooked")),
+            (String::new(), 0, 0, true),
+            "pre-fix try-lock fallback loses this same complete-tail witness"
+        );
+        let snapshot = JobSnapshot::from_source_best_effort_with_tail_hook(&source, || {
+            release_tx.send(()).expect("release contended reader");
+        });
+        let _ = release_tx.send(());
+        reader.join().expect("reader released tail");
+
+        assert_eq!(snapshot.status, "exited");
+        assert_eq!(snapshot.output_tail, "\ndef\n");
+        assert_eq!(snapshot.output_bytes, 8);
+        assert_eq!(snapshot.output_lines, 2);
+        assert!(snapshot.tail_truncated);
+        assert_eq!(
+            snapshot.artifact_path,
+            source.artifact_path.display().to_string()
+        );
+        assert!(snapshot.output_complete);
+    }
+
+    #[test]
+    fn running_snapshot_stays_best_effort_even_if_output_is_marked_complete() {
+        let _guard = process_test_guard();
+        let root = temp_root();
+        let id = format!("job-running-tail-{}", uuid::Uuid::new_v4().simple());
+        let entry = synthetic_entry(&id, root.join(format!("{id}.log")), 0, false);
+        entry
+            .tail
+            .lock()
+            .expect("initialize tail")
+            .push(b"retained output");
+        let mut source = JobSnapshotSource::from_entry(&entry);
+        source.status = JobStatus::Running;
+        source.output_complete = true;
+
+        let tail_guard = entry.tail.lock().expect("hold running tail");
+        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+        let snapshot_thread = std::thread::spawn(move || {
+            snapshot_tx
+                .send(JobSnapshot::from_source_best_effort(&source))
+                .expect("return best-effort snapshot");
+        });
+        let received = snapshot_rx.recv_timeout(Duration::from_secs(2));
+        drop(tail_guard);
+        snapshot_thread.join().expect("snapshot thread");
+        let snapshot = received.expect("running snapshot must not wait for tail");
+
+        assert!(snapshot.output_tail.is_empty());
+        assert_eq!(snapshot.output_bytes, 0);
+        assert_eq!(snapshot.output_lines, 0);
+        assert!(snapshot.tail_truncated);
+    }
+
+    #[test]
+    fn incomplete_terminal_snapshot_stays_best_effort_when_tail_is_busy() {
+        let _guard = process_test_guard();
+        let root = temp_root();
+        let id = format!("job-incomplete-tail-{}", uuid::Uuid::new_v4().simple());
+        let entry = synthetic_entry(&id, root.join(format!("{id}.log")), 0, false);
+        entry
+            .tail
+            .lock()
+            .expect("initialize tail")
+            .push(b"retained output");
+        let mut source = JobSnapshotSource::from_entry(&entry);
+        source.status = JobStatus::Exited;
+        source.output_complete = false;
+
+        let tail_guard = entry.tail.lock().expect("hold incomplete tail");
+        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+        let snapshot_thread = std::thread::spawn(move || {
+            snapshot_tx
+                .send(JobSnapshot::from_source_best_effort(&source))
+                .expect("return best-effort snapshot");
+        });
+        let received = snapshot_rx.recv_timeout(Duration::from_secs(2));
+        drop(tail_guard);
+        snapshot_thread.join().expect("snapshot thread");
+        let snapshot = received.expect("incomplete snapshot must not wait for tail");
+
+        assert!(snapshot.output_tail.is_empty());
+        assert_eq!(snapshot.output_bytes, 0);
+        assert_eq!(snapshot.output_lines, 0);
+        assert!(snapshot.tail_truncated);
+    }
+
+    #[test]
+    fn poisoned_complete_tail_remains_unavailable() {
+        let _guard = process_test_guard();
+        let root = temp_root();
+        let id = format!("job-poisoned-tail-{}", uuid::Uuid::new_v4().simple());
+        let entry = synthetic_entry(&id, root.join(format!("{id}.log")), 0, false);
+        let tail = Arc::clone(&entry.tail);
+        let poisoned_reader = std::thread::spawn(move || {
+            let _guard = tail.lock().expect("poison tail lock");
+            panic!("intentional tail poison control");
+        });
+        assert!(poisoned_reader.join().is_err());
+
+        let mut source = JobSnapshotSource::from_entry(&entry);
+        source.status = JobStatus::Exited;
+        source.output_complete = true;
+        let snapshot = JobSnapshot::from_source_best_effort(&source);
+
+        assert!(snapshot.output_tail.is_empty());
+        assert_eq!(snapshot.output_bytes, 0);
+        assert_eq!(snapshot.output_lines, 0);
+        assert!(snapshot.tail_truncated);
+        assert_eq!(
+            snapshot.artifact_path,
+            source.artifact_path.display().to_string()
+        );
     }
 
     #[test]

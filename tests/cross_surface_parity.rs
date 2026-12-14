@@ -144,24 +144,22 @@ mod cli_combinations {
         let cli = Cli::parse_from([
             "pi",
             "--no-tools",
-            "--no-extensions",
             "--no-skills",
             "--no-prompt-templates",
             "--no-themes",
         ]);
         assert!(cli.no_tools);
-        assert!(cli.no_extensions);
         assert!(cli.no_skills);
         assert!(cli.no_prompt_templates);
         assert!(cli.no_themes);
     }
 
     #[test]
-    fn multiple_extensions_and_skills() {
-        let cli = Cli::parse_from([
-            "pi", "-e", "ext1.js", "-e", "ext2.js", "--skill", "s1.md", "--skill", "s2.md",
-        ]);
-        assert_eq!(cli.extension, vec!["ext1.js", "ext2.js"]);
+    fn retired_extension_flag_rejected_while_skills_remain_native() {
+        let error = Cli::try_parse_from(["pi", "--no-extensions", "--skill", "s1.md"])
+            .expect_err("retired extension option must be rejected");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        let cli = Cli::parse_from(["pi", "--skill", "s1.md", "--skill", "s2.md"]);
         assert_eq!(cli.skill, vec!["s1.md", "s2.md"]);
     }
 
@@ -207,10 +205,15 @@ mod cli_combinations {
     }
 
     #[test]
-    fn extension_policy_profiles() {
-        for profile in &["safe", "balanced", "permissive"] {
-            let cli = Cli::parse_from(["pi", "--extension-policy", profile]);
-            assert_eq!(cli.extension_policy.as_deref(), Some(*profile));
+    fn extension_policy_cli_flags_are_unknown() {
+        for args in [
+            vec!["pi", "--extension-policy", "balanced"],
+            vec!["pi", "--explain-extension-policy"],
+            vec!["pi", "--repair-policy", "auto-safe"],
+            vec!["pi", "--explain-repair-policy"],
+        ] {
+            let error = Cli::try_parse_from(args).expect_err("retired policy flag");
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
         }
     }
 
@@ -246,14 +249,6 @@ mod cli_combinations {
         ]);
         assert_eq!(cli.system_prompt.as_deref(), Some("Be helpful"));
         assert_eq!(cli.append_system_prompt.as_deref(), Some("Also be concise"));
-    }
-
-    #[test]
-    fn repair_policy_modes() {
-        for mode in &["off", "suggest", "auto-safe", "auto-strict"] {
-            let cli = Cli::parse_from(["pi", "--repair-policy", mode]);
-            assert_eq!(cli.repair_policy.as_deref(), Some(*mode));
-        }
     }
 }
 

@@ -1,7 +1,6 @@
 //! CLI argument parsing using Clap.
 
-use clap::error::ErrorKind;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -17,168 +16,43 @@ impl ExtensionCliFlag {
     }
 }
 
-#[derive(Debug)]
-pub struct ParsedCli {
-    pub cli: Cli,
-    pub extension_flags: Vec<ExtensionCliFlag>,
-}
+/// Parse executable argv, rejecting retired package commands before a prompt can
+/// consume them as positional text.
+pub fn parse_args(raw_args: Vec<String>) -> Result<Cli, clap::Error> {
+    const RETIRED_COMMANDS: &[&str] = &[
+        "install",
+        "search",
+        "info",
+        "update",
+        "update-index",
+        "remove",
+    ];
 
-#[derive(Debug, Clone, Copy)]
-struct LongOptionSpec {
-    takes_value: bool,
-    optional_value: bool,
-}
-
-const ROOT_SUBCOMMANDS: &[&str] = &[
-    "install",
-    "remove",
-    "update",
-    "update-index",
-    "context-preview",
-    "swarm-progress",
-    "swarm-replay-preview",
-    "validation-broker",
-    "search",
-    "info",
-    "list",
-    "config",
-    "doctor",
-    "migrate",
-    "usage",
-    "gc",
-    "review",
-    "rules",
-    "handoff",
-    "commit",
-    "worktree",
-    "completions",
-    "__complete",
-    "token",
-    "stats",
-    "profile",
-    "import",
-    "recover",
-    "grievances",
-    "self-update",
-    "web",
-    "gallery",
-];
-
-fn known_long_option(name: &str) -> Option<LongOptionSpec> {
-    let (takes_value, optional_value) = match name {
-        "version"
-        | "continue"
-        | "resume"
-        | "no-session"
-        | "no-migrations"
-        | "no-mouse-capture"
-        | "print"
-        | "rpc"
-        | "acp"
-        | "verbose"
-        | "no-tools"
-        | "no-mcp"
-        | "no-extensions"
-        | "plan-mode"
-        | "plan-yolo"
-        | "prewalk"
-        | "no-prewalk"
-        | "yolo"
-        | "auto-approve"
-        | "explain-extension-policy"
-        | "explain-repair-policy"
-        | "no-skills"
-        | "no-context-files"
-        // bd-cv653.3.12 / bd-cv653.7.12 / bd-cv653.7.12.1: the pre-parser
-        // must pass these through to clap — any top-level long missing from
-        // this match gets silently diverted to extension-flag extraction.
-        | "crash-test"
-        | "profile"
-        | "no-prompt-templates"
-        | "no-themes"
-        | "list-providers"
-        | "refresh-models"
-        | "persist-models"
-        | "trust"
-        // ftui migration flags (bd-cv653.9.1). Listed unconditionally: on
-        // non-ftui builds clap still rejects them with a proper error instead
-        // of the pre-parser silently diverting them to extension flags.
-        | "ftui"
-        | "classic"
-        | "classic-tui"
-        | "charmed"
-        | "bubbletea"
-        | "inline"
-        | "hide-cwd-in-prompt" => (false, false),
-        "provider"
-        | "model"
-        | "api-key"
-        | "models"
-        | "smol"
-        | "slow"
-        | "plan"
-        | "advisor"
-        | "prewalk-into"
-        | "approval-mode"
-        | "thinking"
-        | "system-prompt"
-        | "append-system-prompt"
-        | "session"
-        | "session-workdir"
-        | "session-dir"
-        | "add-dir"
-        | "session-durability"
-        | "mode"
-        | "tools"
-        | "extension"
-        | "mcp-config"
-        | "extension-policy"
-        | "repair-policy"
-        | "skill"
-        | "prompt-template"
-        | "theme"
-        | "theme-path"
-        | "max-tool-iterations"
-        | "max-time"
-        | "request-timeout"
-        | "export"
-        | "fetch-models" => (true, false),
-        "list-models" => (true, true),
-        _ => return None,
-    };
-    Some(LongOptionSpec {
-        takes_value,
-        optional_value,
-    })
-}
-
-fn is_known_short_flag(token: &str) -> bool {
-    if !token.starts_with('-') || token.starts_with("--") {
-        return false;
-    }
-    let body = &token[1..];
-    if body.is_empty() {
-        return false;
-    }
-    body.chars()
-        .all(|ch| matches!(ch, 'v' | 'c' | 'r' | 'p' | 'e'))
-}
-
-fn short_flag_expects_value(token: &str) -> bool {
-    if !is_known_short_flag(token) {
-        return false;
+    if let Some(command) = raw_args.get(1).map(String::as_str)
+        && RETIRED_COMMANDS.contains(&command)
+    {
+        return Err(Cli::command().error(
+            ErrorKind::InvalidSubcommand,
+            format!("unsupported command '{command}'"),
+        ));
     }
 
-    let body = &token[1..];
-    body.find('e')
-        .is_some_and(|index| index.eq(&(body.len() - 1)))
+    Cli::try_parse_from(raw_args)
 }
 
-fn is_negative_numeric_token(token: &str) -> bool {
-    if !token.starts_with('-') || token.eq("-") || token.starts_with("--") {
-        return false;
+fn reject_extension_doctor_categories(value: &str) -> Result<String, String> {
+    if value.split(',').any(|category| {
+        matches!(
+            category.trim().to_ascii_lowercase().as_str(),
+            "extensions" | "ext"
+        )
+    }) {
+        return Err(
+            "the executable `pi doctor` supports native categories only; extension preflight is not available"
+                .to_string(),
+        );
     }
-    token.parse::<i64>().is_ok() || token.parse::<f64>().is_ok_and(f64::is_finite)
+    Ok(value.to_string())
 }
 
 fn recovery_entry_id(value: &str) -> Result<String, String> {
@@ -189,147 +63,6 @@ fn recovery_entry_id(value: &str) -> Result<String, String> {
         );
     }
     Ok(value.to_string())
-}
-
-#[allow(clippy::too_many_lines)] // Argument normalization needs single-pass stateful parsing.
-fn preprocess_extension_flags(raw_args: &[String]) -> (Vec<String>, Vec<ExtensionCliFlag>) {
-    if raw_args.is_empty() {
-        return (vec!["pi".to_string()], Vec::new());
-    }
-    let mut filtered = Vec::with_capacity(raw_args.len());
-    filtered.push(raw_args[0].clone());
-    let mut extracted = Vec::new();
-    let mut expecting_value = false;
-    let mut in_subcommand = false;
-    let mut index = 1usize;
-    while index < raw_args.len() {
-        let token = &raw_args[index];
-        if token.eq("--") {
-            filtered.extend(raw_args[index..].iter().cloned());
-            break;
-        }
-        if expecting_value {
-            filtered.push(token.clone());
-            expecting_value = false;
-            index += 1;
-            continue;
-        }
-        if in_subcommand {
-            filtered.push(token.clone());
-            index += 1;
-            continue;
-        }
-        if token.starts_with("--") && token.len() > 2 {
-            let without_prefix = &token[2..];
-            let (name, has_inline_value) = without_prefix
-                .split_once('=')
-                .map_or((without_prefix, false), |(name, _)| (name, true));
-            if let Some(spec) = known_long_option(name) {
-                filtered.push(token.clone());
-                if spec.takes_value && !has_inline_value && !spec.optional_value {
-                    expecting_value = true;
-                } else if spec.takes_value && !has_inline_value && spec.optional_value {
-                    let has_value = raw_args
-                        .get(index + 1)
-                        .is_some_and(|next| !next.starts_with('-') || next.eq("-"));
-                    expecting_value = has_value;
-                }
-                index += 1;
-                continue;
-            }
-            let (name, inline_value) = without_prefix
-                .split_once('=')
-                .map_or((without_prefix, None), |(name, value)| {
-                    (name, Some(value.to_string()))
-                });
-            if name.is_empty() {
-                filtered.push(token.clone());
-                index += 1;
-                continue;
-            }
-            let mut value = inline_value;
-            if value.is_none() {
-                let next = raw_args.get(index + 1);
-                if let Some(next) = next
-                    && next.ne("--")
-                    && (!next.starts_with('-') || next.eq("-") || is_negative_numeric_token(next))
-                {
-                    value = Some(next.clone());
-                    index += 1;
-                }
-            }
-            extracted.push(ExtensionCliFlag {
-                name: name.to_string(),
-                value,
-            });
-            index += 1;
-            continue;
-        }
-        if token.eq("-e") {
-            filtered.push(token.clone());
-            expecting_value = true;
-            index += 1;
-            continue;
-        }
-        if is_known_short_flag(token) {
-            filtered.push(token.clone());
-            expecting_value = short_flag_expects_value(token);
-            index += 1;
-            continue;
-        }
-        if token.starts_with('-') {
-            filtered.push(token.clone());
-            index += 1;
-            continue;
-        }
-        if ROOT_SUBCOMMANDS.contains(&token.as_str()) {
-            in_subcommand = true;
-        }
-        filtered.push(token.clone());
-        index += 1;
-    }
-    (filtered, extracted)
-}
-
-pub fn parse_with_extension_flags(raw_args: Vec<String>) -> Result<ParsedCli, clap::Error> {
-    if raw_args.is_empty() {
-        let cli = Cli::try_parse_from(["pi"])?;
-        return Ok(ParsedCli {
-            cli,
-            extension_flags: Vec::new(),
-        });
-    }
-
-    match Cli::try_parse_from(raw_args.clone()) {
-        Ok(_) => {
-            // We do NOT return early here because `Cli` has trailing varargs for `message`.
-            // If the user provided `pi hello --unknown flag`, clap might happily parse
-            // `--unknown flag` into `message`. We must preprocess extension flags first!
-        }
-        Err(err) => {
-            if matches!(
-                err.kind(),
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            ) {
-                return Err(err);
-            }
-        }
-    }
-
-    let (filtered_args, extension_flags) = preprocess_extension_flags(&raw_args);
-    if extension_flags.is_empty() {
-        let cli = Cli::try_parse_from(raw_args)?;
-        return Ok(ParsedCli {
-            cli,
-            extension_flags: Vec::new(),
-        });
-    }
-
-    let cli = Cli::try_parse_from(filtered_args)?;
-    Ok(ParsedCli {
-        cli,
-        extension_flags,
-    })
 }
 
 /// Pi - AI coding agent CLI
@@ -463,7 +196,7 @@ pub struct Cli {
         requires = "session",
         conflicts_with_all = [
             "no_session", "export", "acp", "list_models", "list_providers",
-            "fetch_models", "explain_extension_policy", "explain_repair_policy"
+            "fetch_models"
         ]
     )]
     pub session_workdir: Option<PathBuf>,
@@ -564,11 +297,6 @@ pub struct Cli {
     )]
     pub tools: String,
 
-    // === Extensions ===
-    /// Load extension file (can use multiple times)
-    #[arg(short = 'e', long, action = clap::ArgAction::Append)]
-    pub extension: Vec<String>,
-
     /// Extra MCP server config file (can be repeated; highest precedence
     /// over .pi/mcp.json, .agents/mcp.json, ~/.pi/agent/mcp.json, and
     /// discovered foreign configs)
@@ -580,31 +308,10 @@ pub struct Cli {
     #[arg(long)]
     pub no_mcp: bool,
 
-    /// Disable extension discovery
-    #[arg(long)]
-    pub no_extensions: bool,
-
-    /// Trust this workspace: allow project-local .pi/settings.json packages
-    /// and .pi/extensions to load and execute (persisted for the current
-    /// content digest; content changes re-prompt)
+    /// Trust this workspace: allow native project settings and MCP configuration
+    /// to be used (persisted for the current trust-surface digest; changes re-prompt)
     #[arg(long)]
     pub trust: bool,
-
-    /// Extension capability policy: safe, balanced, or permissive (legacy alias: standard)
-    #[arg(long, value_name = "PROFILE")]
-    pub extension_policy: Option<String>,
-
-    /// Print the resolved extension policy with per-capability decisions and exit
-    #[arg(long)]
-    pub explain_extension_policy: bool,
-
-    /// Repair policy mode: off, suggest, auto-safe, or auto-strict
-    #[arg(long, value_name = "MODE")]
-    pub repair_policy: Option<String>,
-
-    /// Print the resolved repair policy and exit
-    #[arg(long)]
-    pub explain_repair_policy: bool,
 
     // === Skills ===
     /// Load skill file/directory (can use multiple times)
@@ -735,18 +442,43 @@ pub struct Cli {
 
     // === Positional Arguments ===
     /// Messages and @file references
-    #[arg(trailing_var_arg = true)]
     pub args: Vec<String>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Cli, Commands, ExtensionCliFlag, ROOT_SUBCOMMANDS, known_long_option,
-        parse_with_extension_flags, preprocess_extension_flags,
-    };
-    use clap::{CommandFactory, Parser, error::ErrorKind};
+    use super::{Cli, Commands};
+    use clap::{Parser, error::ErrorKind};
     use std::path::PathBuf;
+
+    #[test]
+    fn retired_leading_commands_are_rejected_but_prompt_text_is_preserved() {
+        for name in [
+            "install",
+            "search",
+            "info",
+            "update",
+            "update-index",
+            "remove",
+        ] {
+            let error = super::parse_args(vec!["pi".into(), name.into()])
+                .expect_err("retired leading command must be rejected");
+            assert_eq!(error.kind(), ErrorKind::InvalidSubcommand);
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unsupported command '{name}'"))
+            );
+        }
+
+        let prompt = super::parse_args(vec!["pi".into(), "--".into(), "install".into()])
+            .expect("word after -- remains prompt text");
+        assert_eq!(prompt.message_args(), ["install"]);
+
+        let prompt = super::parse_args(vec!["pi".into(), "-p".into(), "install".into()])
+            .expect("word after native mode option remains prompt text");
+        assert_eq!(prompt.message_args(), ["install"]);
+    }
 
     // ── 1. Basic flag parsing ────────────────────────────────────────
 
@@ -758,8 +490,6 @@ mod tests {
             "rpc",
             "--models",
             "gpt-4*,claude*",
-            "--extension",
-            "ext1",
             "--skill",
             "skill.md",
             "--prompt-template",
@@ -773,7 +503,6 @@ mod tests {
 
         assert_eq!(cli.mode.as_deref(), Some("rpc"));
         assert_eq!(cli.models.as_deref(), Some("gpt-4*,claude*"));
-        assert_eq!(cli.extension, vec!["ext1".to_string()]);
         assert_eq!(cli.skill, vec!["skill.md".to_string()]);
         assert_eq!(cli.prompt_template, vec!["prompt.md".to_string()]);
         assert_eq!(cli.theme.as_deref(), Some("dark"));
@@ -809,43 +538,31 @@ mod tests {
     }
 
     #[test]
-    fn session_workdir_is_explicit_and_survives_extension_flag_parsing() {
-        let parsed = parse_with_extension_flags(
-            [
+    fn session_workdir_is_explicit_and_rejects_unknown_options() {
+        let cli = Cli::parse_from([
+            "pi",
+            "--session",
+            "saved.jsonl",
+            "--session-workdir",
+            "../moved project",
+        ]);
+        assert_eq!(cli.session.as_deref(), Some("saved.jsonl"));
+        assert_eq!(
+            cli.session_workdir.as_deref(),
+            Some(std::path::Path::new("../moved project"))
+        );
+        assert!(Cli::try_parse_from(["pi", "--session-workdir", "/new/project"]).is_err());
+        assert!(
+            Cli::try_parse_from([
                 "pi",
                 "--session",
                 "saved.jsonl",
                 "--session-workdir",
-                "../moved project",
+                "/new/project",
                 "--custom-feature",
-                "enabled",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-        )
-        .expect("parse explicit attachment with an extension flag");
-        assert_eq!(parsed.cli.session.as_deref(), Some("saved.jsonl"));
-        assert_eq!(
-            parsed.cli.session_workdir.as_deref(),
-            Some(std::path::Path::new("../moved project"))
+            ])
+            .is_err()
         );
-        assert_eq!(parsed.extension_flags.len(), 1);
-        assert_eq!(parsed.extension_flags[0].name, "custom-feature");
-        assert!(Cli::try_parse_from(["pi", "--session-workdir", "/new/project"]).is_err());
-        for conflicting in ["--no-session", "--acp"] {
-            assert!(
-                Cli::try_parse_from([
-                    "pi",
-                    "--session",
-                    "saved.jsonl",
-                    "--session-workdir",
-                    "/new/project",
-                    conflicting,
-                ])
-                .is_err()
-            );
-        }
     }
 
     #[test]
@@ -857,10 +574,8 @@ mod tests {
     /// bd-print-session-path-persists-nothing: the exact print-mode argv, since
     /// `parse_session_path` above proves only the two-token form.
     ///
-    /// `args` is `trailing_var_arg`, so everything from the first positional on
-    /// is a message — including things that look like flags. This pins that
-    /// `--session` placed BEFORE the message still binds, and that the message
-    /// does not end up in `session`.
+    /// Positional prompts follow native options; root option parsing remains strict
+    /// even when a prompt token appears before an unknown option.
     /// `--ftui` and `--classic` pick opposite stacks, so asking for both is a
     /// mistake worth reporting rather than resolving silently. Before this,
     /// `pi --classic --ftui` ran classic and said nothing.
@@ -1028,8 +743,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_with_extension_flags_preserves_help_error() {
-        let err = parse_with_extension_flags(vec!["pi".into(), "--help".into()])
+    fn clap_preserves_help_error() {
+        let err = Cli::try_parse_from(["pi", "--help"])
             .expect_err("`--help` should stay a clap help path");
         assert!(matches!(err.kind(), clap::error::ErrorKind::DisplayHelp));
     }
@@ -1114,76 +829,35 @@ mod tests {
     // ── 4. Subcommand parsing ────────────────────────────────────────
 
     #[test]
-    fn parse_install_subcommand() -> Result<(), String> {
-        let cli = Cli::parse_from(["pi", "install", "npm:@org/pkg"]);
-        let Some(Commands::Install { source, local }) = cli.command else {
-            return Err(format!("unexpected command: {:?}", cli.command));
-        };
-        assert_eq!(source, "npm:@org/pkg");
-        assert!(!local);
-        Ok(())
+    fn install_subcommand_is_rejected_as_unsupported_usage() {
+        for args in [
+            ["pi", "install", "npm:@org/pkg"].as_slice(),
+            ["pi", "install", "--local", "./local-package"].as_slice(),
+        ] {
+            let error = super::parse_args(args.iter().map(|arg| (*arg).to_owned()).collect())
+                .expect_err("install is retired");
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+            assert!(
+                error.to_string().contains("unsupported command 'install'"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
-    fn parse_install_local_flag() -> Result<(), String> {
-        let cli = Cli::parse_from(["pi", "install", "--local", "git:https://example.com"]);
-        let Some(Commands::Install { source, local }) = cli.command else {
-            return Err(format!("unexpected command: {:?}", cli.command));
-        };
-        assert_eq!(source, "git:https://example.com");
-        assert!(local);
-        Ok(())
-    }
-
-    #[test]
-    fn parse_install_local_short_flag() -> Result<(), String> {
-        let cli = Cli::parse_from(["pi", "install", "-l", "./local-ext"]);
-        let Some(Commands::Install { local, .. }) = cli.command else {
-            return Err(format!("unexpected command: {:?}", cli.command));
-        };
-        assert!(local);
-        Ok(())
-    }
-
-    #[test]
-    fn parse_remove_subcommand() -> Result<(), String> {
-        let cli = Cli::parse_from(["pi", "remove", "npm:pkg"]);
-        let Some(Commands::Remove { source, local }) = cli.command else {
-            return Err(format!("unexpected command: {:?}", cli.command));
-        };
-        assert_eq!(source, "npm:pkg");
-        assert!(!local);
-        Ok(())
-    }
-
-    #[test]
-    fn parse_remove_local_flag() -> Result<(), String> {
-        let cli = Cli::parse_from(["pi", "remove", "--local", "npm:pkg"]);
-        let Some(Commands::Remove { local, .. }) = cli.command else {
-            return Err(format!("unexpected command: {:?}", cli.command));
-        };
-        assert!(local);
-        Ok(())
-    }
-
-    #[test]
-    fn parse_update_with_source() -> Result<(), String> {
-        let cli = Cli::parse_from(["pi", "update", "npm:pkg"]);
-        let Some(Commands::Update { source }) = cli.command else {
-            return Err(format!("unexpected command: {:?}", cli.command));
-        };
-        assert_eq!(source.as_deref(), Some("npm:pkg"));
-        Ok(())
-    }
-
-    #[test]
-    fn parse_update_all() -> Result<(), String> {
-        let cli = Cli::parse_from(["pi", "update"]);
-        let Some(Commands::Update { source }) = cli.command else {
-            return Err(format!("unexpected command: {:?}", cli.command));
-        };
-        assert!(source.is_none());
-        Ok(())
+    fn update_subcommand_is_rejected_for_all_and_explicit_sources() {
+        for args in [
+            ["pi", "update"].as_slice(),
+            ["pi", "update", "npm:pkg"].as_slice(),
+        ] {
+            let error = super::parse_args(args.iter().map(|arg| (*arg).to_owned()).collect())
+                .expect_err("update is retired");
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+            assert!(
+                error.to_string().contains("unsupported command 'update'"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -1241,9 +915,22 @@ mod tests {
     }
 
     #[test]
-    fn parse_update_index_subcommand() {
-        let cli = Cli::parse_from(["pi", "update-index"]);
-        assert!(matches!(cli.command, Some(Commands::UpdateIndex)));
+    fn marketplace_commands_are_unknown_and_native_command_remains_available() {
+        for command in ["search", "info", "update-index"] {
+            let error = super::parse_args(vec!["pi".to_owned(), command.to_owned()])
+                .expect_err("retired marketplace command should be rejected");
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unsupported command '{command}'")),
+                "unexpected parser error for {command}: {error}"
+            );
+        }
+
+        let cli = super::parse_args(vec!["pi".to_owned(), "doctor".to_owned()])
+            .expect("native command parses");
+        assert!(matches!(cli.command, Some(Commands::Doctor { .. })));
     }
 
     #[test]
@@ -1310,16 +997,6 @@ mod tests {
         assert_eq!(format, "json");
         assert_eq!(out_json.as_deref(), Some("progress.json"));
         assert!(out_text.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn parse_info_subcommand() -> Result<(), String> {
-        let cli = Cli::parse_from(["pi", "info", "auto-commit-on-exit"]);
-        let Some(Commands::Info { name }) = cli.command else {
-            return Err(format!("unexpected command: {:?}", cli.command));
-        };
-        assert_eq!(name, "auto-commit-on-exit");
         Ok(())
     }
 
@@ -1396,19 +1073,12 @@ mod tests {
     }
 
     #[test]
-    fn recover_is_not_misclassified_as_an_extension_flag() {
-        let parsed = parse_with_extension_flags(
-            ["pi", "recover", "saved.jsonl", "--json"]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-        )
-        .expect("recover subcommand");
+    fn recover_subcommand_parses_natively() {
+        let cli = Cli::parse_from(["pi", "recover", "saved.jsonl", "--json"]);
         assert!(matches!(
-            parsed.cli.command,
+            cli.command,
             Some(Commands::Recover { json: true, .. })
         ));
-        assert!(parsed.extension_flags.is_empty());
     }
 
     #[test]
@@ -1443,120 +1113,40 @@ mod tests {
     }
 
     #[test]
-    fn fetch_models_flags_survive_extension_flag_preprocessing() {
-        let parsed = parse_with_extension_flags(
-            [
-                "pi",
-                "--fetch-models",
-                "openrouter",
-                "--refresh-models",
-                "--persist-models",
-                "--request-timeout",
-                "17",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-        )
-        .expect("parse fetch-models flags");
+    fn fetch_models_flags_parse_natively() {
+        let cli = Cli::parse_from([
+            "pi",
+            "--fetch-models",
+            "openrouter",
+            "--refresh-models",
+            "--persist-models",
+            "--request-timeout",
+            "17",
+        ]);
 
-        assert_eq!(parsed.cli.fetch_models.as_deref(), Some("openrouter"));
-        assert!(parsed.cli.refresh_models);
-        assert!(parsed.cli.persist_models);
-        assert_eq!(parsed.cli.request_timeout, Some(17));
-        assert!(
-            parsed.extension_flags.is_empty(),
-            "built-in model flags must not be reclassified as extension flags"
-        );
+        assert_eq!(cli.fetch_models.as_deref(), Some("openrouter"));
+        assert!(cli.refresh_models);
+        assert!(cli.persist_models);
+        assert_eq!(cli.request_timeout, Some(17));
     }
 
     #[test]
-    fn formerly_omitted_builtin_flags_survive_production_preprocessing() {
-        let parsed = parse_with_extension_flags(
-            [
-                "pi",
-                "--smol",
-                "openai/smol",
-                "--slow",
-                "anthropic/slow",
-                "--plan",
-                "openai/plan",
-                "--advisor",
-                "openai/advisor",
-                "--plan-mode",
-                "--plan-yolo",
-                "--approval-mode",
-                "write",
-                "--yolo",
-                "--mcp-config",
-                "project.mcp.json",
-                "--max-time",
-                "37",
-                "hello",
-                "--extension-answer",
-                "ship-it",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-        )
-        .expect("parse built-in and extension flags through the production pre-parser");
+    fn native_flags_parse_after_prompt_text() {
+        let cli = Cli::parse_from([
+            "pi",
+            "hello",
+            "--smol",
+            "openai/smol",
+            "--plan-mode",
+            "--mcp-config",
+            "project.mcp.json",
+        ]);
 
-        assert_eq!(parsed.cli.message_args(), vec!["hello"]);
-        assert_eq!(parsed.cli.smol.as_deref(), Some("openai/smol"));
-        assert_eq!(parsed.cli.slow.as_deref(), Some("anthropic/slow"));
-        assert_eq!(parsed.cli.plan.as_deref(), Some("openai/plan"));
-        assert_eq!(parsed.cli.advisor.as_deref(), Some("openai/advisor"));
-        assert!(parsed.cli.plan_mode);
-        assert!(parsed.cli.plan_yolo);
-        assert_eq!(parsed.cli.approval_mode.as_deref(), Some("write"));
-        assert!(parsed.cli.yolo);
-        assert_eq!(
-            parsed.cli.mcp_config,
-            vec![PathBuf::from("project.mcp.json")]
-        );
-        assert_eq!(parsed.cli.max_time, Some(37));
-        assert_eq!(
-            parsed.extension_flags,
-            vec![ExtensionCliFlag {
-                name: "extension-answer".to_string(),
-                value: Some("ship-it".to_string()),
-            }]
-        );
-
-        let alias = parse_with_extension_flags(
-            ["pi", "--auto-approve"]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-        )
-        .expect("parse yolo alias through the production pre-parser");
-        assert!(alias.cli.yolo);
-        assert!(alias.extension_flags.is_empty());
-    }
-
-    #[test]
-    fn extension_preparser_classifies_every_top_level_clap_long_option_and_alias() {
-        let mut missing = Vec::new();
-        for arg in Cli::command().get_arguments() {
-            let mut names = arg.get_long().into_iter().collect::<Vec<_>>();
-            if let Some(aliases) = arg.get_all_aliases() {
-                names.extend(aliases);
-            }
-            for name in names {
-                // Clap's generated help flag is handled by the early DisplayHelp
-                // return in parse_with_extension_flags, before preprocessing.
-                if name != "help" && known_long_option(name).is_none() {
-                    missing.push(name.to_string());
-                }
-            }
-        }
-        missing.sort();
-        missing.dedup();
-        assert!(
-            missing.is_empty(),
-            "top-level Clap options missing from extension pre-parser: {missing:?}"
-        );
+        assert_eq!(cli.message_args(), vec!["hello"]);
+        assert_eq!(cli.smol.as_deref(), Some("openai/smol"));
+        assert!(cli.plan_mode);
+        assert_eq!(cli.mcp_config, vec![PathBuf::from("project.mcp.json")]);
+        assert!(Cli::try_parse_from(["pi", "hello", "--not-a-native-option"]).is_err());
     }
 
     #[test]
@@ -1651,14 +1241,18 @@ mod tests {
 
     #[test]
     fn install_without_source_rejected() {
-        let result = Cli::try_parse_from(["pi", "install"]);
-        assert!(result.is_err());
+        let error = super::parse_args(vec!["pi".to_owned(), "install".to_owned()])
+            .expect_err("retired install must be rejected");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        assert!(error.to_string().contains("unsupported command 'install'"));
     }
 
     #[test]
     fn remove_without_source_rejected() {
-        let result = Cli::try_parse_from(["pi", "remove"]);
-        assert!(result.is_err());
+        let error = super::parse_args(vec!["pi".to_owned(), "remove".to_owned()])
+            .expect_err("retired remove must be rejected");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        assert!(error.to_string().contains("unsupported command 'remove'"));
     }
 
     #[test]
@@ -1668,216 +1262,28 @@ mod tests {
     }
 
     #[test]
-    fn extension_flags_are_extracted_in_second_pass_parse() {
-        let parsed = parse_with_extension_flags(vec![
-            "pi".to_string(),
-            "--extension-plan".to_string(),
-            "ship it".to_string(),
-            "--model".to_string(),
-            "gpt-4o".to_string(),
+    fn unknown_options_are_rejected_after_prompt_text() {
+        assert!(Cli::try_parse_from(["pi", "hello", "--unknown-option"]).is_err());
+        assert!(Cli::try_parse_from(["pi", "--unknown-option", "hello"]).is_err());
+    }
+
+    #[test]
+    fn arguments_after_separator_remain_literal_prompt_content() {
+        let cli = Cli::parse_from(["pi", "hello", "--", "--unknown-option"]);
+        assert_eq!(cli.message_args(), vec!["hello", "--unknown-option"]);
+    }
+
+    #[test]
+    fn retired_install_is_rejected_as_an_unknown_subcommand() {
+        let error = super::parse_args(vec![
+            "pi".to_owned(),
+            "install".to_owned(),
+            "--bogus".to_owned(),
+            "npm:pkg".to_owned(),
         ])
-        .expect("parse with extension flags");
-
-        assert_eq!(parsed.cli.model.as_deref(), Some("gpt-4o"));
-        assert_eq!(parsed.extension_flags.len(), 1);
-        assert_eq!(parsed.extension_flags[0].name, "extension-plan");
-        assert_eq!(parsed.extension_flags[0].value.as_deref(), Some("ship it"));
-    }
-
-    #[test]
-    fn extension_bool_flag_without_value_is_supported() {
-        let parsed = parse_with_extension_flags(vec![
-            "pi".to_string(),
-            "--dry-run".to_string(),
-            "--print".to_string(),
-            "hello".to_string(),
-        ])
-        .expect("parse extension bool flag");
-
-        assert!(parsed.cli.print);
-        assert_eq!(parsed.extension_flags.len(), 1);
-        assert_eq!(parsed.extension_flags[0].name, "dry-run");
-        assert!(parsed.extension_flags[0].value.is_none());
-    }
-
-    #[test]
-    fn extension_flag_accepts_negative_integer_value() {
-        let parsed = parse_with_extension_flags(vec![
-            "pi".to_string(),
-            "--temperature".to_string(),
-            "-1".to_string(),
-            "--print".to_string(),
-            "hello".to_string(),
-        ])
-        .expect("parse negative integer value");
-
-        assert!(parsed.cli.print);
-        assert_eq!(parsed.extension_flags.len(), 1);
-        assert_eq!(parsed.extension_flags[0].name, "temperature");
-        assert_eq!(parsed.extension_flags[0].value.as_deref(), Some("-1"));
-    }
-
-    #[test]
-    fn extension_flag_accepts_negative_float_value() {
-        let parsed = parse_with_extension_flags(vec![
-            "pi".to_string(),
-            "--temperature".to_string(),
-            "-0.25".to_string(),
-            "--print".to_string(),
-            "hello".to_string(),
-        ])
-        .expect("parse negative float value");
-
-        assert!(parsed.cli.print);
-        assert_eq!(parsed.extension_flags.len(), 1);
-        assert_eq!(parsed.extension_flags[0].name, "temperature");
-        assert_eq!(parsed.extension_flags[0].value.as_deref(), Some("-0.25"));
-    }
-
-    #[test]
-    fn parse_with_extension_flags_recognizes_session_durability_as_builtin() {
-        let parsed = parse_with_extension_flags(vec![
-            "pi".to_string(),
-            "--session-durability".to_string(),
-            "throughput".to_string(),
-            "--print".to_string(),
-            "hello".to_string(),
-        ])
-        .expect("parse with session durability");
-
-        assert_eq!(parsed.cli.session_durability.as_deref(), Some("throughput"));
-        assert!(parsed.extension_flags.is_empty());
-        assert!(parsed.cli.print);
-    }
-
-    #[test]
-    fn parse_with_extension_flags_recognizes_no_mouse_capture_as_builtin() {
-        let parsed = parse_with_extension_flags(vec![
-            "pi".to_string(),
-            "--no-mouse-capture".to_string(),
-            "--extension-plan".to_string(),
-            "ship-it".to_string(),
-            "--print".to_string(),
-            "hello".to_string(),
-        ])
-        .expect("parse with no-mouse-capture and extension flag");
-
-        assert!(parsed.cli.no_mouse_capture);
-        assert!(parsed.cli.print);
-        assert_eq!(parsed.cli.message_args(), vec!["hello"]);
-        assert_eq!(parsed.extension_flags.len(), 1);
-        assert_eq!(parsed.extension_flags[0].name, "extension-plan");
-        assert_eq!(parsed.extension_flags[0].value.as_deref(), Some("ship-it"));
-    }
-
-    #[test]
-    fn extension_flag_parser_does_not_bypass_subcommand_validation() {
-        let result = parse_with_extension_flags(vec![
-            "pi".to_string(),
-            "install".to_string(),
-            "--bogus".to_string(),
-            "pkg".to_string(),
-        ]);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn extension_flags_survive_short_cluster_ending_in_e() {
-        let parsed = parse_with_extension_flags(vec![
-            "pi".to_string(),
-            "-pe".to_string(),
-            "ext.js".to_string(),
-            "--extension-plan".to_string(),
-            "ship-it".to_string(),
-            "hello".to_string(),
-        ])
-        .expect("parse short cluster with extension");
-
-        assert!(parsed.cli.print);
-        assert_eq!(parsed.cli.extension, vec!["ext.js".to_string()]);
-        assert_eq!(parsed.cli.message_args(), vec!["hello"]);
-        assert_eq!(parsed.extension_flags.len(), 1);
-        assert_eq!(parsed.extension_flags[0].name, "extension-plan");
-        assert_eq!(parsed.extension_flags[0].value.as_deref(), Some("ship-it"));
-    }
-
-    #[test]
-    fn extension_flags_after_message_args_are_extracted() {
-        let parsed = parse_with_extension_flags(vec![
-            "pi".to_string(),
-            "hello".to_string(),
-            "--extension-plan".to_string(),
-            "ship-it".to_string(),
-        ])
-        .expect("parse extension flag after message");
-
-        assert_eq!(parsed.cli.message_args(), vec!["hello"]);
-        assert_eq!(parsed.extension_flags.len(), 1);
-        assert_eq!(parsed.extension_flags[0].name, "extension-plan");
-        assert_eq!(parsed.extension_flags[0].value.as_deref(), Some("ship-it"));
-    }
-
-    #[test]
-    fn extension_flag_inline_value_matches_separate_value() {
-        let separate = parse_with_extension_flags(vec![
-            "pi".to_string(),
-            "--extension-plan".to_string(),
-            "ship-it".to_string(),
-            "--print".to_string(),
-            "hello".to_string(),
-        ])
-        .expect("parse separate extension flag");
-
-        let inline = parse_with_extension_flags(vec![
-            "pi".to_string(),
-            "--extension-plan=ship-it".to_string(),
-            "--print".to_string(),
-            "hello".to_string(),
-        ])
-        .expect("parse inline extension flag");
-
-        assert_eq!(separate.cli.print, inline.cli.print);
-        assert_eq!(separate.cli.message_args(), inline.cli.message_args());
-        assert_eq!(separate.extension_flags, inline.extension_flags);
-    }
-
-    #[test]
-    fn root_subcommands_constant_matches_clap_parser() {
-        let mut actual = Cli::command()
-            .get_subcommands()
-            .map(|command| command.get_name().to_string())
-            .collect::<Vec<_>>();
-        actual.sort();
-
-        let mut expected = ROOT_SUBCOMMANDS
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect::<Vec<_>>();
-        expected.sort();
-
-        assert_eq!(expected, actual);
-    }
-
-    // ── 8. Multiple append flags ─────────────────────────────────────
-
-    #[test]
-    fn multiple_extensions() {
-        let cli = Cli::parse_from([
-            "pi",
-            "--extension",
-            "ext1.js",
-            "-e",
-            "ext2.js",
-            "--extension",
-            "ext3.js",
-        ]);
-        assert_eq!(
-            cli.extension,
-            vec!["ext1.js", "ext2.js", "ext3.js"]
-                .into_iter()
-                .map(String::from)
-                .collect::<Vec<_>>()
-        );
+        .expect_err("retired install must not parse");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        assert!(error.to_string().contains("unsupported command 'install'"));
     }
 
     #[test]
@@ -1907,26 +1313,17 @@ mod tests {
     // ── 9. Disable-discovery flags ───────────────────────────────────
 
     #[test]
-    fn no_extensions_flag() {
-        let cli = Cli::parse_from(["pi", "--no-extensions"]);
-        assert!(cli.no_extensions);
-    }
-
-    #[test]
-    fn no_mcp_survives_preprocessing_and_keeps_other_tools_enabled() {
-        let parsed = parse_with_extension_flags(vec![
-            "pi".to_string(),
-            "--no-mcp".to_string(),
-            "--mcp-config".to_string(),
-            "ignored.json".to_string(),
-            "-p".to_string(),
-            "hello".to_string(),
-        ])
-        .expect("parse --no-mcp");
-        assert!(parsed.cli.no_mcp);
-        assert!(!parsed.cli.no_tools);
-        assert!(!parsed.cli.no_extensions);
-        assert!(parsed.extension_flags.is_empty());
+    fn no_mcp_and_native_tool_options_parse_together() {
+        let cli = Cli::parse_from([
+            "pi",
+            "--no-mcp",
+            "--mcp-config",
+            "ignored.json",
+            "-p",
+            "hello",
+        ]);
+        assert!(cli.no_mcp);
+        assert!(!cli.no_tools);
         assert!(!Cli::parse_from(["pi"]).no_mcp);
     }
 
@@ -1939,19 +1336,10 @@ mod tests {
     }
 
     #[test]
-    fn trust_flag_is_builtin_not_extension_flag() {
-        let parsed = parse_with_extension_flags(vec![
-            "pi".to_string(),
-            "--trust".to_string(),
-            "-p".to_string(),
-            "hello".to_string(),
-        ])
-        .expect("parse --trust with print mode");
-        assert!(parsed.cli.trust, "--trust must survive preprocessing");
-        assert!(
-            parsed.extension_flags.is_empty(),
-            "--trust must not be extracted as an extension flag"
-        );
+    fn trust_flag_with_print_mode() {
+        let cli = Cli::parse_from(["pi", "--trust", "-p", "hello"]);
+        assert!(cli.trust);
+        assert!(cli.print);
     }
 
     #[test]
@@ -1967,14 +1355,6 @@ mod tests {
         let cli = Cli::parse_from(["pi", "--no-context-files"]);
         assert!(cli.no_context_files);
         assert!(!cli.no_skills);
-    }
-
-    #[test]
-    fn no_context_files_flag_is_not_diverted_to_extension_flags() {
-        let args: Vec<String> = vec!["pi".to_string(), "--no-context-files".to_string()];
-        let (kept, extracted) = preprocess_extension_flags(&args);
-        assert!(extracted.is_empty());
-        assert_eq!(kept, args);
     }
 
     #[test]
@@ -1996,7 +1376,6 @@ mod tests {
         assert!(!cli.no_session);
         assert!(!cli.no_migrations);
         assert!(!cli.no_tools);
-        assert!(!cli.no_extensions);
         assert!(!cli.no_skills);
         assert!(!cli.no_context_files);
         assert!(!cli.no_prompt_templates);
@@ -2038,65 +1417,25 @@ mod tests {
         assert_eq!(cli.message_args(), vec!["solve this problem"]);
     }
 
-    // ── 12. Extension policy flag ───────────────────────────────────
+    // ── 12. CLI surface ─────────────────────────────────────────────
 
     #[test]
-    fn extension_policy_flag_parses() {
-        let cli = Cli::parse_from(["pi", "--extension-policy", "safe"]);
-        assert_eq!(cli.extension_policy.as_deref(), Some("safe"));
+    fn retired_extension_and_policy_flags_are_unknown_arguments() {
+        for args in [
+            vec!["pi", "-e", "extension.js"],
+            vec!["pi", "--extension", "extension.js"],
+            vec!["pi", "--extension-policy", "safe"],
+            vec!["pi", "--repair-policy", "off"],
+            vec!["pi", "--explain-extension-policy"],
+            vec!["pi", "--explain-repair-policy"],
+            vec!["pi", "--no-extensions"],
+        ] {
+            let error = Cli::try_parse_from(args).expect_err("retired flag must be rejected");
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        }
     }
 
-    #[test]
-    fn extension_policy_flag_permissive() {
-        let cli = Cli::parse_from(["pi", "--extension-policy", "permissive"]);
-        assert_eq!(cli.extension_policy.as_deref(), Some("permissive"));
-    }
-
-    #[test]
-    fn extension_policy_flag_balanced() {
-        let cli = Cli::parse_from(["pi", "--extension-policy", "balanced"]);
-        assert_eq!(cli.extension_policy.as_deref(), Some("balanced"));
-    }
-
-    #[test]
-    fn extension_policy_flag_absent() {
-        let cli = Cli::parse_from(["pi"]);
-        assert!(cli.extension_policy.is_none());
-    }
-
-    #[test]
-    fn explain_extension_policy_flag_parses() {
-        let cli = Cli::parse_from(["pi", "--explain-extension-policy"]);
-        assert!(cli.explain_extension_policy);
-    }
-
-    // ── 13. Repair policy flag ──────────────────────────────────────
-
-    #[test]
-    fn repair_policy_flag_parses() {
-        let cli = Cli::parse_from(["pi", "--repair-policy", "auto-safe"]);
-        assert_eq!(cli.repair_policy.as_deref(), Some("auto-safe"));
-    }
-
-    #[test]
-    fn repair_policy_flag_off() {
-        let cli = Cli::parse_from(["pi", "--repair-policy", "off"]);
-        assert_eq!(cli.repair_policy.as_deref(), Some("off"));
-    }
-
-    #[test]
-    fn repair_policy_flag_absent() {
-        let cli = Cli::parse_from(["pi"]);
-        assert!(cli.repair_policy.is_none());
-    }
-
-    #[test]
-    fn explain_repair_policy_flag_parses() {
-        let cli = Cli::parse_from(["pi", "--explain-repair-policy"]);
-        assert!(cli.explain_repair_policy);
-    }
-
-    // ── 14. CLI parity: every TS flag is parseable ──────────────────
+    // ── 13. CLI parity: every TS flag is parseable ──────────────────
     //
     // Reference: legacy_pi_mono_code/.../cli/args.ts
     // This test validates that all flags from the TypeScript CLI are
@@ -2132,9 +1471,6 @@ mod tests {
             "read,bash",
             "--thinking",
             "high",
-            "--extension",
-            "ext.js",
-            "--no-extensions",
             "--skill",
             "skill.md",
             "--no-skills",
@@ -2165,8 +1501,6 @@ mod tests {
         assert!(cli.no_tools);
         assert_eq!(cli.tools, "read,bash");
         assert_eq!(cli.thinking.as_deref(), Some("high"));
-        assert_eq!(cli.extension, vec!["ext.js"]);
-        assert!(cli.no_extensions);
         assert_eq!(cli.skill, vec!["skill.md"]);
         assert!(cli.no_skills);
         assert_eq!(cli.prompt_template, vec!["tmpl.md"]);
@@ -2179,12 +1513,10 @@ mod tests {
 
     #[test]
     fn ts_parity_short_flags_match() {
-        // TS short flags: -c (continue), -r (resume), -p (print),
-        // -e (extension), -v (version), -h (help)
-        let cli = Cli::parse_from(["pi", "-c", "-p", "-e", "ext.js"]);
+        // TS short flags: -c (continue), -r (resume), -p (print), -v (version), -h (help)
+        let cli = Cli::parse_from(["pi", "-c", "-p"]);
         assert!(cli.r#continue);
         assert!(cli.print);
-        assert_eq!(cli.extension, vec!["ext.js"]);
 
         let cli2 = Cli::parse_from(["pi", "-r"]);
         assert!(cli2.resume);
@@ -2192,15 +1524,7 @@ mod tests {
 
     #[test]
     fn ts_parity_subcommands() {
-        // TS subcommands: install, remove, update, list, config
-        let cli = Cli::parse_from(["pi", "install", "npm:my-ext"]);
-        assert!(matches!(cli.command, Some(Commands::Install { .. })));
-
-        let cli = Cli::parse_from(["pi", "remove", "npm:my-ext"]);
-        assert!(matches!(cli.command, Some(Commands::Remove { .. })));
-
-        let cli = Cli::parse_from(["pi", "update"]);
-        assert!(matches!(cli.command, Some(Commands::Update { .. })));
+        // Retained package-scope commands are native.
 
         let cli = Cli::parse_from(["pi", "list"]);
         assert!(matches!(cli.command, Some(Commands::List)));
@@ -2227,268 +1551,11 @@ mod tests {
     }
 
     // ── Property tests ──────────────────────────────────────────────────
-
-    mod proptest_cli {
-        use crate::cli::{
-            ExtensionCliFlag, ROOT_SUBCOMMANDS, is_known_short_flag, is_negative_numeric_token,
-            known_long_option, preprocess_extension_flags, short_flag_expects_value,
-        };
-        use proptest::prelude::*;
-
-        proptest! {
-            #[test]
-            fn is_known_short_flag_accepts_known_char_combos(
-                combo in prop::sample::select(vec![
-                    "-v", "-c", "-r", "-p", "-e",
-                    "-vc", "-vp", "-cr", "-vcr", "-vcrpe",
-                ]),
-            ) {
-                assert!(
-                    is_known_short_flag(combo),
-                    "'{combo}' should be a known short flag"
-                );
-            }
-
-            #[test]
-            fn is_known_short_flag_rejects_unknown_chars(
-                c in prop::sample::select(vec!['a', 'b', 'd', 'f', 'g', 'h', 'x', 'z']),
-            ) {
-                let token  = format!("-{c}");
-                assert!(
-                    !is_known_short_flag(&token),
-                    "'-{c}' should not be a known short flag"
-                );
-            }
-
-            #[test]
-            fn is_known_short_flag_rejects_non_dash_prefix(
-                body in "[a-z]{1,5}",
-            ) {
-                assert!(
-                    !is_known_short_flag(&body),
-                    "'{body}' without dash should not be a short flag"
-                );
-            }
-
-            #[test]
-            fn is_known_short_flag_rejects_double_dash(
-                body in "[vcr]{1,5}",
-            ) {
-                let token  = format!("--{body}");
-                assert!(
-                    !is_known_short_flag(&token),
-                    "'--{body}' should not be a short flag"
-                );
-            }
-
-            #[test]
-            fn short_flag_expects_value_when_cluster_ends_with_e(
-                prefix in prop::sample::select(vec!["", "p", "c", "vp"]),
-            ) {
-                let token = format!("-{prefix}e");
-                assert!(
-                    short_flag_expects_value(&token),
-                    "'{token}' should expect a following value"
-                );
-            }
-
-            #[test]
-            fn short_flag_does_not_expect_value_when_e_has_inline_value(
-                suffix in prop::sample::select(vec!["v", "c", "r", "p", "vc"]),
-            ) {
-                let token = format!("-e{suffix}");
-                assert!(
-                    !short_flag_expects_value(&token),
-                    "'{token}' should treat '{suffix}' as the inline -e value"
-                );
-            }
-
-            #[test]
-            fn is_negative_numeric_token_accepts_negative_integers(
-                n in 1..10_000i64,
-            ) {
-                let token  = format!("-{n}");
-                assert!(
-                    is_negative_numeric_token(&token),
-                    "'{token}' should be a negative numeric token"
-                );
-            }
-
-            #[test]
-            fn is_negative_numeric_token_accepts_negative_floats(
-                whole in 0..100u32,
-                frac in 1..100u32,
-            ) {
-                let token  = format!("-{whole}.{frac}");
-                assert!(
-                    is_negative_numeric_token(&token),
-                    "'{token}' should be a negative numeric token"
-                );
-            }
-
-            #[test]
-            fn is_negative_numeric_token_rejects_positive_numbers(
-                n in 0..10_000u64,
-            ) {
-                let token  = n.to_string();
-                assert!(
-                    !is_negative_numeric_token(&token),
-                    "'{token}' (positive) should not be a negative numeric token"
-                );
-            }
-
-            #[test]
-            fn is_negative_numeric_token_rejects_non_numeric(
-                s in "[a-z]{1,5}",
-            ) {
-                let token  = format!("-{s}");
-                assert!(
-                    !is_negative_numeric_token(&token),
-                    "'-{s}' should not be a negative numeric token"
-                );
-            }
-
-            #[test]
-            fn preprocess_empty_returns_pi_program_name(_dummy in Just(())) {
-                let result = preprocess_extension_flags(&[]);
-                assert_eq!(result.0, vec!["pi"]);
-                let extracted: &[ExtensionCliFlag] = &result.1;
-                assert!(extracted.is_empty());
-            }
-
-            #[test]
-            fn preprocess_known_flags_never_extracted(
-                flag in prop::sample::select(vec![
-                    "--version", "--verbose", "--print", "--no-tools",
-                    "--no-extensions", "--no-skills", "--no-context-files",
-                    "--no-prompt-templates",
-                    "--no-mouse-capture", "--rpc", "--list-providers",
-                ]),
-            ) {
-                let args: Vec<String> = vec!["pi".to_string(), flag.to_string()];
-                let result = preprocess_extension_flags(&args);
-                let extracted: &[ExtensionCliFlag] = &result.1;
-                assert!(
-                    extracted.is_empty(),
-                    "known flag '{flag}' should not be extracted"
-                );
-                assert!(
-                    result.0.contains(&flag.to_string()),
-                    "known flag '{flag}' should be in filtered"
-                );
-            }
-
-            #[test]
-            fn preprocess_unknown_flags_are_extracted(
-                name in "[a-z]{3,10}".prop_filter(
-                    "must not be a known option",
-                    |n| known_long_option(n).is_none()
-                        && !ROOT_SUBCOMMANDS.contains(&n.as_str()),
-                ),
-            ) {
-                let flag = format!("--{name}");
-                let args: Vec<String> = vec!["pi".to_string(), flag.clone()];
-                let result = preprocess_extension_flags(&args);
-                assert!(
-                    !result.0.contains(&flag),
-                    "unknown flag '{flag}' should not be in filtered"
-                );
-                assert_eq!(
-                    result.1.len(), 1,
-                    "should extract exactly one extension flag"
-                );
-                assert_eq!(result.1[0].name, name);
-            }
-
-            #[test]
-            fn preprocess_double_dash_terminates(
-                tail_count in 0..5usize,
-                tail_token in "[a-z]{1,5}",
-            ) {
-                let mut args = vec!["pi".to_string(), "--".to_string()];
-                for i in 0..tail_count {
-                    args.push(format!("--{tail_token}{i}"));
-                }
-                let result = preprocess_extension_flags(&args);
-                let extracted: &[ExtensionCliFlag] = &result.1;
-                assert!(
-                    extracted.is_empty(),
-                    "after --, nothing should be extracted"
-                );
-                // All tokens should be in filtered
-                assert_eq!(result.0.len(), args.len());
-            }
-
-            #[test]
-            fn preprocess_subcommand_barrier(
-                subcommand in prop::sample::select(vec![
-                    "install", "remove", "update", "search", "info", "list", "config", "doctor",
-                    "migrate", "swarm-progress",
-                ]),
-            ) {
-                let args: Vec<String> = vec![
-                    "pi".to_string(),
-                    subcommand.to_string(),
-                    "--unknown-flag".to_string(),
-                ];
-                let result = preprocess_extension_flags(&args);
-                let extracted: &[ExtensionCliFlag] = &result.1;
-                assert!(
-                    extracted.is_empty(),
-                    "after subcommand '{subcommand}', flags should not be extracted"
-                );
-                assert_eq!(result.0.len(), 3);
-            }
-
-            #[test]
-            fn extension_flag_display_name_format(
-                name in "[a-z]{1,10}",
-            ) {
-                let flag = ExtensionCliFlag {
-                    name: name.clone(),
-                    value: None,
-                };
-                assert_eq!(
-                    flag.display_name(),
-                    format!("--{name}"),
-                    "display_name should be --name"
-                );
-            }
-        }
-    }
 }
 
 /// Package management subcommands
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Install extension/skill/prompt/theme from source
-    Install {
-        /// Package source (npm:pkg, git:url, or local path)
-        source: String,
-        /// Install locally (project) instead of globally
-        #[arg(short = 'l', long)]
-        local: bool,
-    },
-
-    /// Remove package from settings
-    Remove {
-        /// Package source to remove
-        source: String,
-        /// Remove from local (project) settings
-        #[arg(short = 'l', long)]
-        local: bool,
-    },
-
-    /// Update packages
-    Update {
-        /// Specific source to update (or all if omitted)
-        source: Option<String>,
-    },
-
-    /// Refresh extension index cache from remote sources
-    #[command(name = "update-index")]
-    UpdateIndex,
-
     /// Manage pi-iso agent worktrees (bd-cv653.5.2)
     #[command(name = "worktree")]
     Worktree {
@@ -2806,27 +1873,6 @@ pub enum Commands {
         command: ValidationBrokerCommand,
     },
 
-    /// Show detailed information about an extension
-    Info {
-        /// Extension name or id to look up
-        name: String,
-    },
-
-    /// Search available extensions by keyword
-    Search {
-        /// Search query (e.g. "git", "auto commit")
-        query: String,
-        /// Filter results by tag
-        #[arg(long)]
-        tag: Option<String>,
-        /// Sort results: relevance, name
-        #[arg(long, default_value = "relevance")]
-        sort: String,
-        /// Maximum number of results
-        #[arg(long, default_value = "25")]
-        limit: usize,
-    },
-
     /// List installed packages
     List,
 
@@ -2843,21 +1889,16 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Diagnose environment health and extension compatibility
+    /// Diagnose native environment health
     Doctor {
-        /// Extension path to check (omit to check ordinary installation health)
-        path: Option<String>,
         /// Output format: text (default), json, markdown
         #[arg(long, default_value = "text")]
         format: String,
-        /// Extension policy profile to check against
-        #[arg(long)]
-        policy: Option<String>,
         /// Automatically fix safe issues (missing dirs, permissions)
         #[arg(long)]
         fix: bool,
-        /// Run specific categories: config,dirs,auth,shell,sessions,swarm,extensions (swarm is opt-in)
-        #[arg(long)]
+        /// Run native categories: config,dirs,auth,shell,sessions,swarm (swarm is opt-in)
+        #[arg(long, value_parser = reject_extension_doctor_categories)]
         only: Option<String>,
     },
 

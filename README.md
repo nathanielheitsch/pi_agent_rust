@@ -61,11 +61,12 @@ the same work before claiming a win. The second priority is to build selected
 behaviors, such as hash-anchored editing and lossless context folding, into Pi
 itself. See the [fork scope of record](docs/fork/README.md).
 
-The target has **no general-purpose Pi plugin system**. The current binary
-still supports extensions; the usage and security sections below describe
-that inherited behavior, not a commitment to maintain plugin compatibility.
-MCP servers, skills, prompts, and themes remain in scope. Neither legacy Pi
-nor OMP is a feature checklist.
+The normal `pi` executable does not discover or load third-party Pi
+extensions, and it does not offer plugin or package install/update commands.
+Retained extension runtime and SDK APIs are for direct library consumers, not
+normal binary launches. MCP servers and already-installed local skills,
+prompts, and themes remain separate supported surfaces. Neither legacy Pi nor
+OMP is a feature checklist.
 
 Quality checks for this fork run locally through **`scripts/verify_local.sh`**
 (`cargo fmt --check`, `cargo check`, Clippy, the full test suite, and the
@@ -124,7 +125,8 @@ failures. Historical benchmark snapshots
 are retained in planning/evidence artifacts, but they are not treated as current
 README claims until the performance evidence gate is regenerated cleanly.
 
-Extension runtime guarantees are also concrete:
+The retained extension-library APIs have concrete runtime guarantees; these
+are not capabilities of normal binary launches:
 
 | Extension assurance signal | Why you should care |
 |---|---|
@@ -135,9 +137,10 @@ Extension runtime guarantees are also concrete:
 | Cold owner-isolated JS realms + persistent transpile cache | Every reload gets a fresh realm while versioned disk-cached transpilation avoids treating mutable JavaScript state as safely reusable |
 | Tamper-evident runtime risk ledger (`verify` / `replay` / `calibrate`) | Security decisions are hash-linked and can be replayed or threshold-tuned from real runtime traces |
 
-Bottom line: Pi's architecture targets lower latency, lower memory use, and
-stronger extension runtime safety under real workload pressure; current numeric
-claims must come from fresh, provenance-matched evidence artifacts.
+Bottom line: the retained extension-library architecture targets lower
+latency, lower memory use, and stronger extension runtime safety under real
+workload pressure; current numeric claims must come from fresh,
+provenance-matched evidence artifacts. This is not a normal-binary capability.
 
 <sub>Data source: `docs/planning/BENCHMARK_COMPARISON_BETWEEN_RUST_VERSION_AND_ORIGINAL__GPT.md` (latest secure-path + full orchestrator checkpoints, 2026-04-23).</sub>
 
@@ -620,7 +623,7 @@ Thinking levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`
 
 - **Skills**: Drop `SKILL.md` under `~/.pi/agent/skills/` or `.pi/skills/` and invoke with `/skill:name`.
 - **Prompt templates**: Markdown files under `~/.pi/agent/prompts/` or `.pi/prompts/`; invoke via `/<template> [args]`.
-- **Packages**: Share bundles with `pi install npm:@org/pi-packages` (skills, prompts, themes, extensions).
+- **Local declarative resources**: Pi resolves skills, prompts, and themes from already-installed local directories declared in `settings.json`; startup does not install or fetch packages.
 
 ### Autocomplete
 
@@ -672,9 +675,10 @@ access to any script that never opted in.
 
 **RPC mode** exposes a line-delimited JSON protocol for programmatic control. Clients send commands (`prompt`, `steer`, `follow-up`, `abort`, `get-state`, `compact`) and receive streaming events. This is how IDE extensions and custom frontends integrate with Pi. See [RPC Protocol](#rpc-protocol) for the wire format.
 
-### Extensions
+### Extensions (retained library APIs; not the normal CLI)
 
-Pi supports two extension runtime families with capability-gated host connectors:
+Direct library consumers can instantiate two extension runtime families with
+capability-gated host connectors. The normal executable does not load them:
 
 - JS/TS entrypoints run **without Node or Bun** in an embedded QuickJS runtime.
 - `*.native.json` descriptors run in the native-rust descriptor runtime.
@@ -688,7 +692,7 @@ Pi supports two extension runtime families with capability-gated host connectors
 - Capability-based security: extensions call explicit connectors (`tool/exec/http/session/ui`) with audit logging
 - Command-level exec mediation: dangerous shell signatures are classified and blocked before spawn, with redacted denial alerts and mediation ledger entries
 - Trust-state lifecycle and kill-switch controls with audited state transitions (`pending`/`acknowledged`/`trusted`/`killed`)
-- Workspace trust-on-first-use gate: project-local `.pi/settings.json` packages and `.pi/extensions/` require a one-time interactive approval (keyed to workspace path + content digest; `--trust`, `PI_WORKSPACE_TRUST`, or global `trustAllWorkspaces` for automation; non-interactive launches fail closed)
+- Startup resource discovery reads only already-installed local package directories declared in `.pi/settings.json`; it performs no npm/git install or fetch.
 - Hostcall reactor mesh with deterministic shard routing, bounded queue backpressure, and optional NUMA-aware telemetry
 - Fresh owner-isolated realms on every reload, with versioned persistent transpile caching instead of mutable realm reuse
 
@@ -1032,10 +1036,7 @@ Additional high-leverage flags:
 
 ```bash
 # Package management
-pi install <source> [-l|--local]    # Install a package source and add to settings
-pi remove <source> [-l|--local]     # Remove a package source from settings
-pi update [source]                 # Update all (or one) non-pinned packages
-pi list                            # List user + project packages from settings
+pi list                            # List configured package resources (list/remove contracts are separate)
 
 # Configuration
 pi config                          # Show settings paths + precedence
@@ -1053,7 +1054,6 @@ pi info pi-search-agent
 pi doctor
 pi doctor --only sessions --format json
 pi doctor --only swarm --format json
-pi doctor ./path/to/extension --policy safe --fix
 
 # Read-only swarm progress SLO evaluation from normalized evidence
 pi swarm-progress --input progress-slo-input.json --format json
@@ -1066,7 +1066,7 @@ pi migrate ~/.pi/agent/sessions
 
 - `update-index` refreshes extension index metadata used by `search` and `info`.
 - `search` and `info` let you discover and inspect extension metadata without leaving the CLI.
-- `pi doctor` checks ordinary installation health: config, directories, auth, shell setup, and sessions. Swarm coordination diagnostics are opt-in with `--only swarm` (or a comma-separated selection including `swarm`); they require development infrastructure such as Beads, Agent Mail, RCH, and build scratch space. `pi doctor --only swarm --format json` reports cgroup CPU quota, cpuset size, NUMA topology, cgroup memory limits, target/tmp headroom, and recommended concurrency budgets before large multi-agent runs. These explicit checks remain strict and fail closed on operational hazards. Text, JSON, and markdown reports use the same selected findings and exit with status 1 when any selected check fails; warnings and informational findings exit 0. Supplying an extension path checks extension compatibility by default.
+- `pi doctor` checks native installation health: config, directories, auth, shell setup, and sessions. Swarm coordination diagnostics are opt-in with `--only swarm` (or a comma-separated selection including `swarm`); they require development infrastructure such as Beads, Agent Mail, RCH, and build scratch space. `pi doctor --only swarm --format json` reports cgroup CPU quota, cpuset size, NUMA topology, cgroup memory limits, target/tmp headroom, and recommended concurrency budgets before large multi-agent runs. These explicit checks remain strict and fail closed on operational hazards. Text, JSON, and markdown reports use the same selected findings and exit with status 1 when any selected check fails; warnings and informational findings exit 0. The executable rejects extension paths, `--policy`, and `--only extensions`; extension preflight remains available through the independent library API.
 - `swarm-progress` evaluates a normalized progress SLO snapshot and emits advisory JSON/text only; it does not mutate Beads, git, Agent Mail, RCH, validation broker slots, runpacks, or source files. Operator workflow, privacy boundaries, degraded Agent Mail/RCH interpretation, stale-Beads handling, and no-open-work convergence guidance lives in [docs/swarm-operations-runbook.md#progress-slo-operator-workflow](docs/swarm-operations-runbook.md#progress-slo-operator-workflow).
 - `migrate` validates or creates the v2 session sidecar format for faster resume on larger histories.
 
@@ -1381,7 +1381,7 @@ The sections above compare mechanics. This section calls out concrete features p
 
 | Rust-port feature | Why it is useful/compelling |
 |-------------------|-----------------------------|
-| **`pi doctor` diagnostics command** (`text`/`json`/`markdown`, `--only`, `--fix`, swarm preflight, extension compatibility checks) | Gives actionable environment + compatibility diagnostics, supports CI gating (non-zero on failures), can auto-fix safe issues like missing dirs/permissions, and reports read-only multi-agent readiness before swarm work |
+| **`pi doctor` diagnostics command** (`text`/`json`/`markdown`, native `--only`, `--fix`, swarm preflight) | Gives actionable native environment diagnostics, supports CI gating (non-zero on failures), can auto-fix safe issues like missing dirs/permissions, and reports read-only multi-agent readiness before swarm work |
 | **Capability-gated extension policy profiles** (`safe` / `balanced` / `permissive`) with per-extension overrides | Lets operators run shared extensions with explicit capability boundaries instead of ambient full-system access |
 | **Secret-aware extension env filtering** (`pi.env()` blocklist for keys/tokens/secrets) | Reduces accidental credential exposure from extension code paths |
 | **Per-extension trust lifecycle + kill-switch audit trail** (`pending`/`acknowledged`/`trusted`/`killed`, `kill_switch`, `lift_kill_switch`) | Supports immediate containment, explicit operator provenance, and controlled re-entry after review |
@@ -1972,7 +1972,7 @@ The previous stack, built on the `charmed_rust` library family (a Rust port of G
 | `/export`, `/share`, `/copy` (`/cp`) | HTML export, secret/unlisted GitHub Gist share (not private; anyone with the URL can view it), copy last reply |
 | `/handoff`, `/commit`, `/review` | Handoff document, dependency-ordered commit splitting, review |
 | `/template`, `/skill:<name>` | Expand a prompt template; invoke a skill |
-| `/reload` | Reload skills/prompts/themes/extensions from disk |
+| `/reload` | Reload skills, prompts, and themes from disk |
 | `/exit` (`/quit`, `/q`) or `Ctrl+C` | Exit Pi |
 
 **Live stream rules:** `/rules` manages corrections enforced during generation
@@ -2546,7 +2546,7 @@ The seventh-wave runtime-autonomy closeout gate emits
 child Beads to effect-aware tool batching, fail-closed validation-proof reuse,
 cgroup/NUMA lane placement, large-session replay acceleration, provider/RPC/TUI
 fairness, work-admission dry-run execution, hostcall QoS starvation evidence,
-source-boundary checks, pushed refs, and quality gates. It is governed by
+source-boundary checks, pushed refs, and quality gates. The nested `lane_placement` plan uses schema `pi.doctor.swarm_lane_placement.v1` (not the top-level resource-preflight report schema); plan construction and shape/coverage checks are in [`src/doctor.rs`](src/doctor.rs) and [`tests/doctor_swarm_temp_dir_json.rs`](tests/doctor_swarm_temp_dir_json.rs). It is governed by
 `docs/contracts/seventh-wave-runtime-autonomy-closeout-gate-contract.json`; the
 current artifact is
 `docs/evidence/seventh-wave-runtime-autonomy-closeout-gate.json`. The gate is
@@ -2904,9 +2904,14 @@ Each fixture specifies:
 
 The Rust implementation can be validated against the TypeScript original without coupling to implementation details.
 
-### Extension System
+### Retained Extension Library APIs (not the normal CLI)
 
-Pi supports legacy JS/TS extensions via an embedded QuickJS runtime. Unlike
+This section documents retained extension-library behavior. The normal
+executable does not discover or run extensions; old `pi --extension*`
+examples below are historical and are rejected by the executable. Direct
+library/SDK callers may still instantiate the independent extension APIs.
+
+The retained library APIs support legacy JS/TS extensions via an embedded QuickJS runtime. Unlike
 traditional plugin systems, extensions run in a **sandboxed, capability-gated**
 environment with no ambient OS access:
 

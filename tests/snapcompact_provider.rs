@@ -11,10 +11,11 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
 use pi::agent::{Agent, AgentConfig};
 use pi::compaction_snap::{
     COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, SnapFrame, SnapPayload, attach_frames,
-    strip_snapcompact_images,
+    png_encode, strip_snapcompact_images,
 };
 use pi::model::{ContentBlock, Message, UserContent, UserMessage};
 use pi::provider::{Context, Provider, StreamOptions};
@@ -57,6 +58,16 @@ impl Provider for CapturingProvider {
     }
 }
 
+fn valid_frame(color: [u8; 3]) -> SnapFrame {
+    let pixels = color.repeat((FRAME_W * FRAME_H) as usize);
+    SnapFrame {
+        png: base64::engine::general_purpose::STANDARD
+            .encode(png_encode(FRAME_W, FRAME_H, &pixels)),
+        width: FRAME_W,
+        height: FRAME_H,
+    }
+}
+
 fn summary_with_two_frames() -> Message {
     let summary_text =
         format!("{COMPACTION_SUMMARY_PREFIX}compact body{COMPACTION_SUMMARY_SUFFIX}");
@@ -64,19 +75,30 @@ fn summary_with_two_frames() -> Message {
         content: UserContent::Text(summary_text),
         timestamp: 42,
     });
-    let payload = SnapPayload::new(vec![
-        SnapFrame {
-            png: "QUFB".to_string(),
-            width: FRAME_W,
-            height: FRAME_H,
-        },
-        SnapFrame {
-            png: "QkJC".to_string(),
-            width: FRAME_W,
-            height: FRAME_H,
-        },
-    ]);
-    attach_frames(base, Some(&payload))
+    let frames = vec![valid_frame([255, 0, 0]), valid_frame([0, 0, 255])];
+    assert_ne!(frames[0].png, frames[1].png, "frames must be distinct PNGs");
+    assert!(
+        frames
+            .iter()
+            .all(|frame| (frame.width, frame.height) == (FRAME_W, FRAME_H))
+    );
+    let payload = SnapPayload::new(frames.clone());
+    let attached = attach_frames(base, Some(&payload));
+    let Message::User(user) = &attached else {
+        panic!("attached summary must remain a user message");
+    };
+    let UserContent::Blocks(blocks) = &user.content else {
+        panic!("summary and frames must be attached before model filtering");
+    };
+    assert_eq!(blocks.len(), 3, "summary plus exactly two frame blocks");
+    assert!(matches!(&blocks[0], ContentBlock::Text(text)
+        if text.text.starts_with(COMPACTION_SUMMARY_PREFIX)));
+    for (block, frame) in blocks[1..].iter().zip(&frames) {
+        assert!(matches!(block, ContentBlock::Image(image)
+            if image.mime_type == "image/png" && image.data == frame.png));
+    }
+    assert_eq!(image_block_count(std::slice::from_ref(&attached)), 2);
+    attached
 }
 
 const FRAME_W: u32 = 10;

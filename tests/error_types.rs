@@ -849,7 +849,7 @@ fn hints_extension() {
     let err = Error::extension("manifest missing name");
     let h = err.hints();
     assert_summary_contains(&h, "Extension failed");
-    assert_any_hint_contains(&h, "--no-extensions");
+    assert_any_hint_contains(&h, "workspace trust settings");
     assert_context_value_contains(&h, "details", "manifest missing name");
 }
 

@@ -400,7 +400,7 @@ fn public_cell_deadline_owns_completion_and_retired_kernel_state() {
         assert!(provider.dropped.load(Ordering::Acquire));
         assert_eq!(out.details.unwrap()["judgments"]["attempts"][0]["status"],"incomplete");
         let next = tool.execute("fresh",json!({"kernel":"js","code":"typeof beforeCompletion"}),None).await.unwrap();
-        assert_eq!(text(&next).trim(),"undefined");
+        assert_eq!(text(&next).trim_end(), "(js kernel started)\n\"undefined\"");
     });
     assert!(started.elapsed() < std::time::Duration::from_secs(15));
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
@@ -415,7 +415,7 @@ fn completed_and_caught_requests_remain_in_host_receipts() {
         "try {await tool.call('__pi_complete',{prompt:'first'})} catch(e){}; await tool.call('__pi_complete',{prompt:'second'}); 'handled'"
     }),None)).unwrap();
     assert!(!out.is_error, "{}", text(&out));
-    assert_eq!(text(&out).trim(), "handled");
+    assert_eq!(text(&out).trim_end(), "(js kernel started)\n\"handled\"");
     let details = out.details.unwrap();
     assert_eq!(details["judgments"]["attempts"][0]["status"], "failed");
     assert_eq!(details["judgments"]["attempts"][1]["status"], "completed");
@@ -469,7 +469,12 @@ fn typed_extraction_feeds_native_reads_and_retains_data_in_both_kernels() {
                 .await
                 .unwrap();
             assert!(!out.is_error, "{}", text(&out));
-            assert_eq!(text(&out).trim().to_ascii_lowercase(), "true");
+            let expected = if kernel == "js" {
+                "(js kernel started)\ntrue"
+            } else {
+                "(kernel started)\nTrue"
+            };
+            assert_eq!(text(&out).trim_end(), expected);
             assert_eq!(
                 out.details.unwrap()["judgments"]["attempts"][0]["status"],
                 "completed"
@@ -483,7 +488,7 @@ fn typed_extraction_feeds_native_reads_and_retains_data_in_both_kernels() {
                 )
                 .await
                 .unwrap();
-            assert_eq!(text(&out).trim(), "7");
+            assert_eq!(text(&out).trim_end(), "7");
             assert!(out.details.unwrap().get("judgments").is_none());
         });
         let requests = provider.requests.lock().unwrap();
@@ -684,7 +689,12 @@ fn caught_schema_failure_retains_kernel_state_and_failed_native_receipt() {
                 .await
                 .unwrap();
             assert!(!out.is_error, "{}", text(&out));
-            assert_eq!(text(&out).trim(), "42");
+            let expected = if kernel == "js" {
+                "(js kernel started)\n42"
+            } else {
+                "(kernel started)\n42"
+            };
+            assert_eq!(text(&out).trim_end(), expected);
             assert_eq!(
                 out.details.unwrap()["judgments"]["attempts"][0]["status"],
                 "failed"
@@ -693,7 +703,7 @@ fn caught_schema_failure_retains_kernel_state_and_failed_native_receipt() {
                 .execute("kept", json!({"kernel":kernel,"code":"kept"}), None)
                 .await
                 .unwrap();
-            assert_eq!(text(&out).trim(), "41");
+            assert_eq!(text(&out).trim_end(), "41");
         });
         assert_eq!(provider.requests.lock().unwrap().len(), 1);
     }

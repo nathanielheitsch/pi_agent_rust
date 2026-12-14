@@ -12,7 +12,6 @@
     "--api-key",
     "test-key",
     "--no-tools",
-    "--no-extensions",
     "--no-skills",
     "--no-prompt-templates",
     "--no-themes",

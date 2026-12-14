@@ -158,13 +158,35 @@ impl Drop for Stage<'_> {
 
 /// Publish an in-memory artifact through the same bounded streaming path.
 pub fn publish(target: &OutputTarget, bytes: &[u8], tool: &str) -> Result<()> {
+    publish_bytes(target, bytes, false, tool)
+}
+
+/// Publish bytes from a completed browser transfer whose identity, byte count,
+/// source and policy have already been verified. Empty files additionally require
+/// descriptor-confined publication; pathname-only platforms fail closed.
+pub fn publish_verified_browser_download(
+    target: &OutputTarget,
+    bytes: &[u8],
+    tool: &str,
+) -> Result<()> {
+    #[cfg(not(all(unix, not(any(target_os = "espidf", target_os = "redox")))))]
     if bytes.is_empty() {
+        return Err(error(
+            tool,
+            "verified empty browser downloads are unsupported without descriptor-confined publication",
+        ));
+    }
+    publish_bytes(target, bytes, true, tool)
+}
+
+fn publish_bytes(target: &OutputTarget, bytes: &[u8], allow_empty: bool, tool: &str) -> Result<()> {
+    if bytes.is_empty() && !allow_empty {
         return Err(error(tool, "refusing to publish an empty artifact"));
     }
     let limit = u64::try_from(bytes.len())
         .map_err(|_| error(tool, "artifact byte count is not representable"))?;
     let mut source = bytes;
-    publish_from_reader(target, &mut source, limit, tool).map(|_| ())
+    publish_reader(target, &mut source, limit, allow_empty, tool).map(|_| ())
 }
 
 fn check_owner(owner: &crate::agent_cx::AgentCx, tool: &str) -> Result<()> {
@@ -179,6 +201,7 @@ fn copy_bounded(
     source: &mut dyn Read,
     destination: &mut dyn Write,
     limit: u64,
+    allow_empty: bool,
     owner: &crate::agent_cx::AgentCx,
     tool: &str,
 ) -> Result<u64> {
@@ -201,7 +224,7 @@ fn copy_bounded(
         };
         check_owner(owner, tool)?;
         if read == 0 {
-            if total == 0 {
+            if total == 0 && !allow_empty {
                 return Err(error(tool, "refusing to publish an empty artifact"));
             }
             return Ok(total);
@@ -222,11 +245,21 @@ fn copy_bounded(
 /// commit as [`publish`]. EOF, size admission and sync precede publication.
 /// Cancellation is checked between chunks and before publication, not inside a
 /// blocking syscall; directories created along the way may remain on failure.
-#[cfg(all(unix, not(any(target_os = "espidf", target_os = "redox"))))]
 pub fn publish_from_reader(
     target: &OutputTarget,
     source: &mut dyn Read,
     max_bytes: u64,
+    tool: &str,
+) -> Result<u64> {
+    publish_reader(target, source, max_bytes, false, tool)
+}
+
+#[cfg(all(unix, not(any(target_os = "espidf", target_os = "redox"))))]
+fn publish_reader(
+    target: &OutputTarget,
+    source: &mut dyn Read,
+    max_bytes: u64,
+    allow_empty: bool,
     tool: &str,
 ) -> Result<u64> {
     use rustix::fs::{AtFlags, Mode, OFlags};
@@ -311,7 +344,7 @@ pub fn publish_from_reader(
         name: stage_name.clone(),
     };
     let mut file = std::fs::File::from(stage_fd);
-    let bytes = copy_bounded(source, &mut file, max_bytes, &owner, tool)?;
+    let bytes = copy_bounded(source, &mut file, max_bytes, allow_empty, &owner, tool)?;
     file.sync_all()
         .map_err(|failure| error(tool, format!("cannot write artifact: {failure}")))?;
     check_owner(&owner, tool)?;
@@ -332,10 +365,11 @@ pub fn publish_from_reader(
 }
 
 #[cfg(not(all(unix, not(any(target_os = "espidf", target_os = "redox")))))]
-pub fn publish_from_reader(
+fn publish_reader(
     target: &OutputTarget,
     source: &mut dyn Read,
     max_bytes: u64,
+    allow_empty: bool,
     tool: &str,
 ) -> Result<u64> {
     let owner = crate::agent_cx::AgentCx::for_current_or_request();
@@ -360,7 +394,7 @@ pub fn publish_from_reader(
     }
     let mut staged = tempfile::NamedTempFile::new_in(&canonical_parent)
         .map_err(|failure| error(tool, format!("cannot stage artifact: {failure}")))?;
-    let bytes = copy_bounded(source, &mut staged, max_bytes, &owner, tool)?;
+    let bytes = copy_bounded(source, &mut staged, max_bytes, allow_empty, &owner, tool)?;
     staged
         .as_file()
         .sync_all()
@@ -389,6 +423,199 @@ pub fn publish_from_reader(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_publishers_reject_empty_even_with_a_zero_budget() -> Result<()> {
+        fn check_empty_reader_rejected(
+            target: &OutputTarget,
+            root: &Path,
+            max_bytes: u64,
+        ) -> Result<()> {
+            let failure = publish_from_reader(target, &mut std::io::empty(), max_bytes, "test")
+                .err()
+                .ok_or_else(|| {
+                    error(
+                        "test",
+                        format!("empty reader accepted at budget {max_bytes}"),
+                    )
+                })?;
+            if !failure.to_string().contains("empty artifact") {
+                return Err(error(
+                    "test",
+                    format!("wrong empty-reader error at budget {max_bytes}: {failure}"),
+                ));
+            }
+            if target.path().exists() {
+                return Err(error(
+                    "test",
+                    format!("empty reader published a destination at budget {max_bytes}"),
+                ));
+            }
+            if std::fs::read_dir(root)?.count() != 0 {
+                return Err(error(
+                    "test",
+                    format!("empty reader left a destination or stage at budget {max_bytes}"),
+                ));
+            }
+            Ok(())
+        }
+
+        let root = tempfile::tempdir()?;
+        let target = resolve_new(root.path(), "result.bin", "test")?;
+        let failure = publish(&target, b"", "test")
+            .err()
+            .ok_or_else(|| error("test", "ordinary publisher accepted an empty artifact"))?;
+        if !failure.to_string().contains("empty artifact") {
+            return Err(error(
+                "test",
+                format!("wrong empty-publisher error: {failure}"),
+            ));
+        }
+        check_empty_reader_rejected(&target, root.path(), 0)?;
+        check_empty_reader_rejected(&target, root.path(), 4)?;
+        let failure = publish_from_reader(&target, &mut &b"x"[..], 0, "test")
+            .err()
+            .ok_or_else(|| error("test", "zero-budget reader accepted a nonempty source"))?;
+        if !failure.to_string().contains("exceeds 0 bytes") {
+            return Err(error(
+                "test",
+                format!("wrong zero-budget overflow error: {failure}"),
+            ));
+        }
+        if std::fs::read_dir(root.path())?.count() != 0 {
+            return Err(error(
+                "test",
+                "zero-budget overflow left a destination or stage",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(any(target_os = "espidf", target_os = "redox"))))]
+    #[test]
+    fn verified_empty_download_is_create_only_and_leaves_no_stage() {
+        let root = tempfile::tempdir().unwrap();
+        let target = resolve_new(root.path(), "nested/empty.bin", "test").unwrap();
+        publish_verified_browser_download(&target, b"", "test").unwrap();
+        assert_eq!(std::fs::read(target.path()).unwrap(), b"");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(root.path().join("nested"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(publish_verified_browser_download(&target, b"", "test").is_err());
+        assert_eq!(std::fs::read(target.path()).unwrap(), b"");
+        assert_eq!(
+            std::fs::read_dir(root.path().join("nested"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(all(unix, not(any(target_os = "espidf", target_os = "redox"))))]
+    #[test]
+    fn verified_empty_download_does_not_clobber_a_raced_in_file() {
+        let root = tempfile::tempdir().unwrap();
+        let target = resolve_new(root.path(), "result.bin", "test").unwrap();
+        std::fs::write(target.path(), b"keep").unwrap();
+        assert!(publish_verified_browser_download(&target, b"", "test").is_err());
+        assert_eq!(std::fs::read(target.path()).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(all(unix, not(any(target_os = "espidf", target_os = "redox"))))]
+    #[test]
+    fn verified_empty_download_cannot_publish_after_cancellation() {
+        let root = tempfile::tempdir().unwrap();
+        let target = resolve_new(root.path(), "result.bin", "test").unwrap();
+        let owner = crate::agent_cx::AgentCx::for_testing();
+        let _current = owner.cx().clone().set_current_restricted();
+        owner.set_cancel_requested(true);
+        let failure = publish_verified_browser_download(&target, b"", "test").unwrap_err();
+        assert!(failure.to_string().contains("cancelled"));
+        assert!(!target.path().exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(all(unix, not(any(target_os = "espidf", target_os = "redox"))))]
+    #[test]
+    fn verified_empty_download_rejects_raced_in_symlink_paths() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let leaf = resolve_new(root.path(), "leaf.bin", "test").unwrap();
+        let missing = outside.path().join("missing.bin");
+        symlink(&missing, leaf.path()).unwrap();
+        assert!(publish_verified_browser_download(&leaf, b"", "test").is_err());
+        assert_eq!(std::fs::read_link(leaf.path()).unwrap(), missing);
+        let nested = resolve_new(root.path(), "nested/result.bin", "test").unwrap();
+        symlink(outside.path(), root.path().join("nested")).unwrap();
+        assert!(publish_verified_browser_download(&nested, b"", "test").is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(all(unix, not(any(target_os = "espidf", target_os = "redox"))))]
+    #[test]
+    fn verified_empty_download_rejects_replacement_workspace() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("workspace");
+        let moved = parent.path().join("original-workspace");
+        std::fs::create_dir(&root).unwrap();
+        let target = resolve_new(&root, "result.bin", "test").unwrap();
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let failure = publish_verified_browser_download(&target, b"", "test").unwrap_err();
+        assert!(failure.to_string().contains("workspace root changed"));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0);
+    }
+
+    #[cfg(not(all(unix, not(any(target_os = "espidf", target_os = "redox")))))]
+    #[test]
+    fn verified_empty_download_is_unsupported_without_descriptor_confinement() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("workspace");
+        let moved = parent.path().join("original-workspace");
+        std::fs::create_dir(&root).unwrap();
+        let target = resolve_new(&root, "nested/empty.bin", "test").unwrap();
+        let failure = publish_verified_browser_download(&target, b"", "test").unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains("unsupported without descriptor-confined publication")
+        );
+        assert!(!target.path().exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let failure = publish_verified_browser_download(&target, b"", "test").unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains("unsupported without descriptor-confined publication")
+        );
+        assert!(!target.path().exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0);
+
+        let failure = publish(&target, b"", "test").unwrap_err();
+        assert!(failure.to_string().contains("empty artifact"));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let ordinary = resolve_new(&root, "ordinary.bin", "test").unwrap();
+        let failure = publish_from_reader(&ordinary, &mut std::io::empty(), 0, "test").unwrap_err();
+        assert!(failure.to_string().contains("empty artifact"));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+
+        publish_verified_browser_download(&ordinary, b"nonempty", "test").unwrap();
+        assert_eq!(std::fs::read(ordinary.path()).unwrap(), b"nonempty");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0);
+    }
 
     #[test]
     fn reader_publication_preserves_large_binary_data_with_small_reads() {

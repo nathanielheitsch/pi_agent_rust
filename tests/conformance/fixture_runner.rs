@@ -14,7 +14,7 @@ use crate::conformance::{
     FixtureFile, SetupStep, TestCase, TestResult, validate_expected_with_goldens,
 };
 use clap::error::ErrorKind;
-use pi::cli::{Cli, Commands, ExtensionCliFlag, parse_with_extension_flags};
+use pi::cli::{Cli, Commands};
 use pi::model::ContentBlock;
 use pi::tools::Tool;
 use serde_json::{Value, json};
@@ -759,13 +759,13 @@ fn run_cli_test_case(case: &TestCase, case_name: &str) -> TestResult {
     let mut details: Option<Value> = None;
     let mut parse_error: Option<String> = None;
 
-    match parse_with_extension_flags(cli_args) {
-        Ok(parsed) => {
+    match pi::cli::parse_args(cli_args) {
+        Ok(cli) => {
             // Handle custom --version flag (since clap's is disabled)
-            if parsed.cli.version {
+            if cli.version {
                 content = format!("pi {}", env!("CARGO_PKG_VERSION"));
             }
-            details = Some(cli_details(&parsed.cli, &parsed.extension_flags));
+            details = Some(cli_details(&cli));
         }
         Err(err) => match err.kind() {
             ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
@@ -826,7 +826,7 @@ fn run_cli_test_case(case: &TestCase, case_name: &str) -> TestResult {
     }
 }
 
-fn cli_details(cli: &Cli, extension_flags: &[ExtensionCliFlag]) -> Value {
+fn cli_details(cli: &Cli) -> Value {
     json!({
         "version": cli.version,
         "provider": cli.provider.clone(),
@@ -851,13 +851,6 @@ fn cli_details(cli: &Cli, extension_flags: &[ExtensionCliFlag]) -> Value {
         "verbose": cli.verbose,
         "no_tools": cli.no_tools,
         "tools": cli.tools.clone(),
-        "extension": cli.extension.clone(),
-        "extension_flags": extension_flags_value(extension_flags),
-        "no_extensions": cli.no_extensions,
-        "extension_policy": cli.extension_policy.clone(),
-        "explain_extension_policy": cli.explain_extension_policy,
-        "repair_policy": cli.repair_policy.clone(),
-        "explain_repair_policy": cli.explain_repair_policy,
         "skill": cli.skill.clone(),
         "no_skills": cli.no_skills,
         "prompt_template": cli.prompt_template.clone(),
@@ -884,20 +877,6 @@ fn cli_details(cli: &Cli, extension_flags: &[ExtensionCliFlag]) -> Value {
     })
 }
 
-fn extension_flags_value(extension_flags: &[ExtensionCliFlag]) -> Value {
-    Value::Array(
-        extension_flags
-            .iter()
-            .map(|flag| {
-                json!({
-                    "name": flag.name.clone(),
-                    "value": flag.value.clone(),
-                })
-            })
-            .collect(),
-    )
-}
-
 fn list_models_value(list_models: Option<&Option<String>>) -> Value {
     match list_models {
         None => Value::Null,
@@ -909,23 +888,6 @@ fn list_models_value(list_models: Option<&Option<String>>) -> Value {
 #[allow(clippy::too_many_lines)]
 fn command_value(command: Option<&Commands>) -> Value {
     match command {
-        Some(Commands::Install { source, local }) => json!({
-            "name": "install",
-            "source": source,
-            "local": local,
-        }),
-        Some(Commands::Remove { source, local }) => json!({
-            "name": "remove",
-            "source": source,
-            "local": local,
-        }),
-        Some(Commands::Update { source }) => json!({
-            "name": "update",
-            "source": source,
-        }),
-        Some(Commands::UpdateIndex) => json!({
-            "name": "update-index",
-        }),
         Some(Commands::Worktree {
             action,
             older_than_days,
@@ -998,32 +960,11 @@ fn command_value(command: Option<&Commands>) -> Value {
         Some(Commands::Config { .. }) => json!({
             "name": "config",
         }),
-        Some(Commands::Search {
-            query,
-            tag,
-            sort,
-            limit,
-        }) => json!({
-            "name": "search",
-            "query": query,
-            "tag": tag,
-            "sort": sort,
-            "limit": limit,
-        }),
-        Some(Commands::Info { name }) => json!({
-            "name": "info",
-            "extension": name,
-        }),
-        Some(Commands::Doctor {
-            path,
-            format,
-            policy,
-            ..
-        }) => json!({
+        Some(Commands::Doctor { format, fix, only }) => json!({
             "name": "doctor",
-            "path": path,
             "format": format,
-            "policy": policy,
+            "fix": fix,
+            "only": only,
         }),
         Some(Commands::Usage { format, refresh }) => json!({
             "name": "usage",

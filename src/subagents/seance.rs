@@ -847,7 +847,6 @@ mod tests {
         for flag in [
             "--no-tools",
             "--no-mcp",
-            "--no-extensions",
             "--no-skills",
             "--no-context-files",
             "--no-prompt-templates",

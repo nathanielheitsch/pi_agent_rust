@@ -1,60 +1,31 @@
-//! E2E: extension observation-event parity across every agent-driving surface
-//! (bd-82331).
+//! E2E: native read-turn completion and extension inactivity across agent surfaces.
 //!
-//! ## What this proves that the inventory test cannot
+//! Every driven surface receives the same trusted workspace `.pi/extensions` fixture,
+//! but no explicit extension argument. A standalone SDK session loads the exact fixture
+//! as a control. Each binary surface must complete the cassette-backed native `read`
+//! turn, persist its read result, and emit no callback sentinel from the fixture.
 //!
-//! `tests/extension_event_routing.rs` reads the source and checks that every
-//! surface still makes the routing call. That catches a surface being added or
-//! rewritten without it, and it caught nothing when `/new` and `/resume` built
-//! replacement sessions with no runtime to dispatch onto — because the routing
-//! call was right where the table said it should be, in a file that correctly
-//! declares `routes: false`, and the session handed to it simply could not use
-//! it. Only running a real extension through a real turn finds that class.
-//!
-//! So: one fixture extension, one scripted turn with a streaming assistant
-//! message and a tool call, driven through every surface, and the event streams
-//! compared.
-//!
-//! ## How the events are observed
-//!
-//! Through pi's own log, not through the extension. An extension cannot report
-//! what it received in a way that works on all five surfaces: its `node:fs` is
-//! a sandboxed VFS whose writes need not reach the host disk, and its stdout is
-//! swallowed by both TUIs. `ExtensionManager::dispatch_event_value` and
-//! `dispatch_event_batch` both emit `ext.event.start` at info, which is the
-//! host's own record of what it handed to extensions — after the hook check, so
-//! a logged line means an extension really was called. `TuiAwareLogWriter`
-//! sends that to stderr normally and to `<global_dir>/logs/tui.log` while a TUI
-//! owns the terminal, which is exactly the two collection points below.
-//!
-//! ## What is compared, and what deliberately is not
-//!
-//! Observation events reach extensions by two internal routes with independent
-//! timing: coalescable kinds (`message_update`, `tool_execution_update`) go
-//! through the in-flight/pending path, everything else through a batch drain.
-//! Their interleaving is therefore not deterministic and asserting on it would
-//! buy a flaky test in exchange for nothing. What is deterministic, and what
-//! this asserts:
-//!
-//! - the ORDERED sequence of non-coalescable observation events, which share
-//!   one buffer and preserve arrival order;
-//! - the SET of observation kinds delivered, which is the actual subject of
-//!   bd-82331 — a surface that routes nothing has an empty set;
-//! - that the four lifecycle events arrive on every surface, since they take
-//!   the in-loop route and must not depend on the surface at all.
-//!
-//! Coalesced event COUNTS are recorded in the artifact but not asserted equal:
-//! dropping duplicates is what the coalescer is for, and how many survive
-//! depends on scheduling.
+//! Runtime extension-event equality is intentionally retired for the binary. The
+//! parser and synthetic evaluator tests below remain as legacy detector checks; the
+//! live acceptance verdict now reports native completion/read evidence and callback
+//! inactivity rather than comparing observation-event streams.
 
 mod common;
 
-use common::TestHarness;
+use common::{TestHarness, run_async};
+use pi::extensions::{
+    ExtensionEventName, ExtensionManager, JsExtensionLoadSpec, JsExtensionRuntimeHandle,
+    PolicyProfile,
+};
+use pi::extensions_js::PiJsRuntimeConfig;
+use pi::tools::ToolRegistry;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Model id the cassette is recorded against.
 const VCR_MODEL: &str = "claude-sonnet-4-20250514";
@@ -67,9 +38,7 @@ const SAMPLE_FILE: &str = "parity-sample.txt";
 const SAMPLE_CONTENT: &str = "parity sample content\n";
 /// Tool call id used by the cassette.
 const TOOL_CALL_ID: &str = "toolu_parity_0001";
-/// Text the second scripted response streams back. Only the tmux-driven
-/// surfaces wait on it, and those are Unix-gated.
-#[cfg(unix)]
+/// Final assistant response expected after the scripted native read.
 const FINAL_TEXT: &str = "Parity done.";
 
 /// Observation events that are coalesced, so their counts are not comparable.
@@ -100,32 +69,35 @@ const BEHAVIOUR: &[&str] = &[
     "tool_result",
 ];
 
-/// A fixture extension that subscribes to everything and does nothing.
-///
-/// Subscribing is the whole point: `dispatch_agent_event_lazy` returns before
-/// serializing when no extension has a hook for an event, so an extension that
-/// registers no handlers would make every surface look identical and empty.
-/// The handlers are deliberately inert — this test is about delivery, not about
-/// what an extension does with what it receives.
-fn fixture_extension_source() -> String {
-    let mut names: Vec<&str> = Vec::new();
-    names.extend_from_slice(LIFECYCLE);
-    names.extend_from_slice(BEHAVIOUR);
-    names.extend_from_slice(ORDERED_OBSERVATION);
-    names.extend_from_slice(COALESCABLE);
-    let list = names
-        .iter()
-        .map(|name| format!("\"{name}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
+/// Shared marker fixture used to positively test initialization and callbacks in the SDK.
+/// Each generated copy uses an absolute sink and cwd confined to its own disposable workspace.
+fn fixture_extension_source(workspace: &Path) -> String {
+    let cwd =
+        serde_json::to_string(&workspace.display().to_string()).expect("serialize marker cwd");
+    let marker = |event: &str| {
+        serde_json::to_string(
+            &workspace
+                .join(format!(".parity-extension-markers-{event}"))
+                .display()
+                .to_string(),
+        )
+        .expect("serialize marker path")
+    };
+    let init_marker = marker("init");
+    let session_start_marker = marker("session_start");
+    let agent_start_marker = marker("agent_start");
     format!(
-        r"export default function (pi) {{
-  const observed = async (_event, _ctx) => {{}};
-  for (const name of [{list}]) {{
-    pi.on(name, observed);
-  }}
-}}
-"
+        r#"export default async function init(pi) {{
+  const record = async (path) => {{
+    const result = await pi.exec("touch", [path], {{ cwd: {cwd} }});
+    if (result.code !== 0 || result.killed) {{
+      throw new Error("marker exec failed: " + JSON.stringify(result));
+    }}
+  }};
+  await record({init_marker});
+  pi.on("session_start", async () => {{ await record({session_start_marker}); }});
+  pi.on("agent_start", async () => {{ await record({agent_start_marker}); }});
+}}"#
     )
 }
 
@@ -300,6 +272,78 @@ fn log_tail(log: &str) -> Vec<String> {
         .collect()
 }
 
+fn assert_session_contains_read_result(sessions: &Path, surface: &str) {
+    fn session_has_read_result(path: &Path, surface: &str) -> bool {
+        let entries = std::fs::read_dir(path).unwrap_or_else(|err| {
+            panic!(
+                "cannot read {surface} session directory {}: {err}",
+                path.display()
+            )
+        });
+        for entry in entries {
+            let path = entry.expect("read session directory entry").path();
+            if path.is_dir() {
+                if session_has_read_result(&path, surface) {
+                    return true;
+                }
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let contents = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+                panic!("cannot read persisted session {}: {err}", path.display())
+            });
+            for line in contents.lines() {
+                let entry: Value = serde_json::from_str(line).unwrap_or_else(|err| {
+                    panic!("invalid JSONL session entry in {}: {err}", path.display())
+                });
+                let is_native_read_result = entry.get("type").and_then(Value::as_str)
+                    == Some("message")
+                    && entry.pointer("/message/role").and_then(Value::as_str) == Some("toolResult")
+                    && entry.pointer("/message/toolName").and_then(Value::as_str) == Some("read")
+                    && entry.pointer("/message/isError").and_then(Value::as_bool) == Some(false)
+                    && entry
+                        .pointer("/message/content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|blocks| {
+                            blocks.iter().any(|block| {
+                                block.get("type").and_then(Value::as_str) == Some("text")
+                                    && block.get("text").and_then(Value::as_str).is_some_and(
+                                        |text| text.contains(SAMPLE_CONTENT.trim_end()),
+                                    )
+                            })
+                        });
+                if is_native_read_result {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    assert!(
+        session_has_read_result(sessions, surface),
+        "{surface} did not persist a structured successful read toolResult under {}",
+        sessions.display()
+    );
+}
+
+fn assert_no_extension_markers(workdir: &Path, surface: &str) {
+    for event in ["init", "session_start", "agent_start"] {
+        let marker = workdir.join(format!(".parity-extension-markers-{event}"));
+        assert!(
+            !marker.try_exists().unwrap_or_else(|err| {
+                panic!(
+                    "cannot check {surface} extension marker {}: {err}",
+                    marker.display()
+                )
+            }),
+            "{surface} initialized or invoked the ambient extension; marker exists at {}",
+            marker.display()
+        );
+    }
+}
+
 fn pi_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_pi"))
 }
@@ -428,10 +472,9 @@ fn write_parity_cassette(dir: &Path, read_path: &str) -> PathBuf {
 
 /// Arguments every surface shares. Only the surface selector differs.
 ///
-/// Extensions are ON (that is the subject), and everything else that could
-/// vary between runs is OFF: skills, prompt templates, themes and migrations
-/// all add startup work and none of it changes event routing.
-fn common_args(extension_path: &Path) -> Vec<String> {
+/// Ambient trusted-workspace surfaces run permissively so the SDK marker sink would
+/// be observable if initialization happened; sessions remain enabled (no --no-session).
+fn common_args() -> Vec<String> {
     vec![
         "--provider".to_string(),
         "anthropic".to_string(),
@@ -439,8 +482,7 @@ fn common_args(extension_path: &Path) -> Vec<String> {
         VCR_MODEL.to_string(),
         "--tools".to_string(),
         "read".to_string(),
-        "--extension".to_string(),
-        extension_path.display().to_string(),
+        "--trust".to_string(),
         "--no-skills".to_string(),
         "--no-prompt-templates".to_string(),
         "--no-themes".to_string(),
@@ -489,6 +531,7 @@ fn apply_common_env(command: &mut Command, agent_dir: &Path, cassette_dir: &Path
     command
         .env("PI_CODING_AGENT_DIR", agent_dir)
         .env("PI_CONFIG_PATH", &settings_path)
+        // Sessions stay enabled; this explicit directory is parsed below for read toolResult.
         .env("PI_SESSIONS_DIR", agent_dir.join("sessions"))
         .env("PI_PACKAGE_DIR", agent_dir.join("packages"))
         .env("PI_TEST_MODE", "1")
@@ -501,7 +544,7 @@ fn apply_common_env(command: &mut Command, agent_dir: &Path, cassette_dir: &Path
         // request is a sha256 and nothing else, which costs a full build cycle
         // to identify.
         .env("VCR_DEBUG_BODY_FILE", agent_dir.join("vcr-bodies.txt"))
-        .env("RUST_LOG", "pi=info");
+        .env("RUST_LOG", "pi=info,pijs.ext.log=info");
 }
 
 /// Drive `pi -p`, optionally in JSON output mode, and collect what it logged.
@@ -513,7 +556,6 @@ fn run_print_surface(
     workdir: &Path,
     agent_dir: &Path,
     cassette_dir: &Path,
-    extension_path: &Path,
     json_output: bool,
 ) -> SurfaceRun {
     // Flags first, prompt last. `Cli::args` is `trailing_var_arg`, so every
@@ -524,9 +566,13 @@ fn run_print_surface(
     // and a default model and thinking budget in a body that was supposed to be
     // pinned by --model and --thinking.
     let mut command = Command::new(pi_binary()); // ubs:ignore false positive: Cargo provides the compiled test binary path.
-    command.arg("-p").args(common_args(extension_path));
+    command
+        .arg("-p")
+        .args(common_args())
+        .arg("--session-dir")
+        .arg(agent_dir.join("sessions"));
     if json_output {
-        command.args(["--output-format", "json"]);
+        command.args(["--mode", "json"]);
     }
     command.arg(PROMPT);
     apply_common_env(&mut command, agent_dir, cassette_dir);
@@ -549,6 +595,11 @@ fn run_print_surface(
         std::fs::read_to_string(agent_dir.join("vcr-bodies.txt"))
             .unwrap_or_else(|err| format!("(no VCR body dump: {err})"))
     );
+    assert!(
+        stdout.contains(FINAL_TEXT),
+        "{name} completed without the scripted assistant response: {stdout}"
+    );
+    assert_session_contains_read_result(&agent_dir.join("sessions"), name);
 
     let names = parse_dispatched_events(&stderr);
     SurfaceRun {
@@ -556,96 +607,172 @@ fn run_print_surface(
         owner: owner.to_string(),
         outcome: Some(SurfaceEvents::from_names(names)),
         skip_reason: None,
-        raw: stderr
-            .lines()
-            .map(strip_ansi)
-            .filter(|line| line.contains("ext.event.start"))
-            .collect(),
+        raw: stderr.lines().map(strip_ansi).collect(),
         log_tail: log_tail(&stderr),
     }
 }
 
-/// Drive `pi --rpc` through one prompt request and collect what it logged.
+/// Read a piped stream on a helper thread so neither RPC channel can block the other.
+fn rpc_line_reader<R: std::io::Read + Send + 'static>(
+    stream: R,
+) -> std::sync::mpsc::Receiver<std::io::Result<String>> {
+    use std::io::{BufRead as _, BufReader};
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stream).lines() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// Await both the correlated prompt acknowledgment and the turn terminal event.
+fn await_rpc_turn(
+    lines: &std::sync::mpsc::Receiver<std::io::Result<String>>,
+) -> Result<(String, Value, Value), String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+    const TURN_TIMEOUT: Duration = Duration::from_secs(60);
+    let start = Instant::now();
+    let mut transcript = String::new();
+    let mut response = None;
+    let mut agent_end = None;
+    while response.is_none() || agent_end.is_none() {
+        let remaining = TURN_TIMEOUT.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err("timed out awaiting prompt response and agent_end".into());
+        }
+        let line = match lines.recv_timeout(remaining) {
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => return Err(format!("reading RPC stdout: {error}")),
+            Err(RecvTimeoutError::Timeout) => {
+                return Err("timed out awaiting prompt response and agent_end".into());
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("RPC stdout closed before turn completion".into());
+            }
+        };
+        transcript.push_str(&line);
+        transcript.push('\n');
+        let value: Value = serde_json::from_str(&line)
+            .map_err(|error| format!("invalid RPC JSON: {error}: {line}"))?;
+        match value.get("type").and_then(Value::as_str) {
+            Some("response") if value["id"] == "parity-prompt" => response = Some(value),
+            Some("agent_end") => agent_end = Some(value),
+            _ => {}
+        }
+    }
+    Ok((
+        transcript,
+        response.expect("response observed"),
+        agent_end.expect("agent_end observed"),
+    ))
+}
+
+/// Extract text from the terminal assistant message included in `agent_end`.
+fn rpc_final_assistant_text(agent_end: &Value) -> String {
+    agent_end["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "assistant")
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect()
+}
+
+/// Drive pi RPC through one prompt request and collect what it logged.
 fn run_rpc_surface(
     harness: &TestHarness,
     workdir: &Path,
     agent_dir: &Path,
     cassette_dir: &Path,
-    extension_path: &Path,
 ) -> SurfaceRun {
-    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::io::Write as _;
+    use std::time::Duration;
 
     let mut command = Command::new(pi_binary()); // ubs:ignore false positive: Cargo provides the compiled test binary path.
-    command.arg("--rpc").args(common_args(extension_path));
+    command.arg("--rpc").args(common_args());
     apply_common_env(&mut command, agent_dir, cassette_dir);
     command
         .current_dir(workdir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-    let mut child = command.spawn().expect("spawn pi --rpc");
-    {
-        let stdin = child.stdin.as_mut().expect("rpc stdin");
-        let request = json!({
-            "id": "parity-prompt",
-            "type": "prompt",
-            "message": PROMPT,
-        });
-        writeln!(stdin, "{request}").expect("write rpc prompt");
-        stdin.flush().expect("flush rpc prompt");
-    }
-
-    // Read until the reply to our request arrives, then close stdin so the
-    // process exits on EOF. Reading to EOF first would deadlock: the RPC loop
-    // keeps stdin open waiting for more requests.
-    let stdout = child.stdout.take().expect("rpc stdout");
-    let mut reader = BufReader::new(stdout);
-    let mut transcript = String::new();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader.read_line(&mut line).expect("read rpc stdout");
-        if read == 0 {
-            break;
-        }
-        transcript.push_str(&line);
-        if serde_json::from_str::<Value>(line.trim())
-            .ok()
-            .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_string))
-            .is_some_and(|id| id == "parity-prompt")
-        {
-            break;
-        }
-    }
+    let mut child = command.spawn().expect("spawn pi RPC");
+    let stdout_lines = rpc_line_reader(child.stdout.take().expect("rpc stdout"));
+    let mut stderr_pipe = child.stderr.take().expect("rpc stderr");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut stderr = Vec::new();
+        std::io::Read::read_to_end(&mut stderr_pipe, &mut stderr).map(|_| stderr)
+    });
+    let request = json!({"id":"parity-prompt","type":"prompt","message":PROMPT});
+    let write_result = child
+        .stdin
+        .as_mut()
+        .expect("rpc stdin")
+        .write_all(format!("{request}\n").as_bytes())
+        .and_then(|()| child.stdin.as_mut().expect("rpc stdin").flush());
+    let turn = write_result
+        .map_err(|error| format!("writing RPC prompt: {error}"))
+        .and_then(|()| await_rpc_turn(&stdout_lines));
     drop(child.stdin.take());
-    let output = child.wait_with_output().expect("wait for pi --rpc");
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if turn.is_err() {
+        let _ = child.kill();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut exited = false;
+    while std::time::Instant::now() < deadline {
+        if child.try_wait().expect("poll pi RPC").is_some() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !exited {
+        let _ = child.kill();
+    }
+    let status = child.wait().expect("reap pi RPC");
+    let stderr = stderr_reader
+        .join()
+        .expect("join RPC stderr reader")
+        .expect("read RPC stderr");
+    let stderr = String::from_utf8_lossy(&stderr).into_owned();
+    let (transcript, response, agent_end) =
+        turn.unwrap_or_else(|error| panic!("{error}; stderr: {stderr}"));
+    assert!(exited, "pi RPC did not exit after stdin EOF: {stderr}");
+    assert!(
+        status.success(),
+        "pi RPC process failed after its prompt: {stderr}"
+    );
+    assert_eq!(response["success"], true, "RPC prompt failed: {response}");
+    assert!(agent_end["error"].is_null(), "RPC turn failed: {agent_end}");
+    let final_text = rpc_final_assistant_text(&agent_end);
+    assert!(
+        final_text.contains(FINAL_TEXT),
+        "RPC native turn missed final assistant response: {final_text:?}; transcript: {transcript}"
+    );
     harness
         .log()
         .info_ctx("surface", "rpc surface finished", |ctx| {
-            ctx.push(("status".into(), format!("{:?}", output.status.code())));
+            ctx.push(("status".into(), format!("{:?}", status.code())));
             ctx.push((
                 "transcript_lines".into(),
                 transcript.lines().count().to_string(),
             ));
         });
-    assert!(
-        !transcript.trim().is_empty(),
-        "pi --rpc produced no response to the prompt request.\nstderr:\n{stderr}"
-    );
-
+    // The binary runner sets PI_SESSIONS_DIR to agent_dir/sessions; do not disable it.
+    assert_session_contains_read_result(&agent_dir.join("sessions"), "rpc");
     let names = parse_dispatched_events(&stderr);
     SurfaceRun {
         name: "rpc".to_string(),
         owner: "src/rpc.rs".to_string(),
         outcome: Some(SurfaceEvents::from_names(names)),
         skip_reason: None,
-        raw: stderr
-            .lines()
-            .map(strip_ansi)
-            .filter(|line| line.contains("ext.event.start"))
-            .collect(),
+        raw: stderr.lines().map(strip_ansi).collect(),
         log_tail: log_tail(&stderr),
     }
 }
@@ -664,10 +791,7 @@ fn run_tmux_surface(name: &str, owner: &str, classic: bool) -> Option<SurfaceRun
     let mut session = TuiSession::new(&format!("extension_event_parity_{name}"))?;
     let workdir = session.harness.temp_dir().to_path_buf();
     std::fs::write(workdir.join(SAMPLE_FILE), SAMPLE_CONTENT).expect("write sample file");
-    let extension_path = session.harness.create_file(
-        "parity-extension.mjs",
-        fixture_extension_source().as_bytes(),
-    );
+    write_ambient_fixture(&workdir);
     let cassette_dir = session.harness.temp_path("vcr");
     write_parity_cassette(&cassette_dir, SAMPLE_FILE);
 
@@ -682,13 +806,14 @@ fn run_tmux_surface(name: &str, owner: &str, classic: bool) -> Option<SurfaceRun
     session.set_env("PI_VCR_TEST_NAME", VCR_TEST_NAME);
     // TuiSession sets RUST_LOG=info by default, which would bury the records
     // under everything else pi logs at info during startup.
-    session.set_env("RUST_LOG", "pi=info");
+    session.set_env("RUST_LOG", "pi=info,pijs.ext.log=info");
+    // TuiSession sets PI_SESSIONS_DIR to <harness>/env/sessions; this remains enabled.
 
     let mut args: Vec<String> = Vec::new();
     if classic {
         args.push("--classic".to_string());
     }
-    args.extend(common_args(&extension_path));
+    args.extend(common_args());
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     session.launch(&arg_refs);
 
@@ -697,7 +822,12 @@ fn run_tmux_surface(name: &str, owner: &str, classic: bool) -> Option<SurfaceRun
         &["Welcome to Pi!", "pi interactive stack"],
         Duration::from_secs(30),
     );
-    session.send_text_and_wait("parity_turn", PROMPT, FINAL_TEXT, Duration::from_secs(60));
+    let pane =
+        session.send_text_and_wait("parity_turn", PROMPT, FINAL_TEXT, Duration::from_secs(60));
+    assert!(
+        pane.contains(FINAL_TEXT),
+        "{name} did not complete the native turn: {pane}"
+    );
     session.exit_gracefully();
     session.write_artifacts();
 
@@ -711,17 +841,15 @@ fn run_tmux_surface(name: &str, owner: &str, classic: bool) -> Option<SurfaceRun
         log_path.display()
     );
     let log = std::fs::read_to_string(&log_path).expect(&missing_log);
+    assert_no_extension_markers(&workdir, name);
+    assert_session_contains_read_result(&workdir.join("env/sessions"), name);
     let names = parse_dispatched_events(&log);
     Some(SurfaceRun {
         name: name.to_string(),
         owner: owner.to_string(),
         outcome: Some(SurfaceEvents::from_names(names)),
         skip_reason: None,
-        raw: log
-            .lines()
-            .map(strip_ansi)
-            .filter(|line| line.contains("ext.event.start"))
-            .collect(),
+        raw: log.lines().map(strip_ansi).collect(),
         log_tail: log_tail(&log),
     })
 }
@@ -915,22 +1043,18 @@ fn evaluate_parity(runs: &[SurfaceRun]) -> ParityOutcome {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn extension_observation_events_are_identical_on_every_surface() {
+fn native_turns_complete_without_extension_callbacks_across_surfaces() {
     let harness = TestHarness::new("extension_event_parity");
-    harness.section("drive every surface through one identical turn");
-
-    let workdir = harness.create_dir("workspace");
-    std::fs::write(workdir.join(SAMPLE_FILE), SAMPLE_CONTENT).expect("write sample file");
-    let extension_path = harness.create_file(
-        "parity-extension.mjs",
-        fixture_extension_source().as_bytes(),
-    );
-    harness.record_artifact("parity-extension.mjs", &extension_path);
+    harness.section("drive native read turns with trusted ambient extension markers");
     let cassette_dir = harness.temp_path("vcr");
     let cassette_path = write_parity_cassette(&cassette_dir, SAMPLE_FILE);
     harness.record_artifact("extension_event_parity.cassette.json", &cassette_path);
 
-    let mut runs: Vec<SurfaceRun> = Vec::new();
+    let control_workspace = harness.create_dir("sdk-control-workspace");
+    let control_fixture = write_ambient_fixture(&control_workspace);
+    assert_sdk_positive_control(&control_fixture, &control_workspace);
+
+    let mut runs = Vec::new();
     for surface in SURFACES {
         if surface.needs_tmux {
             let classic = surface.name == "classic-tui";
@@ -941,8 +1065,7 @@ fn extension_observation_events_are_identical_on_every_surface() {
                         owner: surface.owner.to_string(),
                         outcome: None,
                         skip_reason: Some(
-                            "tmux is not available on this host; this surface was not driven"
-                                .to_string(),
+                            "tmux unavailable; interactive surface not driven".to_string(),
                         ),
                         raw: Vec::new(),
                         log_tail: Vec::new(),
@@ -951,17 +1074,13 @@ fn extension_observation_events_are_identical_on_every_surface() {
             );
             continue;
         }
-        // Each surface gets its own agent dir so one surface's session files
-        // and logs can never be read as another's.
+        let workdir = harness.create_dir(format!("workspace-{}", surface.name));
+        let fixture = write_ambient_fixture(&workdir);
+        harness.record_artifact(format!("{}-ambient-extension.mjs", surface.name), fixture);
+        std::fs::write(workdir.join(SAMPLE_FILE), SAMPLE_CONTENT).expect("write sample input");
         let agent_dir = harness.create_dir(format!("agent-{}", surface.name));
         let run = if surface.name == "rpc" {
-            run_rpc_surface(
-                &harness,
-                &workdir,
-                &agent_dir,
-                &cassette_dir,
-                &extension_path,
-            )
+            run_rpc_surface(&harness, &workdir, &agent_dir, &cassette_dir)
         } else {
             run_print_surface(
                 &harness,
@@ -970,73 +1089,93 @@ fn extension_observation_events_are_identical_on_every_surface() {
                 &workdir,
                 &agent_dir,
                 &cassette_dir,
-                &extension_path,
                 surface.name == "print-json",
             )
         };
+        assert_no_extension_markers(&workdir, surface.name);
         runs.push(run);
     }
-
-    let driven = runs.iter().filter(|run| run.outcome.is_some()).count();
-    assert!(
-        driven >= 3,
-        "at least the three non-tmux surfaces must be driven; got {driven}"
-    );
-
-    let outcome = evaluate_parity(&runs);
-    write_parity_artifact(&harness, &runs, &outcome.verdicts);
-
-    assert!(
-        outcome.silent.is_empty(),
-        "a surface loaded an extension and routed no observation events to it — this is bd-82331 \
-         happening again:\n{}\n\nThe per-surface artifact (extension_event_parity.jsonl) has the \
-         full event list for every surface.",
-        outcome.silent.join("\n")
-    );
-    assert!(
-        outcome.divergences.is_empty(),
-        "extension observation events differ between surfaces. Same extension, same scripted \
-         turn, different delivery:\n\n{}\nThe per-surface artifact \
-         (extension_event_parity.jsonl) has the full ordered event list, per-kind counts and the \
-         raw dispatch records for every surface.",
-        outcome.divergences.join("\n")
-    );
-
-    // The in-loop route must be surface-independent. If this fails while the
-    // observation comparison passes, the two halves have drifted apart and the
-    // split this whole design rests on is no longer true.
-    let driven_runs: Vec<&SurfaceRun> = runs.iter().filter(|run| run.outcome.is_some()).collect();
-    for run in &driven_runs {
-        let events = run.outcome.as_ref().expect("driven surface has events");
-        for name in LIFECYCLE {
-            assert!(
-                events.lifecycle.contains(*name),
-                "{} ({}) never received the lifecycle event {name}, which is dispatched from \
-                 inside the agent loop and cannot depend on the surface",
-                run.name,
-                run.owner
-            );
-        }
+    let required = ["print-text", "print-json", "rpc"];
+    for name in required {
+        assert!(
+            runs.iter()
+                .any(|run| run.name == name && run.outcome.is_some()),
+            "required non-tmux native surface {name} was not driven"
+        );
     }
+    assert!(
+        runs.iter().filter(|run| run.outcome.is_some()).count() >= required.len(),
+        "all three required non-tmux surfaces must run"
+    );
+    let verdicts = runs
+        .iter()
+        .map(|run| {
+            (
+                run.name.clone(),
+                if run.outcome.is_some() {
+                    "PASS: native read succeeded; extension init and callbacks absent".to_string()
+                } else {
+                    "SKIPPED".to_string()
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    write_parity_artifact(&harness, &runs, &verdicts);
+}
 
-    // Behaviour hooks are the other in-loop half. bd-82331 scoped itself around
-    // these being unaffected; this is what makes that a checked claim rather
-    // than a remembered one.
-    let behaviour_baseline = driven_runs[0];
-    let baseline_behaviour = &behaviour_baseline
-        .outcome
-        .as_ref()
-        .expect("driven surface has events")
-        .behaviour;
-    for run in driven_runs.iter().skip(1) {
-        let events = run.outcome.as_ref().expect("driven surface has events");
-        assert_eq!(
-            &events.behaviour, baseline_behaviour,
-            "{} ({}) received a different set of in-loop behaviour hooks than {} ({}). These are \
-             dispatched from inside the agent loop and must not vary by surface; a difference \
-             here means one of them has moved onto the per-surface route, which is how the \
-             observation half broke in the first place.",
-            run.name, run.owner, behaviour_baseline.name, behaviour_baseline.owner
+fn write_ambient_fixture(workspace: &Path) -> PathBuf {
+    let fixture = workspace.join(".pi/extensions/parity-extension.mjs");
+    std::fs::create_dir_all(fixture.parent().expect("fixture parent"))
+        .expect("create trusted extension dir");
+    std::fs::write(&fixture, fixture_extension_source(workspace))
+        .expect("write ambient extension fixture");
+    fixture
+}
+
+fn assert_sdk_positive_control(extension_path: &Path, control_project: &Path) {
+    let manager = ExtensionManager::new();
+    manager.set_cwd(control_project.display().to_string());
+    let tools = Arc::new(ToolRegistry::new(&[], control_project, None));
+    let runtime_config = PiJsRuntimeConfig {
+        cwd: control_project.display().to_string(),
+        ..Default::default()
+    };
+    let spec = JsExtensionLoadSpec::from_entry_path(extension_path)
+        .expect("parse exact ambient marker fixture for SDK control");
+    let manager_for_runtime = manager;
+    run_async(async move {
+        let runtime = JsExtensionRuntimeHandle::start_with_policy(
+            runtime_config,
+            tools,
+            manager_for_runtime.clone(),
+            PolicyProfile::Permissive.to_policy(),
+        )
+        .await
+        .expect("start SDK positive-control extension runtime");
+        manager_for_runtime.set_js_runtime(runtime);
+        manager_for_runtime
+            .load_js_extensions(vec![spec])
+            .await
+            .expect("load exact extension fixture through SDK control");
+        manager_for_runtime
+            .dispatch_event(ExtensionEventName::SessionStart, None)
+            .await
+            .expect("dispatch SDK control session_start event");
+        manager_for_runtime
+            .dispatch_event(ExtensionEventName::AgentStart, None)
+            .await
+            .expect("dispatch SDK control agent_start event");
+        assert!(
+            manager_for_runtime.shutdown(Duration::from_secs(3)).await,
+            "SDK positive-control runtime should shut down cleanly"
+        );
+    });
+    for event in ["init", "session_start", "agent_start"] {
+        let marker = control_project.join(format!(".parity-extension-markers-{event}"));
+        assert!(
+            marker.is_file(),
+            "SDK control did not create {} via pi.exec with explicit cwd/argv",
+            marker.display()
         );
     }
 }

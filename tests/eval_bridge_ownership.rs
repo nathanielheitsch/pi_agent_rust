@@ -179,7 +179,7 @@ finally:
             .await
             .unwrap_err();
         assert!(
-            broken.to_string().contains("EVAL_BRIDGE_PROTOCOL"),
+            broken.to_string().contains("EVAL_PROTOCOL: expected output, not another request or completion, during Python tool wait"),
             "{broken}"
         );
         assert!(broken.to_string().contains("EVAL_STATE_RESET"), "{broken}");

@@ -320,7 +320,6 @@ impl RpcDifferentialTester {
                 RPC_TEST_PROVIDER,
                 "--model",
                 RPC_TEST_MODEL,
-                "--no-extensions",
                 "--no-skills",
                 "--no-prompt-templates",
                 "--no-themes",

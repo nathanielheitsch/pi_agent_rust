@@ -8,7 +8,8 @@
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::package_manager::{
-    PackageManager, PackageScope, ResolveExtensionSourcesOptions, ResolvedResource, ResourceOrigin,
+    PackageManager, PackageScope, ResolveExtensionSourcesOptions, ResolveRoots, ResolvedResource,
+    ResourceOrigin,
 };
 use crate::theme::{MAX_RESOURCE_FILE_BYTES, Theme};
 use serde_json::{Value, json};
@@ -297,16 +298,10 @@ impl ResourceLoader {
         config: &Config,
         cli: &ResourceCliOptions,
     ) -> Result<Self> {
-        let enable_skill_commands = config.enable_skill_commands();
-
-        // Skip the expensive package/settings resolution when every resource
-        // category is disabled (--no-extensions --no-skills etc.) and there are
-        // no explicit CLI `-e` sources.  This avoids reading settings.json,
-        // running npm lookups, and hitting the network on startup when the user
-        // explicitly opted out of all configured resources (Issue #38).
+        // Avoid resolving settings/packages when all categories are disabled and there are no
+        // explicit extension sources; this preserves the existing opt-out fast path.
         let skip_configured_resolution =
             cli.all_configured_resources_disabled() && cli.extension_paths.is_empty();
-
         let resolved = if skip_configured_resolution {
             crate::package_manager::ResolvedPaths::default()
         } else {
@@ -327,6 +322,68 @@ impl ResourceLoader {
             .await?
         };
 
+        Self::load_resolved(cwd, config, cli, resolved, cli_extensions, true)
+    }
+
+    /// Load only declarative skills, prompts, and themes from installed packages.
+    ///
+    /// Unlike [`Self::load`], this path never resolves extension sources, uses npm/Git,
+    /// or scans extension resources. `cli.extension_paths` and extension resources
+    /// returned by package resolution are intentionally ignored; explicit skill,
+    /// prompt, and theme paths retain their normal validation and precedence.
+    pub async fn load_declarative(
+        manager: &PackageManager,
+        cwd: &Path,
+        config: &Config,
+        cli: &ResourceCliOptions,
+    ) -> Result<Self> {
+        Self::load_declarative_with_roots(manager, cwd, config, cli, None).await
+    }
+
+    async fn load_declarative_with_roots(
+        manager: &PackageManager,
+        cwd: &Path,
+        config: &Config,
+        cli: &ResourceCliOptions,
+        roots: Option<ResolveRoots>,
+    ) -> Result<Self> {
+        // Do not touch settings or package metadata when all declarative configured
+        // resources are disabled; explicit CLI paths are still loaded below.
+        let skip_configured_resolution = cli.no_skills && cli.no_prompt_templates && cli.no_themes;
+        let resolved = if skip_configured_resolution {
+            crate::package_manager::ResolvedPaths::default()
+        } else {
+            let manager = manager.clone();
+            asupersync::runtime::spawn_blocking_io(move || {
+                let result = roots.map_or_else(
+                    || manager.resolve_declarative_resources_blocking(),
+                    |roots| manager.resolve_declarative_resources_with_roots_blocking(&roots),
+                );
+                Ok::<_, std::io::Error>(result)
+            })
+            .await??
+        };
+
+        Self::load_resolved(
+            cwd,
+            config,
+            cli,
+            resolved,
+            crate::package_manager::ResolvedPaths::default(),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn load_resolved(
+        cwd: &Path,
+        config: &Config,
+        cli: &ResourceCliOptions,
+        resolved: crate::package_manager::ResolvedPaths,
+        cli_extensions: crate::package_manager::ResolvedPaths,
+        include_extensions: bool,
+    ) -> Result<Self> {
+        let enable_skill_commands = config.enable_skill_commands();
         validate_non_empty_cli_inputs(&cli.skill_paths, "skill path")?;
         let explicit_skill_paths = dedupe_paths(
             cli.skill_paths
@@ -358,22 +415,19 @@ impl ResourceLoader {
         // - explicit CLI resources win over everything else
         // - CLI `-e` resources outrank configured/project/global/package resources
         // - project directories outrank global directories, which outrank installed packages
-        // - `--no-skills` / `--no-prompt-templates` / `--no-themes` only disable configured
-        //   resources; explicit CLI paths and CLI `-e` resources still participate
+        // - `--no-*` only disables configured resources; explicit paths still participate
         let skill_paths = merge_resource_paths(
             &explicit_skill_paths,
             cli_extensions.skills,
             resolved.skills,
             !cli.no_skills,
         );
-
         let prompt_paths = merge_resource_paths(
             &explicit_prompt_paths,
             cli_extensions.prompts,
             resolved.prompts,
             !cli.no_prompt_templates,
         );
-
         let theme_paths = merge_resource_paths(
             &explicit_theme_paths,
             cli_extensions.themes,
@@ -381,17 +435,17 @@ impl ResourceLoader {
             !cli.no_themes,
         );
 
-        // Extension entries:
-        // - `--no-extensions` disables configured + auto discovery but still allows CLI `-e` sources.
-        // - Deduplicate by canonical extension ID so that transpiled cache copies
-        //   in `~/.pi/agent/cache/modules/` don't cause command collisions with
-        //   the original source `.ts` extensions (Issue #37).
-        let extension_entries = dedupe_extension_entries_by_id(merge_resource_paths(
-            &[],
-            cli_extensions.extensions,
-            resolved.extensions,
-            !cli.no_extensions,
-        ));
+        // The declarative-only entry does not inspect extension paths or entries.
+        let extension_entries = if include_extensions {
+            dedupe_extension_entries_by_id(merge_resource_paths(
+                &[],
+                cli_extensions.extensions,
+                resolved.extensions,
+                !cli.no_extensions,
+            ))
+        } else {
+            Vec::new()
+        };
 
         // Load skills, prompt templates, and themes in parallel — they are independent
         // filesystem walks that benefit from overlapped I/O on multi-core machines.
@@ -2652,6 +2706,166 @@ mod tests {
             .build()
             .expect("build runtime");
         runtime.block_on(future)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn declarative_loader_uses_local_package_assets_and_ignores_extensions() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let cwd = temp_dir.path().join("project");
+        let package = temp_dir.path().join("local-package");
+        let global_base = temp_dir.path().join("global");
+        let project_base = cwd.join(".pi");
+        let global_settings = temp_dir.path().join("global-settings.json");
+        let project_settings = project_base.join("settings.json");
+        fs::create_dir_all(&cwd).expect("create project");
+        fs::create_dir_all(&global_base).expect("create global resource root");
+        fs::create_dir_all(&project_base).expect("create project settings directory");
+
+        let package_skill = package.join("skills/from-package/SKILL.md");
+        let package_prompt = package.join("prompts/from-package.md");
+        let package_theme = package.join("themes/from-package.json");
+        let inert_extension = package.join("extensions/inert.js");
+        let explicit_skill = temp_dir.path().join("explicit-skill/SKILL.md");
+        let explicit_theme = temp_dir.path().join("explicit-theme.json");
+        for path in [
+            package_skill.as_path(),
+            package_prompt.as_path(),
+            package_theme.as_path(),
+            inert_extension.as_path(),
+            explicit_skill.as_path(),
+            explicit_theme.as_path(),
+        ] {
+            fs::create_dir_all(path.parent().expect("resource parent")).expect("create parent");
+        }
+        fs::write(
+            &package_skill,
+            "---\nname: from-package\ndescription: Installed local skill\n---\nPackage skill\n",
+        )
+        .expect("write package skill");
+        fs::write(&package_prompt, "Package prompt body\n").expect("write package prompt");
+        fs::write(
+            &package_theme,
+            serde_json::to_vec(&Theme::dark()).expect("serialize package theme"),
+        )
+        .expect("write package theme");
+        fs::write(&inert_extension, "not parsed as a declarative resource\n")
+            .expect("write inert extension");
+        fs::write(
+            &explicit_skill,
+            "---\nname: explicit-skill\ndescription: Explicit skill\n---\nExplicit skill\n",
+        )
+        .expect("write explicit skill");
+        fs::write(
+            &explicit_theme,
+            serde_json::to_vec(&Theme::dark()).expect("serialize explicit theme"),
+        )
+        .expect("write explicit theme");
+
+        fs::write(&global_settings, r#"{"packages":[]}"#).expect("write global settings");
+        fs::write(
+            &project_settings,
+            serde_json::to_vec(&json!({
+                "packages": [{
+                    "source": package.to_string_lossy(),
+                    "skills": ["skills/from-package/SKILL.md"],
+                    "prompts": ["prompts/from-package.md"],
+                    "themes": ["themes/from-package.json"],
+                    "extensions": ["extensions/inert.js"]
+                }]
+            }))
+            .expect("serialize project settings"),
+        )
+        .expect("write project settings");
+
+        let manager = PackageManager::new(cwd.clone());
+        let roots = ResolveRoots {
+            global_settings_path: global_settings,
+            project_settings_path: project_settings,
+            global_base_dir: global_base,
+            project_base_dir: project_base,
+            project_settings_enabled: true,
+        };
+        let cli = ResourceCliOptions {
+            no_skills: true,
+            no_prompt_templates: false,
+            no_extensions: false,
+            no_themes: true,
+            skill_paths: vec![explicit_skill.to_string_lossy().into_owned()],
+            prompt_paths: Vec::new(),
+            // This nonexistent extension path must not be resolved by the declarative entry.
+            extension_paths: vec![
+                temp_dir
+                    .path()
+                    .join("missing-extension")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            theme_paths: vec![explicit_theme.to_string_lossy().into_owned()],
+        };
+        let loader = run_async(ResourceLoader::load_declarative_with_roots(
+            &manager,
+            &cwd,
+            &Config::default(),
+            &cli,
+            Some(roots.clone()),
+        ))
+        .expect("declarative-only loading should ignore extension paths");
+
+        assert_eq!(loader.skills().len(), 1);
+        assert_eq!(loader.skills()[0].file_path, explicit_skill);
+        assert_eq!(loader.prompts().len(), 1);
+        assert_eq!(loader.prompts()[0].file_path, package_prompt);
+        assert_eq!(loader.themes().len(), 1);
+        assert_eq!(loader.themes()[0].file_path, explicit_theme);
+        assert!(loader.extensions().is_empty());
+        // This malformed project settings document would make package resolution fail.
+        // With all declarative categories disabled, explicit native paths must load without
+        // consulting configured package sources.
+        fs::write(
+            &roots.project_settings_path,
+            r#"{"packages":[{"source":"npm:"}"#,
+        )
+        .expect("write malformed package source settings");
+        let disabled_cli = ResourceCliOptions {
+            no_skills: true,
+            no_prompt_templates: true,
+            no_extensions: true,
+            no_themes: true,
+            skill_paths: vec![explicit_skill.to_string_lossy().into_owned()],
+            prompt_paths: vec![package_prompt.to_string_lossy().into_owned()],
+            extension_paths: cli.extension_paths,
+            theme_paths: vec![explicit_theme.to_string_lossy().into_owned()],
+        };
+        let explicit_only_loader = run_async(ResourceLoader::load_declarative_with_roots(
+            &manager,
+            &cwd,
+            &Config::default(),
+            &disabled_cli,
+            Some(roots.clone()),
+        ))
+        .expect("all-disabled declarative loading must skip malformed package settings");
+        assert_eq!(explicit_only_loader.skills().len(), 1);
+        assert_eq!(explicit_only_loader.skills()[0].file_path, explicit_skill);
+        assert_eq!(explicit_only_loader.prompts().len(), 1);
+        assert_eq!(explicit_only_loader.prompts()[0].file_path, package_prompt);
+        assert_eq!(explicit_only_loader.themes().len(), 1);
+        assert_eq!(explicit_only_loader.themes()[0].file_path, explicit_theme);
+        assert!(explicit_only_loader.extensions().is_empty());
+        let mut resolving_cli = disabled_cli;
+        resolving_cli.no_skills = false;
+        let resolver_error = run_async(ResourceLoader::load_declarative_with_roots(
+            &manager,
+            &cwd,
+            &Config::default(),
+            &resolving_cli,
+            Some(roots),
+        ))
+        .expect_err("enabled declarative resolution should inspect the malformed settings");
+        assert!(matches!(
+            resolver_error,
+            Error::Config(message) if message.contains("Invalid JSON in settings file")
+        ));
     }
 
     #[test]

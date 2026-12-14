@@ -1,20 +1,15 @@
 #!/usr/bin/env bash
-# scripts/verify_local.sh — the fork's authoritative local quality gate.
-#
-# Replaces `dsr quality --tool pi_agent_rust` for this fork. DSR is upstream
-# (Dicklesworthstone) private release infrastructure: it lives outside the
-# repository, points at the upstream GitHub repo, and drives builds through a
-# remote RCH worker fleet that does not exist on this host, so four of its
-# seven lanes refuse with exit 103. See bd-rch-dsr-remote-refusal-hcjgg.
-#
-# Every lane here is the same command the upstream recipe registered, minus the
-# `rch exec` transport, so the evidence is equivalent — only executed locally.
+# scripts/verify_local.sh — authoritative local validation for maintained product code.
 #
 # Usage:
-#   scripts/verify_local.sh              # all lanes, fail-closed
-#   scripts/verify_local.sh --fast       # skip the two slow lanes (full test, installer)
+#   scripts/verify_local.sh              # maintained all-target suite + repo checks
+#   scripts/verify_local.sh --fast       # partial diagnostic: skips full tests
 #   scripts/verify_local.sh --strict-clippy  # run clippy -D warnings unconditionally
 #   scripts/verify_local.sh --json       # machine-readable per-lane result
+#
+# Full runs preserve all lane logs in a unique directory printed at startup.
+# DSR/RCH preflight and the upstream installer are archival/unsupported, not
+# current product acceptance criteria.
 #
 # Notes:
 #   * `--keep-going` enumerates whole-tree breakage in one pass instead of one
@@ -36,26 +31,22 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 1
 
-# Resolve the pinned toolchain named by rust-toolchain.toml and prefer it over
-# whatever cargo/rustc happen to be first on PATH.
-CHANNEL=""
-if [ -f rust-toolchain.toml ]; then
-  CHANNEL="$(grep -m1 '^channel' rust-toolchain.toml | cut -d'"' -f2)"
-fi
-TOOLCHAIN_BIN=""
-if [ -n "$CHANNEL" ]; then
-  for candidate in "${HOME}/.rustup/toolchains/${CHANNEL}-aarch64-apple-darwin/bin" \
-                   "${HOME}/.rustup/toolchains/${CHANNEL}/bin"; do
-    if [ -d "$candidate" ]; then TOOLCHAIN_BIN="$candidate"; break; fi
-  done
-fi
-if [ -n "$TOOLCHAIN_BIN" ]; then
+export TMPDIR="${TMPDIR:-/tmp}"
+
+if [[ "${1:-}" == "--cache-coordinated" ]]; then
+  shift
+  # Use the exact pinned bin directory selected by the cache coordinator for
+  # this shared target. Never fall back to ambient Cargo.
+  TOOLCHAIN_BIN="${BUILD_CACHE_TOOLCHAIN_BIN:-}"
+  if [ -z "$TOOLCHAIN_BIN" ] || [ ! -x "$TOOLCHAIN_BIN/cargo" ] || [ ! -x "$TOOLCHAIN_BIN/rustc" ]; then
+    printf '[gate] ERROR: cache coordinator did not provide the pinned Rust toolchain\n' >&2
+    exit 74
+  fi
   export PATH="$TOOLCHAIN_BIN:$PATH"
-elif command -v rustup >/dev/null 2>&1; then
-  printf '[gate] note: pinned toolchain %s not under ~/.rustup; using rustup resolution\n' "$CHANNEL" >&2
+  # The parent-command check is only a cooperative accidental-entry guard.
+  python3 "$ROOT/scripts/build_cache.py" check-parent-entry "$PPID" || exit $?
 else
-  printf '[gate] WARNING: no pinned toolchain and no rustup; using PATH cargo (%s), not the pinned nightly\n' \
-    "$(command -v cargo || echo none)" >&2
+  exec python3 "$ROOT/scripts/build_cache.py" gate --script "$ROOT/scripts/verify_local.sh" -- "$@"
 fi
 
 FAST=0
@@ -77,8 +68,14 @@ for arg in "$@"; do
   esac
 done
 
-# Establish temporary storage once and preserve it in every lane.
-export TMPDIR="${TMPDIR:-/tmp}"
+# The coordinator creates this retained directory before the gate and records
+# cache size/free space in it while holding the shared lease.
+LOG_DIR="${PI_BUILD_CACHE_RUN_DIR:-}"
+if [ -z "$LOG_DIR" ] || [ ! -d "$LOG_DIR" ]; then
+  printf '[gate] ERROR: coordinator did not provide a retained run directory\n' >&2
+  exit 74
+fi
+printf '[gate] logs: %s\n' "$LOG_DIR"
 
 # Deterministic environment: scrub inherited Pi session variables.
 ENV=(env -u PI_MODEL -u PI_PROVIDER -u PI_CODING_AGENT -u PI_SESSION_FILE
@@ -103,20 +100,25 @@ record_lane() {
 run_lane() {
   local name="$1"
   shift
-  local started_ms ended_ms exit_code log
+  local started_ms ended_ms exit_code tee_exit log lane_log
   started_ms=$(($(date +%s) * 1000))
-  log="$(mktemp)"
-  printf '[gate] %s\n' "$name"
-  "${ENV[@]}" "$@" >"$log" 2>&1
-  exit_code=$?
+  lane_log="${name//[^a-zA-Z0-9._-]/_}"
+  log="$LOG_DIR/${lane_log}.log"
+  printf '[gate] %s (log: %s)\n' "$name" "$log"
+  "${ENV[@]}" "$@" 2>&1 | tee "$log"
+  local -a lane_status=("${PIPESTATUS[@]}")
+  exit_code=${lane_status[0]}
+  tee_exit=${lane_status[1]}
+  if [ "$tee_exit" -ne 0 ]; then
+    printf '[gate]   log write failed (tee exit %d)\n' "$tee_exit" >&2
+    exit_code=1
+  fi
   ended_ms=$(($(date +%s) * 1000))
   if [ "$exit_code" -ne 0 ]; then
     printf '[gate]   ✗ %s (exit %d)\n' "$name" "$exit_code"
-    tail -25 "$log"
   else
     printf '[gate]   ✓ %s\n' "$name"
   fi
-  rm -f "$log"
   record_lane "$name" "$exit_code" "$((ended_ms - started_ms))"
 }
 
@@ -129,43 +131,42 @@ run_lane() {
 # --strict-clippy runs the unforgiving form and reports what it admits.
 run_clippy_lane() {
   local name="clippy (errors, plus warnings on changed lines)"
-  local started_ms ended_ms exit_code log errlog lane_exit=0
+  local started_ms ended_ms exit_code lane_exit=0 check_exit=0 log errlog
   started_ms=$(($(date +%s) * 1000))
-  log="$(mktemp)"
-  errlog="$(mktemp)"
-  printf '[gate] %s\n' "$name"
-  # JSON messages carry per-diagnostic spans, which is what makes changed-line
-  # attribution possible; the plain-text log has no machine-readable location.
-  # `--keep-going` still enumerates the whole tree in one pass.
+  log="$LOG_DIR/clippy.jsonl"
+  errlog="$LOG_DIR/clippy.stderr.log"
+  printf '[gate] %s (log: %s)\n' "$name" "$log"
   if [ "$STRICT_CLIPPY" -eq 1 ]; then
     "${ENV[@]}" cargo clippy --locked --all-targets --keep-going --message-format=json -- -D warnings >"$log" 2>"$errlog"
   else
     "${ENV[@]}" cargo clippy --locked --all-targets --keep-going --message-format=json >"$log" 2>"$errlog"
   fi
-  exit_code=$?
+  local -a lane_status=("${PIPESTATUS[@]}")
+  exit_code=${lane_status[0]}
   ended_ms=$(($(date +%s) * 1000))
-
-  if [ "$STRICT_CLIPPY" -eq 1 ]; then
-    # -D warnings already decides the verdict; the attribution report is context.
-    CLIPPY_LOG="$log" python3 scripts/check_clippy_changed_lines.py 2>&1 | sed 's/^/[gate]   /' | head -30 || true
-    if [ "$exit_code" -ne 0 ]; then
-      lane_exit=1
-      printf '[gate]   ✗ clippy --strict (-D warnings) failed\n'
-    else
-      printf '[gate]   ✓ clippy --strict: 0 warnings\n'
-    fi
-  else
-    if CLIPPY_LOG="$log" python3 scripts/check_clippy_changed_lines.py >"$errlog.clippy" 2>>"$errlog"; then
-      sed 's/^/[gate]   /' "$errlog" | head -8
-      printf '[gate]   ✓ clippy: no errors, no new warnings on changed lines\n'
-    else
-      lane_exit=1
-      sed 's/^/[gate]   /' "$errlog" | head -8
-      sed 's/^/[gate]   /' "$errlog.clippy" | head -40
-      printf '[gate]   ✗ clippy: errors, or new warnings on changed lines\n'
-    fi
+  if [ -s "$errlog" ]; then cat "$errlog" >&2; fi
+  if [ ! -f "$log" ] || [ ! -f "$errlog" ]; then
+    printf '[gate]   clippy log capture failed\n' >&2
+    exit_code=1
   fi
-  rm -f "$log" "$errlog" "$errlog.clippy"
+
+  if ! CLIPPY_LOG="$log" python3 scripts/check_clippy_changed_lines.py >"$LOG_DIR/clippy-changed-lines.log" 2>>"$errlog"; then
+    check_exit=1
+    cat "$LOG_DIR/clippy-changed-lines.log"
+  fi
+  if [ "$exit_code" -ne 0 ] || [ "$check_exit" -ne 0 ]; then
+    lane_exit=1
+    if [ "$STRICT_CLIPPY" -eq 1 ]; then
+      printf '[gate]   ✗ clippy --strict or changed-line attribution failed\n'
+    else
+      printf '[gate]   ✗ clippy: command failed, or changed-line warnings found\n'
+    fi
+  elif [ "$STRICT_CLIPPY" -eq 1 ]; then
+    printf '[gate]   ✓ clippy --strict: 0 warnings\n'
+  else
+    printf '[gate]   ✓ clippy: no errors, no new warnings on changed lines\n'
+  fi
+  [ "$exit_code" -ne 0 ] && lane_exit=1
   record_lane "$name" "$lane_exit" "$((ended_ms - started_ms))"
 }
 
@@ -181,21 +182,22 @@ if [ "$FAST" -eq 0 ]; then
     cargo test --locked --all-targets --no-fail-fast
 fi
 
-# 5-7. Repository gates that caught real defects and must stay mandatory.
+# Maintained repository invariants remain mandatory on full and --fast runs.
 run_lane "module reachability" python3 scripts/check_module_reachability.py
 run_lane "fixture read patience" python3 scripts/check_fixture_read_patience.py
-if [ "$FAST" -eq 0 ]; then
-  run_lane "installer regression" bash tests/installer_regression.sh
-fi
+run_lane "build-cache helper tests" python3 scripts/test_build_cache.py
 
 if [ "$JSON" -eq 1 ]; then
-  printf '{"source":"%s","failures":%d,"lanes":[' "$(git rev-parse HEAD 2>/dev/null)" "$FAILURES"
-  for i in "${!LANE_NAMES[@]}"; do
-    [ "$i" -gt 0 ] && printf ','
-    printf '{"name":%s,"exit":%d,"elapsed_ms":%d}' \
-      "\"${LANE_NAMES[$i]}\"" "${LANE_EXITS[$i]}" "${LANE_MS[$i]}"
-  done
-  printf ']}\n'
+  python3 - "$LOG_DIR" "$FAILURES" "$(git rev-parse HEAD 2>/dev/null)" "$(printf '%s\n' "${LANE_NAMES[@]}")" "$(printf '%s\n' "${LANE_EXITS[@]}")" "$(printf '%s\n' "${LANE_MS[@]}")" <<'PY'
+import json, os, re, sys
+log_dir, failures, source, names, exits, timings = sys.argv[1:]
+names, exits, timings = (arg.splitlines() for arg in (names, exits, timings))
+lanes = []
+for name, code, elapsed in zip(names, exits, timings):
+    log_name = "clippy.jsonl" if name.startswith("clippy ") else re.sub(r"[^a-zA-Z0-9._-]", "_", name) + ".log"
+    lanes.append({"name": name, "exit": int(code), "elapsed_ms": int(elapsed), "log": os.path.join(log_dir, log_name)})
+print(json.dumps({"source": source, "failures": int(failures), "log_dir": log_dir, "lanes": lanes}, separators=(",", ":")))
+PY
 fi
 
 if [ "$FAILURES" -ne 0 ]; then

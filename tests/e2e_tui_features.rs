@@ -60,7 +60,6 @@ fn minimal_interactive_args() -> Vec<&'static str> {
         "--no-tools",
         "--no-skills",
         "--no-prompt-templates",
-        "--no-extensions",
         "--no-themes",
         // Classic charmed stack: these scenarios assert its pane text; the
         // default FTUI stack has its own coverage in tests/e2e_ftui.rs.

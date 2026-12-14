@@ -6529,6 +6529,7 @@ mod stream_delta_batcher_tests {
     #[test]
     fn conversation_reset_syncs_runtime_model_and_thinking_from_session_header() {
         let (mut app, _event_rx) = build_test_app_with_provider(Arc::new(DummyProvider));
+        app.save_enabled = false;
         let mut next = model_entry("openai", "gpt-4o");
         next.model.reasoning = false;
         app.available_models.push(next.clone());

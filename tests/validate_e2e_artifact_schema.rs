@@ -866,11 +866,12 @@ fn test_infrastructure_has_redaction_functions() {
 }
 
 #[test]
-fn existing_artifact_retention_tests_cover_provider_workflows() {
+fn existing_artifact_retention_and_replay_targets_exist() {
     let test_files = [
         "tests/e2e_artifact_retention_triage.rs",
         "tests/ci_artifact_retention.rs",
-        "tests/e2e_replay_bundles.rs",
+        // This maintained target checks replay artifact shape/paths/redaction, not retention days.
+        "tests/e2e_replay_bundle_validation.rs",
     ];
 
     for file in &test_files {

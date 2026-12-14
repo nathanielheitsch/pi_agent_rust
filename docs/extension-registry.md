@@ -1,13 +1,17 @@
 # Extension Registry and Local Index
 
-This document defines Pi's *offline-first* extension discovery registry and the local on-disk index
-used by user-facing discovery commands (`pi search`, `pi info`) and refresh command (`pi update-index`).
+This document describes the extension-index library's offline-first discovery data and local on-disk index.
+
+Historical commands `pi search`, `pi info`, `pi update-index`, `pi install`, and `pi update` are retired
+or unavailable. Do not use them as working alternatives. The extension-index library retains search
+and refresh APIs, and package-manager library consumers may resolve index aliases; the executable CLI
+does not expose package install or update commands.
 
 Key goals:
 - No central server: data comes from public backends (npm + GitHub) plus curated seed data shipped
   with the Pi binary.
 - Offline-first: discovery must work on first run with zero network access.
-- Fail-open: network failures never break search or install; Pi always falls back to seed/cached data.
+- Fail-open: library search uses the seed or cached data when remote refresh fails.
 
 ## Concepts
 
@@ -84,27 +88,24 @@ Example:
 Field notes:
 - `id`: globally unique identifier within the index (stable key).
 - `name`: primary display identifier (often npm package name or repo name).
-- `installSource`: optional string compatible with Pi package manager (e.g. `npm:pkg@ver`,
-  `git:https://github.com/org/repo@ref`). If absent, the entry is discoverable but not directly
-  install-resolvable by id.
+- `installSource`: optional source identifier retained for package-manager library consumers (e.g.
+  `npm:pkg@ver` or `git:https://github.com/org/repo@ref`). It does not imply an available CLI install
+  command.
 
 ## Refresh Strategy
 
 ### When To Refresh
 
-- Auto-refresh when the cache is missing or older than 24 hours (available in store API; command-level
-  wiring can choose eager or lazy refresh behavior).
-- Manual refresh via `pi update-index`.
+- Library consumers may refresh a missing or stale cache; the former `pi update-index` CLI command is
+  retired and unavailable.
 
 ### Failure Semantics (Critical)
 
-Refreshing is *best-effort*:
-- Network errors MUST NOT fail discovery commands.
-- If refresh fails, Pi continues using the cached index (if present) or the seed index.
+Refreshing is best-effort for library consumers:
+- Network errors do not fail local index searches.
+- If refresh fails, consumers continue using the cached index (if present) or seed data.
 
-### Corruption Handling
-
-If the cached file cannot be parsed:
+## Corruption Handling
 - Warn (non-fatal).
 - Fall back to seed index.
 - Overwrite cache on next successful refresh.
@@ -123,25 +124,22 @@ Search is computed locally over cached data:
 
 The goal is "good enough" relevance without pulling in a heavy fuzzy-matching dependency.
 
-## Install Resolution by ID
+## Index Source Resolution
 
-For ergonomics, Pi should support:
-- `pi install <id-or-name>` for entries where `installSource` is present and the match is unique.
+The index library resolves a unique id/name to its `installSource` for consumers that use the
+package-manager APIs. The executable CLI does not expose `pi install` or `pi update`.
 
 Resolution rules:
 1. Exact match (case-insensitive) on `name`
 2. Exact match (case-insensitive) on `id`
 3. Provider-specific aliases (e.g. `npm/<name>`)
 
-If multiple entries match, Pi should refuse to guess and instruct the user to pass an explicit
-`npm:` or `git:` source string.
+If multiple entries match, library consumers should use an explicit `npm:` or `git:` source string.
 
 ## Current Runtime Wiring
 
 - `src/extension_index.rs` implements the local schema, bundled seed loading, cache staleness checks,
-  search scoring, id/name install source resolution, and remote refresh adapters for npm + GitHub.
+  search scoring, id/name source resolution, and remote refresh adapters for npm + GitHub.
 - `src/config.rs` provides `Config::extension_index_path()` with `PI_EXTENSION_INDEX_PATH` override.
-- `pi install`, `pi remove`, and `pi update <source>` now resolve shorthand id/name aliases through
-  the local index before delegating to package manager operations.
-- `pi update-index` performs a best-effort remote refresh and writes the merged cache to the local
-  extension-index path.
+- The former `pi update-index` command performed a best-effort remote refresh and wrote the merged
+  cache to the local extension-index path; that CLI entry point is retired.

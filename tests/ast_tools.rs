@@ -13,6 +13,7 @@
 
 mod common;
 
+use clap::Parser;
 use common::TestHarness;
 use common::logging::validate_jsonl_v2_only;
 use pi::model::ContentBlock;
@@ -801,9 +802,7 @@ fn ast_tools_are_gated_behind_tools_flag() {
     // Load modes (bd-cv653.1.6): the default built-in set enables the
     // structural tools as DISCOVERABLE (reachable via xdev, hidden from the
     // schema until promoted) — present but not schema-silent.
-    let defaults = pi::cli::parse_with_extension_flags(vec!["pi".to_string()])
-        .expect("default CLI parse")
-        .cli;
+    let defaults = pi::cli::Cli::try_parse_from(["pi"]).expect("default CLI parse");
     let names = defaults.enabled_tools();
     assert!(names.contains(&"ast_grep"));
     assert!(names.contains(&"ast_edit"));
@@ -813,13 +812,8 @@ fn ast_tools_are_gated_behind_tools_flag() {
     assert!(default_registry.is_discoverable("ast_edit"));
     assert!(!default_registry.is_discoverable("read"));
 
-    let cli = pi::cli::parse_with_extension_flags(vec![
-        "pi".to_string(),
-        "--tools".to_string(),
-        "read,ast_grep,ast_edit".to_string(),
-    ])
-    .expect("CLI parse with --tools")
-    .cli;
+    let cli = pi::cli::Cli::try_parse_from(["pi", "--tools", "read,ast_grep,ast_edit"])
+        .expect("CLI parse with --tools");
     assert_eq!(cli.enabled_tools(), vec!["read", "ast_grep", "ast_edit"]);
 
     harness.log().info("verify", "--tools gating enforced");

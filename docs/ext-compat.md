@@ -298,28 +298,19 @@ Extension access to sensitive APIs is governed by capability policies.
 | `balanced` (default) | Allowed | Allowed | Warned | Allowed |
 | `permissive` | Allowed | Allowed | Allowed | Allowed |
 
-Use `pi doctor <path> --policy <profile>` to check extension compatibility
-under a specific policy.
+The executable's `pi doctor` command is limited to native environment health checks; extension paths,
+`--policy`, and `--only extensions` are rejected as usage errors. Extension compatibility preflight
+remains available through the independent `pi::doctor::run_doctor` library API and its
+`DoctorOptions` policy override.
 
 ---
 
 ## 7. Preflight Analysis
 
-The `pi doctor` command performs static analysis on extensions before loading:
-
-```bash
-# Text output (default)
-pi doctor /path/to/extension
-
-# JSON for automation
-pi doctor /path/to/extension --format json
-
-# Markdown for documentation
-pi doctor /path/to/extension --format markdown
-
-# Check against specific policy
-pi doctor /path/to/extension --policy safe
-```
+The independent doctor library API performs static analysis on an explicitly supplied extension
+path before loading. It resolves policy from the caller-supplied workspace and supports an explicit
+policy override; it does not start an extension runtime. The executable `pi doctor` command does not
+expose this extension preflight surface.
 
 The report includes:
 - **Verdict**: PASS / WARN / FAIL
@@ -365,26 +356,9 @@ The report includes:
 
 ### For Extension Authors
 
-```bash
-# Check your extension
-pi doctor /path/to/your-extension
-
-# Check with strict policy
-pi doctor /path/to/your-extension --policy safe
-
-# View supported policy modes
-pi --explain-extension-policy
-```
-
-### For CI Integration
-
-```bash
-# JSON output for automated checks
-pi doctor /path/to/extension --format json | jq '.verdict'
-
-# Exit code is always 0 (verdict is in output, not exit code)
-# Parse the JSON verdict field for pass/fail decisions
-```
+Use the independent `pi::doctor::run_doctor` library API with `DoctorOptions` to analyze a supplied
+extension path and, when needed, an explicit policy override. The executable CLI intentionally does
+not offer extension preflight; its `pi doctor` command is for native environment diagnostics.
 
 ---
 
@@ -392,7 +366,7 @@ pi doctor /path/to/extension --format json | jq '.verdict'
 
 If your extension fails to load and you believe it should be compatible:
 
-1. Run `pi doctor /path/to/extension --format json` and capture the output.
+1. Use the independent doctor library API to capture a JSON report for the extension path.
 2. Check the findings array for specific error messages.
 3. If the failure is a missing module stub or shim gap, it may be eligible for
    a fix in the PiJS runtime.

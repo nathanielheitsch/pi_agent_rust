@@ -221,19 +221,31 @@ record the exact hold and leave the relevant Bead open.
   into extra copies and leaves old artifacts behind. Prefer a fixed toolchain,
   feature set, and flag set. `--locked` constrains dependency resolution; it does
   not fix feature selection or inherited compiler flags.
-- There is one shared checkout cache. Coordinate heavyweight validation with the
-  owner of the checkout and serialize it. Cargo's own build lock serializes
-  compilation inside that cache only; it does **not** serialize test processes,
-  fixture-writing lanes, or a second full gate started elsewhere.
-- No automatic deletion. Cargo's garbage collection prunes downloaded registry and
-  git dependencies under `CARGO_HOME`; nothing prunes stale build artifacts, so
-  `target/` is not bounded automatically. Never clear artifacts while a build is
-  active, and never launch more builds into disk pressure.
-- Cache maintenance is occasional, exclusive, and approval-gated: only when no
-  build or test is running and the user supplies the exact command. Review before
-  deleting with Cargo's dry run, e.g.
-  `cargo clean --dry-run --verbose --profile debug`, and never run cleanup to get
-  past a failing gate or to disturb another agent's in-flight work.
+- One canonical target is shared by all Git worktrees: `scripts/verify_local.sh` derives it from
+  `git-common-dir`'s main project worktree and sets `CARGO_TARGET_DIR` explicitly. A conflicting
+  or ambiguous inherited override fails; do not create per-agent/per-worktree caches.
+- The gate and cache maintenance use a persistent `fcntl.flock` lease in the common `.git/`
+  directory, outside `target/`. It is held through the whole gate, including test execution and
+  owned process-group exit even after the direct Cargo leader exits. A busy lease fails closed. Never
+  unlink the lock file or infer staleness from a PID. This is advisory coordination only:
+  nonparticipating Cargo commands and human filesystem operations can bypass it. The wrapper's
+  parent-command inspection is a cooperative accidental-entry check, not authenticated argv or
+  security proof.
+- Full and fast gates retain before/after target-size and free-space reports plus toolchain,
+  manifest, lockfile, hashes for applicable ancestor and user Cargo config files, and selected
+  profile/features and effective build-environment identities in the printed run directory.
+  Configuration contents and environment values are not printed. An absent target is recorded as absent, not zero. The default 100 GiB size warning
+  (`PI_CARGO_CACHE_WARN_GIB` to configure) is advisory; it never prunes or cancels a gate.
+- `python3 scripts/build_cache.py report` reports the shared cache. Cleanup previews use Cargo,
+  with package-only `pi_agent_rust` dev/test artifacts first (dependencies retained), profile-wide
+  dev/test artifacts second, and full `cargo clean` last. Preview is not deletion. Cleanup takes
+  the same lease and refuses when process inspection finds an active build/test or cannot establish
+  status. The parent command is only a cooperative best-effort accidental-bypass check.
+- No automatic deletion. Cargo's garbage collection prunes downloaded registry and git dependencies
+  under `CARGO_HOME`; it does not bound build artifacts. For destructive cleanup, require exact
+  owner approval and review a Cargo dry run first. Execution additionally requires `--execute` and
+  the exact canonical target confirmation; these flags are not owner approval. Never clean to get
+  past a failing gate or disturb another agent's in-flight work.
 
 If you see errors, **carefully understand and resolve each issue**. Read sufficient context to fix them the RIGHT way.
 

@@ -59,10 +59,12 @@
 - **Advisor council, i18n catalogs, tool-display protocol, distill renderer, model-request
   wrapper, web-search provider breadth, browser doctor.** Accepted losses unless the owner later
   names them.
-- **Embedded jq/SQLite query execution in `read`.** Upstream-authored (`8d385764c`, `184b01548`),
-  undocumented for users, no feature bead, unrelated to any selected plugin. Retire candidate -
-  see `IMPLEMENTATION_PLAN.md` scope-reset section. Do **not** fix its macOS `RLIMIT_AS` failure
-  with a new shipped launcher binary: the launcher would be machinery for an unrequested feature.
+- **Embedded jq/SQLite query execution in `read`.** Retired by the owner under bd-9hsvm.
+  Its query-only source modules and historical fixtures remain in the tree but are not
+  compiled or dispatched. `read` keeps plain files, documents, hashline reads, and SQLite
+  session persistence; explicit structured-query selectors are rejected. See
+  `IMPLEMENTATION_PLAN.md` for the retirement record. The former query-platform bugs
+  bd-ryy6r and bd-50f9n retire with this capability and remain open until cited merged evidence.
 
 ## Method for everything below this line
 

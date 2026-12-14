@@ -18920,6 +18920,12 @@ def file_contains(path: Path, needle: str) -> bool:
         return False
 
 
+def prompt_injection_evidence_passes(
+    runtime_markers: tuple[bool, ...], test_marker: bool
+) -> bool:
+    return all(runtime_markers) and test_marker
+
+
 def load_beads_issue_map(path: Path) -> dict[str, dict[str, Any]]:
     issues: dict[str, dict[str, Any]] = {}
     try:
@@ -19604,6 +19610,7 @@ def build_context_intelligence_closeout_gate_summary(
     main_path = root / "src/main.rs"
     cli_path = root / "src/cli.rs"
     agent_path = root / "src/agent.rs"
+    agent_tests_path = root / "src/agent_tests.rs"
     doctor_path = root / "src/doctor.rs"
     e2e_path = root / "tests/e2e_agent_loop.rs"
     perf_path = root / "tests/perf_budgets.rs"
@@ -19801,16 +19808,22 @@ def build_context_intelligence_closeout_gate_summary(
         gate_check(
             "prompt_injection",
             "AgentSession prompt assembly consumes an opt-in semantic context bundle with provider-aware shape, byte/item bounds, and session provenance.",
-            all(
+            prompt_injection_evidence_passes(
                 (
                     file_contains(agent_path, "SemanticContextBundleInjection"),
                     file_contains(agent_path, "prepare_semantic_context_prompt"),
                     file_contains(agent_path, "semantic_context_prompt_shape_for_provider"),
                     file_contains(agent_path, "SEMANTIC_CONTEXT_PROVENANCE_SCHEMA_V1"),
-                    file_contains(agent_path, "semantic_context_bundle_injection_adds_bounded_custom_message_and_session_provenance"),
-                )
+                ),
+                file_contains(
+                    agent_tests_path,
+                    "semantic_context_bundle_injection_adds_bounded_custom_message_and_session_provenance",
+                ),
             ),
-            [{"path": "src/agent.rs"}],
+            [
+                {"path": "src/agent.rs"},
+                {"path": "src/agent_tests.rs"},
+            ],
         )
     )
     checklist.append(
@@ -34129,6 +34142,14 @@ def write_ninth_wave_closeout_gate_output(
 
 
 def run_self_test() -> int:
+    runtime_markers = (True, True, True, True)
+    assert prompt_injection_evidence_passes(runtime_markers, True)
+    for missing_index in range(len(runtime_markers)):
+        missing_runtime_marker = list(runtime_markers)
+        missing_runtime_marker[missing_index] = False
+        assert not prompt_injection_evidence_passes(tuple(missing_runtime_marker), True)
+    assert not prompt_injection_evidence_passes(runtime_markers, False)
+
     # The temp-artifact inventory keeps only temp-looking paths
     # (is_temp_artifact_path), so a workspace under macOS's /var/folders
     # TMPDIR would silently drop entries the golden expects. /tmp qualifies
@@ -38348,6 +38369,7 @@ def run_self_test() -> int:
             "\n".join(json_dumps(issue) for issue in context_gate_issues) + "\n",
             encoding="utf-8",
         )
+        # In-memory self-test fixtures only; these pass rows are never real gate evidence.
         context_final_gate_quality = [
             {
                 "id": "py_compile",
@@ -38562,23 +38584,106 @@ def run_self_test() -> int:
                 "command": "./scripts/reconcile_beads_ledger.sh",
             },
         ]
-        runtime_final_gate = build_runtime_intelligence_closeout_gate_summary(
-            generated_at=generated_at,
-            quality_gate_results=runtime_final_gate_quality,
-            issue_export_path=runtime_gate_issues_path,
-            git_refs={
-                "head": "runtimefinalgatefixture",
-                "origin_main": "runtimefinalgatefixture",
-                "origin_master": "runtimefinalgatefixture",
-            },
-            commit_check_override=True,
+        # The current fork intentionally retires extension marketplace UI. Keep
+        # the real-source result rejected when those required renderer markers
+        # are absent; its missing-check set must name exactly that scope gap.
+        current_fork_runtime_final_gate = (
+            build_runtime_intelligence_closeout_gate_summary(
+                generated_at=generated_at,
+                quality_gate_results=runtime_final_gate_quality,
+                issue_export_path=runtime_gate_issues_path,
+                git_refs={
+                    "head": "runtimefinalgatefixture",
+                    "origin_main": "runtimefinalgatefixture",
+                    "origin_master": "runtimefinalgatefixture",
+                },
+                commit_check_override=True,
+            )
         )
-        assert runtime_final_gate["schema"] == RUNTIME_INTELLIGENCE_CLOSEOUT_GATE_SCHEMA
-        assert runtime_final_gate["status"] == "pass"
-        assert runtime_final_gate["decision"] == "close_final_gate_and_parent_epic"
-        assert runtime_final_gate["follow_up_required"] is False
-        assert not runtime_final_gate["follow_up_beads"]
-        assert runtime_final_gate["child_artifact_map"]
+        assert (
+            current_fork_runtime_final_gate["schema"]
+            == RUNTIME_INTELLIGENCE_CLOSEOUT_GATE_SCHEMA
+        )
+        assert current_fork_runtime_final_gate["status"] == "fail"
+        assert current_fork_runtime_final_gate["missing_checks"] == [
+            "extension_safety_provenance"
+        ]
+        assert current_fork_runtime_final_gate["decision"] == (
+            "file_follow_up_beads_before_closing_epic"
+        )
+        assert current_fork_runtime_final_gate["follow_up_required"] is True
+        assert [
+            item["source_check"]
+            for item in current_fork_runtime_final_gate["follow_up_beads"]
+        ] == ["extension_safety_provenance"]
+        assert current_fork_runtime_final_gate["child_artifact_map"]
+        current_checklist = current_fork_runtime_final_gate["checklist"]
+        assert [item["id"] for item in current_checklist] == list(
+            RUNTIME_INTELLIGENCE_CLOSEOUT_REQUIRED_CHECKS
+        )
+        assert all(
+            item["status"]
+            == ("fail" if item["id"] == "extension_safety_provenance" else "pass")
+            for item in current_checklist
+        )
+
+        # Exercise the historical complete-UI branch with only two explicit
+        # synthetic source markers. This fixture is never actual fork evidence.
+        original_file_contains = file_contains
+        synthetic_retired_renderer_markers = frozenset(
+            {"extension_safety_lines", "print_extension_info"}
+        )
+        main_source_path = repo_root() / "src/main.rs"
+
+        def historical_scope_file_contains(path: Path, needle: str) -> bool:
+            if (
+                path == main_source_path
+                and needle in synthetic_retired_renderer_markers
+            ):
+                return True
+            return original_file_contains(path, needle)
+
+        try:
+            globals()["file_contains"] = historical_scope_file_contains
+            historical_complete_scope_fixture_gate = (
+                build_runtime_intelligence_closeout_gate_summary(
+                    generated_at=generated_at,
+                    quality_gate_results=runtime_final_gate_quality,
+                    issue_export_path=runtime_gate_issues_path,
+                    git_refs={
+                        "head": "runtimefinalgatefixture",
+                        "origin_main": "runtimefinalgatefixture",
+                        "origin_master": "runtimefinalgatefixture",
+                    },
+                    commit_check_override=True,
+                )
+            )
+        finally:
+            globals()["file_contains"] = original_file_contains
+        assert file_contains is original_file_contains
+
+        # Synthetic complete old scope may pass; all 12 native checks remain
+        # active and any other required absence still fails the production
+        # missing-check aggregation above.
+        assert (
+            historical_complete_scope_fixture_gate["schema"]
+            == RUNTIME_INTELLIGENCE_CLOSEOUT_GATE_SCHEMA
+        )
+        assert historical_complete_scope_fixture_gate["status"] == "pass"
+        assert historical_complete_scope_fixture_gate["missing_checks"] == []
+        assert historical_complete_scope_fixture_gate["decision"] == (
+            "close_final_gate_and_parent_epic"
+        )
+        assert historical_complete_scope_fixture_gate["follow_up_required"] is False
+        assert historical_complete_scope_fixture_gate["follow_up_beads"] == []
+        assert historical_complete_scope_fixture_gate["child_artifact_map"] == (
+            current_fork_runtime_final_gate["child_artifact_map"]
+        )
+        historical_checklist = historical_complete_scope_fixture_gate["checklist"]
+        assert [item["id"] for item in historical_checklist] == list(
+            RUNTIME_INTELLIGENCE_CLOSEOUT_REQUIRED_CHECKS
+        )
+        assert all(item["status"] == "pass" for item in historical_checklist)
         fourth_wave_gate_issues = [
             {
                 "id": "bd-63x3v.7",

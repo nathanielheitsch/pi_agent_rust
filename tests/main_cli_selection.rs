@@ -1418,7 +1418,7 @@ fn cli_no_tools_returns_empty() {
     assert!(cli.enabled_tools().is_empty());
 }
 
-fn cli_flag_parity_result(flag_args: &[&str]) -> Result<(), String> {
+fn native_cli_flag_result(flag_args: &[&str]) -> Result<(), String> {
     let args = std::iter::once("pi")
         .chain(flag_args.iter().copied())
         .collect::<Vec<_>>();
@@ -1432,108 +1432,107 @@ fn cli_flag_parity_result(flag_args: &[&str]) -> Result<(), String> {
 }
 
 #[test]
-fn cli_ts_flag_parity_matrix_reports_full_coverage() {
-    let harness = TestHarness::new("cli_ts_flag_parity_matrix_reports_full_coverage");
+fn native_cli_flags_are_supported_and_retired_extension_flags_are_rejected() {
+    use std::fmt::Write as _;
 
-    let cases: &[(&str, &[&str])] = &[
-        ("--provider", &["--provider", "anthropic"]),
-        ("--model", &["--model", "claude-sonnet-4-5"]),
-        ("--api-key", &["--api-key", "sk-test"]),
-        ("--system-prompt", &["--system-prompt", "You are helpful."]),
+    let harness =
+        TestHarness::new("native_cli_flags_are_supported_and_retired_extension_flags_are_rejected");
+
+    // Keep affirmative coverage for every native selection flag. The two
+    // historical extension-loader flags are explicitly rejected by design.
+    let cases: &[(&str, &[&str], bool)] = &[
+        ("--provider", &["--provider", "anthropic"], true),
+        ("--model", &["--model", "claude-sonnet-4-5"], true),
+        ("--api-key", &["--api-key", "sk-test"], true),
+        (
+            "--system-prompt",
+            &["--system-prompt", "You are helpful."],
+            true,
+        ),
         (
             "--append-system-prompt",
             &["--append-system-prompt", "Extra context."],
+            true,
         ),
-        ("--thinking", &["--thinking", "high"]),
-        ("--continue", &["--continue"]),
-        ("-c", &["-c"]),
-        ("--resume", &["--resume"]),
-        ("-r", &["-r"]),
-        ("--mode", &["--mode", "json"]),
-        ("--print", &["--print", "hello"]),
-        ("-p", &["-p", "hello"]),
-        ("--no-session", &["--no-session"]),
-        ("--session", &["--session", "/tmp/sess.jsonl"]),
-        ("--session-dir", &["--session-dir", "/tmp/sessions"]),
-        ("--models", &["--models", "claude*,gpt*"]),
-        ("--list-models", &["--list-models"]),
-        ("--list-models=<pattern>", &["--list-models", "sonnet"]),
-        ("--no-tools", &["--no-tools"]),
-        ("--tools", &["--tools", "read,bash"]),
-        ("--extension", &["--extension", "ext.ts"]),
-        ("-e", &["-e", "ext.ts"]),
-        ("--no-extensions", &["--no-extensions"]),
-        ("--skill", &["--skill", "skill.md"]),
-        ("--no-skills", &["--no-skills"]),
-        ("--prompt-template", &["--prompt-template", "prompt.md"]),
-        ("--no-prompt-templates", &["--no-prompt-templates"]),
-        ("--theme", &["--theme", "dark"]),
-        ("--no-themes", &["--no-themes"]),
-        ("--export", &["--export", "/tmp/session.html"]),
-        ("--verbose", &["--verbose"]),
-        ("--help", &["--help"]),
-        ("-h", &["-h"]),
-        ("--version", &["--version"]),
-        ("-v", &["-v"]),
+        ("--thinking", &["--thinking", "high"], true),
+        ("--continue", &["--continue"], true),
+        ("-c", &["-c"], true),
+        ("--resume", &["--resume"], true),
+        ("-r", &["-r"], true),
+        ("--mode", &["--mode", "json"], true),
+        ("--print", &["--print", "hello"], true),
+        ("-p", &["-p", "hello"], true),
+        ("--no-session", &["--no-session"], true),
+        ("--session", &["--session", "/tmp/sess.jsonl"], true),
+        ("--session-dir", &["--session-dir", "/tmp/sessions"], true),
+        ("--models", &["--models", "claude*,gpt*"], true),
+        ("--list-models", &["--list-models"], true),
+        (
+            "--list-models=<pattern>",
+            &["--list-models", "sonnet"],
+            true,
+        ),
+        ("--no-tools", &["--no-tools"], true),
+        ("--tools", &["--tools", "read,bash"], true),
+        ("--extension", &["--extension", "ext.ts"], false),
+        ("-e", &["-e", "ext.ts"], false),
+        ("--skill", &["--skill", "skill.md"], true),
+        ("--no-skills", &["--no-skills"], true),
+        (
+            "--prompt-template",
+            &["--prompt-template", "prompt.md"],
+            true,
+        ),
+        ("--no-prompt-templates", &["--no-prompt-templates"], true),
+        ("--theme", &["--theme", "dark"], true),
+        ("--no-themes", &["--no-themes"], true),
+        ("--export", &["--export", "/tmp/session.html"], true),
+        ("--verbose", &["--verbose"], true),
+        ("--help", &["--help"], true),
+        ("-h", &["-h"], true),
+        ("--version", &["--version"], true),
+        ("-v", &["-v"], true),
     ];
 
-    let mut rows: Vec<(String, String, String, String)> = Vec::with_capacity(cases.len());
-    for (flag, args) in cases {
-        let (rust_status, notes) = match cli_flag_parity_result(args) {
-            Ok(()) => ("accepted".to_string(), "ok".to_string()),
-            Err(err) => ("rejected".to_string(), err),
+    let mut report = String::from("flag | expected | actual | result\n");
+    for (flag, args, expected_supported) in cases {
+        let result = native_cli_flag_result(args);
+        let expected = if *expected_supported {
+            "accepted"
+        } else {
+            "rejected"
         };
-        rows.push((
-            (*flag).to_string(),
-            "supported".to_string(),
-            rust_status,
-            notes,
-        ));
+        let (actual, detail) = match (*expected_supported, result) {
+            (true, Ok(())) => ("accepted", "ok".to_string()),
+            (true, Err(error)) => panic!("native CLI flag {flag} was rejected: {error}"),
+            (false, Err(error)) => {
+                assert!(
+                    error.contains("unexpected argument") && error.contains(flag),
+                    "retired CLI flag {flag} was rejected for an unexpected reason: {error}"
+                );
+                ("rejected", error)
+            }
+            (false, Ok(())) => panic!("retired CLI flag {flag} was unexpectedly accepted"),
+        };
+        writeln!(report, "{flag} | {expected} | {actual} | {detail}")
+            .expect("write native CLI selection report row");
     }
-
-    let accepted = rows
-        .iter()
-        .filter(|(_, _, rust_status, _)| rust_status == "accepted")
-        .count();
-    let total = rows.len();
-    let coverage_percent = (accepted * 100) / total.max(1);
 
     harness.log().info_ctx(
-        "parity_report",
-        "CLI flag parity matrix (pi-mono vs rust)",
+        "native_cli_selection",
+        "Native CLI selection coverage and retired extension flag rejection",
         |ctx| {
-            ctx.push(("total_flags".into(), total.to_string()));
-            ctx.push(("accepted_flags".into(), accepted.to_string()));
-            ctx.push(("coverage_percent".into(), coverage_percent.to_string()));
+            ctx.push(("case_count".into(), cases.len().to_string()));
+            ctx.push(("retired_flags_rejected".into(), "2".into()));
         },
     );
-
-    let mut report = String::from("flag | pi_mono_status | rust_status | notes\n");
-    for (flag, pi_mono_status, rust_status, notes) in &rows {
-        report.push_str(flag);
-        report.push_str(" | ");
-        report.push_str(pi_mono_status);
-        report.push_str(" | ");
-        report.push_str(rust_status);
-        report.push_str(" | ");
-        report.push_str(notes);
-        report.push('\n');
-    }
-
-    let report_path = harness.temp_path("cli_flag_parity_report.txt");
-    std::fs::write(&report_path, &report).expect("write parity report");
-    harness.record_artifact("cli_flag_parity_report.txt", &report_path);
-
-    assert_eq!(
-        accepted, total,
-        "CLI flag parity report has gaps:\n{report}"
-    );
+    let report_path = harness.temp_path("native_cli_selection_report.txt");
+    std::fs::write(&report_path, &report).expect("write native CLI selection report");
+    harness.record_artifact("native_cli_selection_report.txt", &report_path);
 }
 
 #[test]
-fn extension_registered_flags_can_be_passed_through_cli_parser() {
-    // `--plan` became a built-in flag in bbc68341 (model roles), so the
-    // extension-owned string flag needs a name the root parser does not claim.
+fn extension_registered_flags_are_explicit_library_values() {
     let manager = pi::extensions::ExtensionManager::new();
     manager.register_flag(serde_json::json!({
         "name": "deploy-lane",
@@ -1546,22 +1545,16 @@ fn extension_registered_flags_can_be_passed_through_cli_parser() {
         "extension_id": "plan_mode",
     }));
 
-    let parsed = cli::parse_with_extension_flags(vec![
-        "pi".to_string(),
-        "--model".to_string(),
-        "gpt-4o".to_string(),
-        "--deploy-lane".to_string(),
-        "ship-it".to_string(),
-        "--dry-run".to_string(),
-        "--print".to_string(),
-        "show plan".to_string(),
-    ])
-    .expect("parse with extension flags");
-
-    assert_eq!(parsed.cli.model.as_deref(), Some("gpt-4o"));
-    assert!(parsed.cli.print);
-    assert_eq!(parsed.cli.message_args(), vec!["show plan"]);
-
+    let flags = [
+        cli::ExtensionCliFlag {
+            name: "deploy-lane".to_string(),
+            value: Some("ship-it".to_string()),
+        },
+        cli::ExtensionCliFlag {
+            name: "dry-run".to_string(),
+            value: None,
+        },
+    ];
     let registered_names = manager
         .list_flags()
         .into_iter()
@@ -1572,16 +1565,16 @@ fn extension_registered_flags_can_be_passed_through_cli_parser() {
         })
         .collect::<std::collections::HashSet<_>>();
 
-    assert_eq!(parsed.extension_flags.len(), 2);
-    for ext_flag in &parsed.extension_flags {
+    for flag in &flags {
         assert!(
-            registered_names.contains(&ext_flag.name),
+            registered_names.contains(&flag.name),
             "extension flag was not registered: {}",
-            ext_flag.display_name()
+            flag.display_name()
         );
     }
-    assert_eq!(parsed.extension_flags[0].name, "deploy-lane");
-    assert_eq!(parsed.extension_flags[0].value.as_deref(), Some("ship-it"));
-    assert_eq!(parsed.extension_flags[1].name, "dry-run");
-    assert!(parsed.extension_flags[1].value.is_none());
+    assert_eq!(flags[0].value.as_deref(), Some("ship-it"));
+    assert_eq!(
+        pi::extensions::coerce_cli_flag_value(&flags[1], "bool").expect("coerce bool"),
+        serde_json::Value::Bool(true)
+    );
 }

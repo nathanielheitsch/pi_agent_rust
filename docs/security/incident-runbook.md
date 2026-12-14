@@ -358,10 +358,8 @@ cargo test --test security_conformance_benign -- --nocapture  # Confirm compatib
 
 Or disable entirely: set `enabled: false`. The controller stops scoring but existing ledger entries are preserved.
 
-### Emergency: Kill All Extensions
+### Emergency: Disable Extension Execution
 
-```bash
-pi --no-extensions  # Disable all extension discovery and loading
-```
+The CLI no longer supports `--no-extensions`. Stop any active Pi process, then disable configured extension sources in the trusted workspace/global settings before relaunching.
 
 This is the nuclear option. Use only when containment requires complete extension isolation.

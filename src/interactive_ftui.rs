@@ -2042,7 +2042,7 @@ async fn reload_driver_resources(
     catalog: &mut AutocompleteCatalog,
     agent_tx: &Sender<PiMsg>,
 ) {
-    match crate::resources::ResourceLoader::load(
+    match crate::resources::ResourceLoader::load_declarative(
         &source.package_manager,
         cwd,
         &source.config,
@@ -4009,7 +4009,7 @@ impl PiFtuiModel {
                      /skills, /dirs, /history, /fresh, /retry, /shake, /checkpoint [name], /rewind [name], /rules, /omfg <complaint>, \
                      /commit [--dry-run], /review [target], /handoff, /approval [mode], \
                      /advisor [on|off|status], /memory [view|list|search|forget], /hub [id], \
-                     /security [paths], /plugins, /open, /reload-plugins, \
+                     /security [paths], /open, \
                      /scoped-models [patterns|clear], /template [name args], /templates, /ssh, \
                      /context, /todo, /jobs, /stats, /settings (F2), /help, \
                      /restart, /exit, !<cmd> (runs + sends output to the agent), !!<cmd> \
@@ -4122,7 +4122,7 @@ impl PiFtuiModel {
                 });
                 return true;
             }
-            "/reload" | "/reload-plugins" => {
+            "/reload" => {
                 self.begin_busy("reloading resources ...");
                 self.send_command(UiCommand::Reload);
                 return true;
@@ -9679,9 +9679,6 @@ pub fn run(
                                 &mut handle,
                                 &bash_cwd,
                                 advisor.as_deref(),
-                                resource_source
-                                    .as_ref()
-                                    .map(|source| &source.package_manager),
                                 &agent_tx,
                             ))
                             .await;
@@ -12105,6 +12102,19 @@ mod tests {
                 .text
                 .clone()
         };
+
+        assert!(
+            help.contains("/reload"),
+            "native resource reload stays discoverable"
+        );
+        assert!(
+            !help.contains("/reload-plugins"),
+            "the plugin-named reload alias is not part of the normal binary help"
+        );
+        assert!(
+            !help.contains("/plugins"),
+            "plugin/package management is not advertised by the normal binary"
+        );
 
         let mut missing = Vec::new();
         for command in crate::interactive::SlashCommand::ALL {
@@ -18326,14 +18336,24 @@ mod tests {
             cli: crate::resources::ResourceCliOptions {
                 no_skills: true,
                 no_prompt_templates: false,
-                no_extensions: true,
+                no_extensions: false,
                 no_themes: true,
                 skill_paths: Vec::new(),
                 prompt_paths: Vec::new(),
-                extension_paths: Vec::new(),
+                extension_paths: vec![
+                    dir.path()
+                        .join("executable.js")
+                        .to_string_lossy()
+                        .into_owned(),
+                ],
                 theme_paths: Vec::new(),
             },
         };
+        std::fs::write(
+            dir.path().join("executable.js"),
+            "throw new Error('must not load');",
+        )
+        .expect("write executable resource sentinel");
         let prompts = dir.path().join(".pi").join("prompts");
         std::fs::create_dir_all(&prompts).expect("prompts dir");
         std::fs::write(
@@ -18366,6 +18386,14 @@ mod tests {
             Some("Triage issue #12")
         );
         assert!(catalog.prompt_templates.iter().any(|t| t.name == "triage"));
+        assert!(
+            resources
+                .as_ref()
+                .expect("loaded resources")
+                .extensions()
+                .is_empty(),
+            "executable extension paths must not be discoverable during reload"
+        );
         let Ok(PiMsg::AutocompleteCatalog(sent)) = rx.try_recv() else {
             panic!("the refreshed catalog goes to the UI");
         };

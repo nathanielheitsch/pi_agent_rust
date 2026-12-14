@@ -246,13 +246,19 @@ example targets each link their own binary, so a large *inventory* of targets ca
 multiply link output — target counts are not a measured footprint. Keep the
 toolchain, feature set, and flags fixed.
 
-**One shared cache, serialized validation.** There is one `CARGO_TARGET_DIR` per
-checkout (default `target/`) shared by every agent and lane. Cargo's build lock
-serializes compilation inside that cache only; it does not serialize test processes,
-fixture writers, or a second full gate, so coordinate the owner before heavyweight
-validation. Do not relocate the cache or create per-agent caches: another directory
-on the same disk adds copies, not capacity, and no cleanup automation or extra lock
-is provided here.
+**One canonical cache, serialized validation.** All Git worktrees in this checkout family use
+the main checkout's `target/`: `scripts/verify_local.sh` derives that path through Git's
+`git-common-dir` and main worktree, then sets `CARGO_TARGET_DIR` explicitly. A conflicting
+override fails rather than creating another cache. Every gate invocation takes a nonblocking
+Python `fcntl.flock` lease in the common `.git/` directory, outside `target/`, and holds it
+through the whole gate, including test execution and owned process-group exit, even after the direct Cargo leader exits. Busy means fail closed.
+The lock file persists and is never unlinked; no stale-PID or force-unlock logic is used.
+
+This is advisory coordination for the helper and cooperating maintenance commands, not a
+filesystem security boundary: direct Cargo builds and human filesystem operations can bypass
+it. The wrapper's parent-command inspection is a cooperative accidental-entry check, not
+authenticated argv or security proof. Do not start uncoordinated builds or manually remove
+target files while a gate is active.
 
 **Cargo's automatic cleanup does not bound `target/`.** Since Cargo 1.88 the
 garbage collector prunes downloaded registry and git dependencies under
@@ -262,16 +268,39 @@ skipped when running `--offline`/`--frozen`, tunable with
 stale fingerprint variants in the target-dir or build-dir automatically, so
 repeated feature/toolchain switching grows the cache until something is deleted.
 
-**Maintenance is manual, review-first, and needs exact-command approval.** Only when
-no build or test is running and the user supplies the exact command, review before
-deleting with Cargo's dry run — for example
-`cargo clean --dry-run --verbose --profile debug` (see the `cargo clean` page for
-`--dry-run`/`--profile`) — and never clean to get past a failing gate or to disturb
-another agent's in-flight work. A clean cache forces everyone to rebuild.
+**Retained measurements and warnings.** Each gate records cache size and containing-volume
+free space before and after execution, including failed gates, in the retained run directory
+printed at startup. The same report records the actual target path, toolchain identity, hashes
+of `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, all applicable ancestor and user
+`Cargo` config files, plus selected profiles/features and effective build environment identities.
+Config contents and environment values are not printed. An absent cache is labeled `absent` with no fabricated size; errors remain
+explicit. A prominent 100 GiB size warning is advisory by default and can be configured with
+`PI_CARGO_CACHE_WARN_GIB`. It does not prune, cancel, or change gate outcomes.
 
-**No measured clean full-gate footprint exists yet.** Source inventory or historical
-figures (an earlier `~10 GB` cache, a `>100 GiB` runaway) are not a budget; a
-measured peak on this host would be published when it exists.
+**Report and preview cleanup; never automatic.** Use the standard-library helper:
+
+```bash
+python3 scripts/build_cache.py report
+python3 scripts/build_cache.py cleanup --scope package  # Cargo --dry-run, package only
+python3 scripts/build_cache.py cleanup --scope profile  # all packages, dev/test profiles
+python3 scripts/build_cache.py cleanup --scope all      # full target, last resort
+```
+
+The default package preview asks Cargo to clean only `pi_agent_rust` dev and test artifacts;
+Cargo retains dependency artifacts. Profile-wide scope is broader, and `all` is full `cargo
+clean`. Maintenance takes the same lease and conservatively scans for active Cargo/compiler or
+target test processes; if the process list is unavailable or ambiguous it refuses. This scan
+cannot prevent an uncoordinated process starting immediately afterward, so coordinate first.
+
+Deletion is never triggered by a gate or a size threshold. Execution requires both `--execute`
+and `--confirm-target` with the exact canonical target path printed by the report/gate, after
+the owner supplies written approval for the exact command and reviews a Cargo dry run. The flags
+are safeguards, not approval. Do not run cleanup to recover a failing gate or disturb another
+agent's in-flight work. A clean cache forces everyone to rebuild.
+
+Cache reports describe individual invocations; they are not a stable footprint budget. Source
+inventory and historical figures (including a prior `>100 GiB` episode) are not substitutes for
+a measured before/after report.
 
 References: Cargo FAQ ["Why does my build take up so much space?"]
 (<https://doc.rust-lang.org/cargo/faq.html>), Build Cache layout

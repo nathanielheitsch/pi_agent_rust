@@ -18,7 +18,13 @@ use std::sync::Arc;
 
 fn load_extension(harness: &common::TestHarness, source: &str) -> ExtensionManager {
     let cwd = harness.temp_dir().to_path_buf();
-    let entry = harness.create_file("installed extension/server.mjs", source.as_bytes());
+    // Persisted decisions are keyed by extension ID. A fresh fixture identity
+    // prevents a user's saved server/ui choice from changing these controls.
+    let entry_name = format!(
+        "installed extension/server-{}.mjs",
+        uuid::Uuid::new_v4().simple()
+    );
+    let entry = harness.create_file(&entry_name, source.as_bytes());
     let spec = JsExtensionLoadSpec::from_entry_path(&entry).expect("load spec");
     let manager = ExtensionManager::new();
     let tools = Arc::new(ToolRegistry::new(&[], &cwd, None));
@@ -338,8 +344,10 @@ fn readable_from_web_iterator_break_cancels_virtual_response() {
         r#"
         const { Readable } = await import('node:stream');
         let closed = 0;
+        let resolveResponseClosed;
+        const responseClosed = new Promise(resolve => { resolveResponseClosed = resolve; });
         const server = http.createServer((_req, res) => {
-            res.on('close', () => { closed++; });
+            res.on('close', () => { closed++; resolveResponseClosed(); });
             res.write('first');
         });
         await new Promise(resolve => server.listen(28180, '127.0.0.1', resolve));
@@ -348,6 +356,9 @@ fn readable_from_web_iterator_break_cancels_virtual_response() {
             const source = Readable.fromWeb(response.body);
             let first;
             for await (const chunk of source) { first = chunk.toString('utf8'); break; }
+            // Await the actual server-side terminal event; run_case's existing
+            // 10,000ms extension-response deadline bounds failure to close.
+            await responseClosed;
             return { result: { first, closed, destroyed: source.destroyed, listeners: ['data', 'error', 'end', 'close'].map(event => source.listenerCount(event)) } };
         } finally { server.close(); }
         "#,
@@ -356,6 +367,199 @@ fn readable_from_web_iterator_break_cancels_virtual_response() {
         result,
         json!({"first": "first", "closed": 1, "destroyed": true, "listeners": [0, 0, 0, 0]})
     );
+}
+
+fn close_control_ui_handler() -> Arc<common::mocks::ScriptedUiHandler> {
+    // Simulate consent only for this fixture's UI observer, without changing
+    // the runtime policy, remembering approval, or writing user settings.
+    Arc::new(common::mocks::ScriptedUiHandler::new(vec![
+        common::mocks::UiResponse::success(
+            "confirm",
+            json!({"allow": true, "persist": false, "remember": false}),
+        ),
+    ]))
+}
+
+fn assert_close_control_ui_calls(calls: &[common::mocks::UiCall]) {
+    assert_eq!(calls.len(), 2, "expected consent then notify: {calls:?}");
+    let prompt = &calls[0];
+    assert!(prompt.request.is_capability_prompt());
+    assert_eq!(prompt.request.method, "confirm");
+    assert_eq!(prompt.request.payload["capability"], "ui");
+    assert_eq!(
+        prompt.response_value,
+        Some(json!({"allow": true, "persist": false, "remember": false}))
+    );
+    assert!(!prompt.cancelled);
+    assert_eq!(calls[1].request.method, "notify");
+    assert!(!calls[1].request.is_capability_prompt());
+    assert_eq!(
+        calls[1].request.payload,
+        json!({
+            "message": "virtual-http-close-witness",
+            "phase": "barrier",
+            "first": "first",
+            "destroyed": true,
+            "cancelCalls": 1
+        })
+    );
+}
+
+#[test]
+fn extension_ui_notify_ack_sanity_without_transport_fault() {
+    let harness = common::TestHarness::new("extension_ui_notify_ack_sanity");
+    // Fixed synthetic data here checks only the observer's delivery/ack path.
+    // The matched transport cases below must obtain these fields from real IO.
+    let source = r"
+export default function(pi) {
+    pi.on('before_agent_start', async () => {
+        await pi.ui('notify', {
+            message: 'virtual-http-close-witness',
+            phase: 'barrier',
+            first: 'first',
+            destroyed: true,
+            cancelCalls: 1,
+        });
+        return { systemPrompt: 'ui-notify-ack' };
+    });
+}
+";
+    let manager = load_extension(&harness, source);
+    let ui_handler = close_control_ui_handler();
+    manager.set_ui_handler(ui_handler.clone());
+    common::run_async(async move {
+        let dispatch = manager
+            .dispatch_event_with_response(ExtensionEventName::BeforeAgentStart, None, 5_000)
+            .await;
+        let ui_calls = ui_handler.calls();
+        let shutdown_succeeded = manager.shutdown(std::time::Duration::from_secs(2)).await;
+        assert!(shutdown_succeeded, "UI sanity runtime did not shut down");
+        assert_close_control_ui_calls(&ui_calls);
+        assert_eq!(
+            dispatch.expect("UI observer acknowledgement"),
+            Some(json!({"systemPrompt": "ui-notify-ack"}))
+        );
+    });
+}
+
+#[test]
+fn readable_from_web_forwarded_upstream_cancel_reaches_response_close() {
+    run_from_web_cancel_control(true);
+}
+
+#[test]
+fn readable_from_web_missing_upstream_cancel_hits_response_deadline() {
+    run_from_web_cancel_control(false);
+}
+
+const FROM_WEB_CANCEL_CONTROL_SOURCE: &str = r"
+import http from 'node:http';
+export default function(pi) {
+    const forwardCancel = __FORWARD_CANCEL__;
+    const phaseWitness = { phase: 'entered', first: null, destroyed: false, cancelCalls: 0 };
+    pi.on('agent_start', async () => {
+        const { Readable } = await import('node:stream');
+        let closed = 0;
+        let resolveResponseClosed;
+        const responseClosed = new Promise(resolve => { resolveResponseClosed = resolve; });
+        const server = http.createServer((_req, res) => {
+            phaseWitness.phase = 'headers';
+            res.on('close', () => { closed++; resolveResponseClosed(); });
+            res.write('first');
+        });
+        await new Promise(resolve => server.listen(28180, '127.0.0.1', resolve));
+        try {
+            const response = await fetch('http://127.0.0.1:28180/stream');
+            const upstreamReader = response.body.getReader();
+            // Both controls delegate the same read and release operations.
+            // Only cancellation forwarding differs.
+            const fixtureBody = { getReader() { return {
+                read: () => upstreamReader.read(),
+                releaseLock: () => upstreamReader.releaseLock(),
+                cancel(reason) {
+                    phaseWitness.cancelCalls++;
+                    return forwardCancel ? upstreamReader.cancel(reason) : Promise.resolve();
+                },
+            }; } };
+            const source = Readable.fromWeb(fixtureBody);
+            let first = null;
+            for await (const chunk of source) {
+                first = chunk.toString('utf8');
+                break;
+            }
+            phaseWitness.phase = 'first';
+            phaseWitness.first = first;
+            phaseWitness.destroyed = source.destroyed;
+            if (first !== 'first' || !source.destroyed || phaseWitness.cancelCalls !== 1) {
+                throw new Error('fixture failed before close barrier');
+            }
+            phaseWitness.phase = 'barrier';
+            await pi.ui('notify', {
+                message: 'virtual-http-close-witness',
+                phase: phaseWitness.phase,
+                first: phaseWitness.first,
+                destroyed: phaseWitness.destroyed,
+                cancelCalls: phaseWitness.cancelCalls,
+            });
+            await responseClosed;
+            return { result: {
+                first, closed, destroyed: source.destroyed,
+                listeners: ['data', 'error', 'end', 'close'].map(event => source.listenerCount(event)),
+            } };
+        } finally {
+            server.close();
+            server.closeAllConnections();
+        }
+    });
+}
+";
+
+fn run_from_web_cancel_control(forward_cancel: bool) {
+    let name = if forward_cancel {
+        "virtual_http_forwarded_upstream_cancel"
+    } else {
+        "virtual_http_missing_upstream_cancel"
+    };
+    let harness = common::TestHarness::new(name);
+    let source = FROM_WEB_CANCEL_CONTROL_SOURCE;
+    let source = source.replace(
+        "__FORWARD_CANCEL__",
+        if forward_cancel { "true" } else { "false" },
+    );
+    let manager = load_extension(&harness, &source);
+    let ui_handler = close_control_ui_handler();
+    manager.set_ui_handler(ui_handler.clone());
+    common::run_async(async move {
+        let dispatch = manager
+            .dispatch_event_with_response(ExtensionEventName::AgentStart, None, 10_000)
+            .await;
+        // Capture Rust-owned observations and attempt cleanup before asserting.
+        let ui_calls = ui_handler.calls();
+        let shutdown_succeeded = manager.shutdown(std::time::Duration::from_secs(2)).await;
+        assert!(
+            shutdown_succeeded,
+            "cancel-control runtime did not shut down"
+        );
+        assert_close_control_ui_calls(&ui_calls);
+        if forward_cancel {
+            assert_eq!(
+                dispatch.expect("forwarded cancellation response"),
+                Some(json!({"result": {
+                    "first": "first", "closed": 1, "destroyed": true,
+                    "listeners": [0, 0, 0, 0]
+                }}))
+            );
+        } else {
+            match dispatch {
+                Err(pi::error::Error::Extension(message)) => assert_eq!(
+                    message,
+                    "JS extension runtime event timed out after 10000ms"
+                ),
+                Err(error) => panic!("expected exact event timeout extension error, got {error:?}"),
+                Ok(value) => panic!("expected event timeout, got {value:?}"),
+            }
+        }
+    });
 }
 
 #[test]

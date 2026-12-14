@@ -13,7 +13,6 @@
     "--api-key",
     "test-vcr-key",
     "--no-tools",
-    "--no-extensions",
     "--no-skills",
     "--no-prompt-templates",
     "--no-themes",

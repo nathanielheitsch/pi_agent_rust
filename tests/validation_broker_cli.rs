@@ -237,6 +237,23 @@ fn provenance(source: &str) -> Result<ValidationSourceProvenance, pi::error::Err
     )
 }
 
+fn e2e_provenance(
+    source: &str,
+    scenario: &str,
+    artifact_path: Option<&Path>,
+) -> Result<ValidationSourceProvenance, pi::error::Error> {
+    ValidationSourceProvenance::new(
+        source,
+        vec![
+            "test_only_validation_broker_e2e".to_string(),
+            scenario.to_string(),
+        ],
+        repo_root().display().to_string(),
+        PLAN_AT,
+        artifact_path.map(|path| path.display().to_string()),
+    )
+}
+
 fn healthy_inputs() -> Result<ValidationBrokerInputSnapshot, pi::error::Error> {
     let rch = normalize_rch_queue_text(
         provenance("rch")?,
@@ -278,40 +295,134 @@ enum E2eSlotSeed {
     Stale,
 }
 
+fn synthetic_admission_doctor(include_admission: bool) -> Value {
+    let mut findings = vec![json!({
+        "category": "swarm",
+        "severity": "pass",
+        "title": "Synthetic E2E swarm resource preflight",
+        "detail": "test-only complete resource and headroom evidence",
+        "data": {
+            "schema": "pi.doctor.swarm_resource_preflight.v1",
+            "critical_failures": [],
+            "source_errors": [],
+            "plan_error": null,
+            "recommended_budgets": {
+                "agent_concurrency": 2,
+                "tool_concurrency": 4,
+                "extension_hostcall_lanes": 2,
+                "rch_verification_fanout": 0,
+                "max_queue_depth": 8,
+                "max_rss_bytes": 1_073_741_824
+            },
+            "tmpfs_headroom": {
+                "expected_root": "/data/tmp/pi_agent_rust_cargo",
+                "warn_available_kb": 10_485_760,
+                "paths": [
+                    {
+                        "env_name": "CARGO_TARGET_DIR",
+                        "path": "/data/tmp/pi_agent_rust_cargo/test/target",
+                        "exists": true,
+                        "under_expected_root": true,
+                        "available_kb": 10_485_760,
+                        "ready": true,
+                        "problem": null
+                    },
+                    {
+                        "env_name": "TMPDIR",
+                        "path": "/data/tmp/pi_agent_rust_cargo/test/tmp",
+                        "exists": true,
+                        "under_expected_root": true,
+                        "available_kb": 10_485_760,
+                        "ready": true,
+                        "problem": null
+                    }
+                ]
+            }
+        }
+    })];
+    if include_admission {
+        findings.push(json!({
+            "category": "swarm",
+            "severity": "pass",
+            "title": "Synthetic E2E swarm admission",
+            "detail": "test-only admission fixture; no live admission was performed",
+            "data": {
+                "schema": "pi.doctor.swarm_admission.v1",
+                "action": "admit"
+            }
+        }));
+    }
+    json!({
+        "schema": "pi.doctor.report.v1",
+        "evidence_kind": "test_only_synthetic",
+        "generated_at": PLAN_AT,
+        "overall": "pass",
+        "summary": {
+            "pass": findings.len(),
+            "info": 0,
+            "warn": 0,
+            "fail": 0
+        },
+        "findings": findings
+    })
+}
+
 fn e2e_inputs(
+    temp: &TempDir,
+    scenario: &str,
     rch_fixture: &str,
     cargo_headroom_fixture: &str,
     scratch_headroom_fixture: &str,
     agent_mail_available: bool,
+    complete_doctor: bool,
 ) -> TestResult<ValidationBrokerInputSnapshot> {
-    let rch = normalize_rch_queue_text(provenance("rch")?, &read_fixture_text(rch_fixture)?)?;
+    let rch_path = e2e_fixture_path(rch_fixture);
+    let rch = normalize_rch_queue_text(
+        e2e_provenance("rch", scenario, Some(&rch_path))?,
+        &read_fixture_text(rch_fixture)?,
+    )?;
+    let cargo_headroom_path = e2e_fixture_path(cargo_headroom_fixture);
     let cargo_headroom = normalize_headroom_json(
-        provenance("cargo_headroom")?,
+        e2e_provenance("cargo_headroom", scenario, Some(&cargo_headroom_path))?,
         &read_fixture_json(cargo_headroom_fixture)?,
     )?;
+    let doctor_path = temp
+        .path()
+        .join(format!("{scenario}-synthetic-doctor.json"));
+    write_json(&doctor_path, &synthetic_admission_doctor(complete_doctor))?;
+    let doctor_value: Value = serde_json::from_slice(&fs::read(&doctor_path)?)?;
     let doctor = normalize_doctor_json(
-        provenance("doctor")?,
-        &read_fixture_json("doctor_swarm.json")?,
+        e2e_provenance("doctor", scenario, Some(&doctor_path))?,
+        &doctor_value,
     )?;
+    let git_path = e2e_fixture_path("git_status.txt");
     let git = normalize_git_status_text(
-        provenance("git")?,
+        e2e_provenance("git", scenario, Some(&git_path))?,
         "abc123fixture",
         &read_fixture_text("git_status.txt")?,
     )?;
+    let beads_path = e2e_fixture_path("beads_ready.json");
     let beads = normalize_beads_json(
-        provenance("beads")?,
+        e2e_provenance("beads", scenario, Some(&beads_path))?,
         &read_fixture_json("beads_ready.json")?,
         PLAN_AT,
         3600,
     )?;
+    let scratch_headroom_path = e2e_fixture_path(scratch_headroom_fixture);
     let scratch_headroom = normalize_headroom_json(
-        provenance("scratch_headroom")?,
+        e2e_provenance("scratch_headroom", scenario, Some(&scratch_headroom_path))?,
         &read_fixture_json(scratch_headroom_fixture)?,
     )?;
     let agent_mail = if agent_mail_available {
-        normalize_available_source(provenance("agent_mail")?)?
+        normalize_available_source(e2e_provenance("agent_mail", scenario, None)?)?
     } else {
-        let status = read_fixture_json("agent_mail_status.json")?;
+        let mut status = read_fixture_json("agent_mail_status.json")?;
+        status["generated_at"] = json!(PLAN_AT);
+        status["evidence_kind"] = json!("test_only_synthetic");
+        let mail_path = temp
+            .path()
+            .join(format!("{scenario}-synthetic-agent-mail-status.json"));
+        write_json(&mail_path, &status)?;
         let issue = status
             .get("issue")
             .and_then(Value::as_str)
@@ -330,7 +441,10 @@ fn e2e_inputs(
             reasons.push(format!("recovery.next_action: {action}"));
         }
         let reason = reasons.join("; ");
-        normalize_unavailable_source(provenance("agent_mail")?, reason)?
+        normalize_unavailable_source(
+            e2e_provenance("agent_mail", scenario, Some(&mail_path))?,
+            reason,
+        )?
     };
 
     Ok(ValidationBrokerInputSnapshot::from_parts(
@@ -723,12 +837,80 @@ fn validation_broker_no_mock_e2e_harness_emits_decisions_and_runpack_projection(
     })];
     let mut decisions = BTreeSet::new();
 
+    assert_eq!(
+        read_fixture_text("git_status.txt")?,
+        "## main...origin/main\n"
+    );
+    let beads_fixture = read_fixture_json("beads_ready.json")?;
+    let beads_issues = beads_fixture
+        .get("issues")
+        .and_then(Value::as_array)
+        .ok_or_else(|| test_error("missing Beads fixture issues"))?;
+    assert_eq!(
+        beads_issues.len(),
+        1,
+        "allow fixture must contain no conflicting Bead"
+    );
+    assert_eq!(
+        beads_issues[0].get("id").and_then(Value::as_str),
+        Some("bd-gusp4.8")
+    );
+    assert_eq!(
+        beads_issues[0].get("status").and_then(Value::as_str),
+        Some("open")
+    );
+
     let allow_inputs = e2e_inputs(
+        &temp,
+        "allow_agent_mail_unavailable",
         "rch_queue_healthy.txt",
         "cargo_headroom_ok.json",
         "cargo_headroom_ok.json",
         false,
+        true,
     )?;
+    let doctor_path = temp
+        .path()
+        .join("allow_agent_mail_unavailable-synthetic-doctor.json");
+    let doctor_artifact_path = doctor_path.display().to_string();
+    assert_eq!(
+        allow_inputs
+            .doctor
+            .health
+            .provenance
+            .artifact_path
+            .as_deref(),
+        Some(doctor_artifact_path.as_str()),
+        "Doctor provenance must identify the constructed synthetic report"
+    );
+    assert_eq!(
+        allow_inputs.doctor.health.provenance.captured_at_utc,
+        PLAN_AT
+    );
+    let doctor_value: Value = serde_json::from_slice(&fs::read(&doctor_path)?)?;
+    assert_eq!(
+        doctor_value.get("generated_at").and_then(Value::as_str),
+        Some(PLAN_AT)
+    );
+    assert_eq!(
+        doctor_value.get("evidence_kind").and_then(Value::as_str),
+        Some("test_only_synthetic")
+    );
+    let mail_path = temp
+        .path()
+        .join("allow_agent_mail_unavailable-synthetic-agent-mail-status.json");
+    let mail_artifact_path = mail_path.display().to_string();
+    assert_eq!(
+        allow_inputs.agent_mail.provenance.artifact_path.as_deref(),
+        Some(mail_artifact_path.as_str()),
+        "Agent Mail provenance must identify the constructed unavailable report"
+    );
+    assert_eq!(allow_inputs.agent_mail.provenance.captured_at_utc, PLAN_AT);
+    let mail_value: Value = serde_json::from_slice(&fs::read(&mail_path)?)?;
+    assert_eq!(
+        mail_value.get("generated_at").and_then(Value::as_str),
+        Some(PLAN_AT)
+    );
     let (allow_plan, allow_plan_path) = run_plan_scenario(
         &temp,
         "allow_agent_mail_unavailable",
@@ -757,6 +939,59 @@ fn validation_broker_no_mock_e2e_harness_emits_decisions_and_runpack_projection(
             .and_then(|status| status.get("state"))
             .and_then(Value::as_str),
         Some("unavailable")
+    );
+    let allow_statuses = allow_plan
+        .pointer("/decision/source_statuses")
+        .and_then(Value::as_array)
+        .ok_or_else(|| test_error("missing source statuses for allow scenario"))?;
+    for source in [
+        "rch",
+        "cargo_headroom",
+        "doctor",
+        "git",
+        "beads",
+        "scratch_headroom",
+        "validation_slot_store",
+    ] {
+        assert_eq!(
+            allow_statuses
+                .iter()
+                .find(|status| status.get("source_id").and_then(Value::as_str) == Some(source))
+                .and_then(|status| status.get("state"))
+                .and_then(Value::as_str),
+            Some("available"),
+            "required source {source} must be explicitly available before allowing with Mail unavailable"
+        );
+    }
+    let allow_store_path = temp.path().join("allow_agent_mail_unavailable-slots.jsonl");
+    let allow_store_status_path = temp.path().join("allow-agent-mail-slot-status.json");
+    let allow_store_output =
+        run_validation_broker_status(&allow_store_path, &allow_store_status_path)?;
+    assert!(
+        allow_store_output.status.success(),
+        "empty broker slot store status should be readable"
+    );
+    let allow_store_status: Value = serde_json::from_slice(&fs::read(&allow_store_status_path)?)?;
+    assert_eq!(
+        allow_store_status
+            .pointer("/store/status")
+            .and_then(Value::as_str),
+        Some("available"),
+        "allow scenario broker slot store must be readable, not missing or degraded"
+    );
+    assert_eq!(
+        allow_store_status
+            .pointer("/store/total_records")
+            .and_then(Value::as_u64),
+        Some(0),
+        "allow scenario must use an empty actual broker slot store"
+    );
+    assert_eq!(
+        allow_store_status
+            .pointer("/store/total_slots")
+            .and_then(Value::as_u64),
+        Some(0),
+        "allow scenario must have no conflicting broker slot"
     );
     let agent_mail_status = allow_plan
         .pointer("/decision/source_statuses")
@@ -794,14 +1029,98 @@ fn validation_broker_no_mock_e2e_harness_emits_decisions_and_runpack_projection(
         "evidence_kind": "broker_decision",
     }));
 
+    let incomplete_doctor_inputs = e2e_inputs(
+        &temp,
+        "incomplete_doctor_blocks",
+        "rch_queue_healthy.txt",
+        "cargo_headroom_ok.json",
+        "cargo_headroom_ok.json",
+        true,
+        false,
+    )?;
+    let (incomplete_doctor_plan, incomplete_doctor_path) = run_plan_scenario(
+        &temp,
+        "incomplete_doctor_blocks",
+        &incomplete_doctor_inputs,
+        None,
+        None,
+    )?;
+    assert_eq!(
+        incomplete_doctor_plan
+            .pointer("/decision/decision")
+            .and_then(Value::as_str),
+        Some("degraded_block"),
+        "missing native admission evidence must remain blocked"
+    );
+    assert!(
+        incomplete_doctor_plan
+            .pointer("/decision/source_statuses")
+            .and_then(Value::as_array)
+            .is_some_and(|statuses| {
+                statuses.iter().any(|status| {
+                    status.get("source_id").and_then(Value::as_str) == Some("doctor")
+                        && status
+                            .get("degraded_reasons")
+                            .and_then(Value::as_array)
+                            .is_some_and(|reasons| {
+                                reasons.iter().any(|reason| {
+                                    reason.as_str()
+                                        == Some("doctor_swarm_admission_expected_once:found=0")
+                                })
+                            })
+                })
+            }),
+        "incomplete Doctor evidence must retain its exact missing-admission reason"
+    );
+    let incomplete_statuses = incomplete_doctor_plan
+        .pointer("/decision/source_statuses")
+        .and_then(Value::as_array)
+        .ok_or_else(|| test_error("missing source statuses for incomplete Doctor scenario"))?;
+    for source in [
+        "rch",
+        "cargo_headroom",
+        "git",
+        "beads",
+        "scratch_headroom",
+        "agent_mail",
+        "validation_slot_store",
+    ] {
+        assert_eq!(
+            incomplete_statuses
+                .iter()
+                .find(|status| status.get("source_id").and_then(Value::as_str) == Some(source))
+                .and_then(|status| status.get("state"))
+                .and_then(Value::as_str),
+            Some("available"),
+            "incomplete Doctor scenario should isolate the missing Doctor authority"
+        );
+    }
+    assert_eq!(
+        incomplete_statuses
+            .iter()
+            .find(|status| status.get("source_id").and_then(Value::as_str) == Some("doctor"))
+            .and_then(|status| status.get("state"))
+            .and_then(Value::as_str),
+        Some("degraded")
+    );
+    artifact_entries.push(json!({
+        "id": "plan_incomplete_doctor_blocked",
+        "path": incomplete_doctor_path.display().to_string(),
+        "artifact_schema": VALIDATION_BROKER_CLI_PLAN_SCHEMA,
+        "evidence_kind": "broker_decision",
+    }));
+
     let wait_policy = ValidationAdmissionPolicy {
         allow_narrow_scope: false,
         ..ValidationAdmissionPolicy::default()
     };
     let wait_inputs = e2e_inputs(
+        &temp,
+        "wait_backoff_saturated_rch",
         "rch_queue_saturated.txt",
         "cargo_headroom_ok.json",
         "cargo_headroom_ok.json",
+        true,
         true,
     )?;
     let (wait_plan, wait_plan_path) = run_plan_scenario(
@@ -834,9 +1153,12 @@ fn validation_broker_no_mock_e2e_harness_emits_decisions_and_runpack_projection(
     }));
 
     let coalesce_inputs = e2e_inputs(
+        &temp,
+        "coalesce_reusable",
         "rch_queue_healthy.txt",
         "cargo_headroom_ok.json",
         "cargo_headroom_ok.json",
+        true,
         true,
     )?;
     let (coalesce_plan, coalesce_plan_path) = run_plan_scenario(
@@ -870,9 +1192,12 @@ fn validation_broker_no_mock_e2e_harness_emits_decisions_and_runpack_projection(
     }));
 
     let narrow_inputs = e2e_inputs(
+        &temp,
+        "narrow_low_headroom",
         "rch_queue_healthy.txt",
         "cargo_headroom_low.json",
         "cargo_headroom_ok.json",
+        true,
         true,
     )?;
     let (narrow_plan, narrow_plan_path) =
@@ -900,9 +1225,12 @@ fn validation_broker_no_mock_e2e_harness_emits_decisions_and_runpack_projection(
     }));
 
     let stale_inputs = e2e_inputs(
+        &temp,
+        "stale_recover_expired_slot",
         "rch_queue_healthy.txt",
         "cargo_headroom_ok.json",
         "cargo_headroom_ok.json",
+        true,
         true,
     )?;
     let (stale_plan, stale_plan_path) = run_plan_scenario(

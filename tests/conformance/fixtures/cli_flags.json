@@ -91,11 +91,6 @@
           "--no-tools",
           "--tools",
           "read,grep",
-          "--extension",
-          "ext1",
-          "--extension",
-          "ext2",
-          "--no-extensions",
           "--skill",
           "skill1",
           "--no-skills",
@@ -111,8 +106,6 @@
         "details_exact": {
           "no_tools": true,
           "tools": "read,grep",
-          "extension": ["ext1", "ext2"],
-          "no_extensions": true,
           "skill": ["skill1"],
           "no_skills": true,
           "prompt_template": ["prompt1"],
@@ -123,24 +116,32 @@
       }
     },
     {
-      "name": "extension_flags",
-      "description": "Unknown flags are extracted for extensions without breaking parsing",
+      "name": "explicit_extension_argument_is_rejected",
+      "input": { "args": ["--extension", "ext1"] },
+      "expect_error": true,
+      "error_contains": "--extension",
+      "expected": {}
+    },
+    {
+      "name": "no_extensions_flag_is_rejected",
+      "input": { "args": ["--no-extensions", "--no-tools"] },
+      "expect_error": true,
+      "error_contains": "--no-extensions",
+      "expected": {}
+    },
+    {
+      "name": "unknown_extension_flags_are_rejected",
+      "description": "Unrecognized root flags are rejected rather than extracted for extensions",
       "input": {
         "args": ["--deploy-lane", "ship-it", "--dry-run", "--model", "gpt-4o"]
       },
-      "expected": {
-        "details_exact": {
-          "model": "gpt-4o",
-          "extension_flags": [
-            { "name": "deploy-lane", "value": "ship-it" },
-            { "name": "dry-run", "value": null }
-          ]
-        }
-      }
+      "expect_error": true,
+      "error_contains": "--deploy-lane",
+      "expected": {}
     },
     {
       "name": "policy_and_surface_control_flags",
-      "description": "Newer policy and surface flags remain covered by conformance fixtures",
+      "description": "Native policy configuration controls and surface flags remain covered",
       "requirement_ids": ["CLI-FLAGS-POLICY-AND-SURFACE"],
       "input": {
         "args": [
@@ -148,12 +149,6 @@
           "strict",
           "--no-migrations",
           "--acp",
-          "--extension-policy",
-          "balanced",
-          "--explain-extension-policy",
-          "--repair-policy",
-          "auto-safe",
-          "--explain-repair-policy",
           "--theme-path",
           "themes/custom",
           "--hide-cwd-in-prompt",
@@ -166,10 +161,6 @@
           "session_durability": "strict",
           "no_migrations": true,
           "acp": true,
-          "extension_policy": "balanced",
-          "explain_extension_policy": true,
-          "repair_policy": "auto-safe",
-          "explain_repair_policy": true,
           "theme_path": ["themes/custom"],
           "hide_cwd_in_prompt": true,
           "no_mouse_capture": true,
@@ -178,9 +169,22 @@
       }
     },
     {
-      "name": "extension_flags_preserve_new_root_flags",
-      "description": "Newer root flags are not extracted as extension flags during mixed CLI parsing",
-      "requirement_ids": ["CLI-FLAGS-EXTENSION-PREPROCESSOR"],
+      "name": "retired_cli_policy_flags_are_rejected",
+      "input": { "args": ["--extension-policy", "balanced"] },
+      "expect_error": true,
+      "error_contains": "--extension-policy",
+      "expected": {}
+    },
+    {
+      "name": "retired_repair_policy_flag_is_rejected",
+      "input": { "args": ["--repair-policy", "auto-safe"] },
+      "expect_error": true,
+      "error_contains": "--repair-policy",
+      "expected": {}
+    },
+    {
+      "name": "unknown_extension_flag_after_native_options_is_rejected",
+      "description": "Unknown root flags remain errors in a mixed native-option invocation",
       "input": {
         "args": [
           "--no-mouse-capture",
@@ -192,15 +196,17 @@
           "hello"
         ]
       },
-      "expected": {
-        "details_exact": {
-          "no_mouse_capture": true,
-          "max_tool_iterations": 75,
-          "print": true,
-          "message_args": ["hello"],
-          "extension_flags": [{ "name": "deploy-lane", "value": "ship-it" }]
-        }
-      }
+      "expect_error": true,
+      "error_contains": "--deploy-lane",
+      "expected": {}
+    },
+    {
+      "name": "unknown_extension_flag_after_prompt_is_rejected",
+      "description": "Unknown root flags are rejected even after prompt text",
+      "input": { "args": ["hello", "--deploy-lane", "ship-it"] },
+      "expect_error": true,
+      "error_contains": "--deploy-lane",
+      "expected": {}
     },
     {
       "name": "rpc_alias_flag",
@@ -241,42 +247,32 @@
       }
     },
     {
-      "name": "subcommand_install",
+      "name": "subcommand_install_rejected",
       "input": { "args": ["install", "npm:pkg", "--local"] },
-      "expected": {
-        "details_exact": {
-          "command": {
-            "name": "install",
-            "source": "npm:pkg",
-            "local": true
-          }
-        }
-      }
+      "expect_error": true,
+      "error_contains": "unsupported command 'install'",
+      "expected": {}
     },
     {
-      "name": "subcommand_remove",
+      "name": "subcommand_remove_retired",
       "input": { "args": ["remove", "npm:pkg", "-l"] },
-      "expected": {
-        "details_exact": {
-          "command": {
-            "name": "remove",
-            "source": "npm:pkg",
-            "local": true
-          }
-        }
-      }
+      "expect_error": true,
+      "error_contains": "unsupported command 'remove'",
+      "expected": {}
     },
     {
-      "name": "subcommand_update",
+      "name": "subcommand_update_rejected",
       "input": { "args": ["update", "npm:pkg"] },
-      "expected": {
-        "details_exact": {
-          "command": {
-            "name": "update",
-            "source": "npm:pkg"
-          }
-        }
-      }
+      "expect_error": true,
+      "error_contains": "unsupported command 'update'",
+      "expected": {}
+    },
+    {
+      "name": "subcommand_update_all_rejected",
+      "input": { "args": ["update"] },
+      "expect_error": true,
+      "error_contains": "unsupported command 'update'",
+      "expected": {}
     },
     {
       "name": "subcommand_list",
@@ -320,7 +316,6 @@
           "--thinking",
           "--no-session",
           "--tools",
-          "--extension",
           "--list-models"
         ]
       }

@@ -12,7 +12,7 @@
         "edits": [{ "op": "prepend", "lines": ["intro"] }]
       },
       "expected": {
-        "content_exact": "Successfully applied hashline edits to file.txt.",
+        "content_regex": "\\ASuccessfully applied hashline edits to file\\.txt\\.\\n\\nAnchors \\(post-edit; use these fresh tags\\):\\n1#[ZPMQVRWSNKTXJBYH]{2}\\n\\z",
         "details_exact": {
           "firstChangedLine": 1
         },

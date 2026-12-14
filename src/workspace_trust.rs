@@ -10,10 +10,10 @@
 //! This module decides, before any of that resolution runs, whether the
 //! current workspace is trusted:
 //!
-//! - The decision is keyed to the canonical workspace path **and** a content
-//!   digest over the project-controlled surfaces (`.pi/settings.json`, every
-//!   file under `.pi/extensions/`, and project-local MCP configuration). Any
-//!   content change re-prompts.
+//! - Decisions are keyed to the canonical workspace path and a content digest. The
+//!   extension-capable API covers settings, `.pi/extensions/`, and project MCP config;
+//!   the native-only API covers bounded settings/MCP inputs under its own digest domain.
+//!   Surface changes invalidate stored decisions and re-prompt.
 //! - Interactive launches prompt once and persist the answer (trusted or
 //!   untrusted) in `<global_dir>/workspace-trust.json`.
 //! - Non-interactive launches (RPC, `--print`, piped stdin) fail closed:
@@ -44,6 +44,8 @@ pub const TRUST_ENV_VAR: &str = "PI_WORKSPACE_TRUST";
 
 const TRUST_STORE_VERSION: u32 = 1;
 const TRUST_SURFACE_DIGEST_DOMAIN: &[u8] = b"pi_agent_rust:workspace-trust-surface:v2";
+const NATIVE_TRUST_SURFACE_DIGEST_DOMAIN: &[u8] =
+    b"pi_agent_rust:workspace-trust-native-surface:v1";
 const MAX_TRUST_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_TRUST_EXTENSION_BYTES: usize = 16 * 1024 * 1024;
 
@@ -65,7 +67,7 @@ pub struct WorkspaceTrustSurface {
     pub has_project_settings: bool,
     /// Number of `packages` entries declared in `.pi/settings.json`.
     pub package_count: usize,
-    /// Files under `.pi/extensions/`, relative to the workspace root, sorted.
+    /// Files under `.pi/extensions/` for extension-capable scans; empty for native-only scans.
     pub extension_entries: Vec<String>,
     /// Project-local MCP configuration files, relative to the workspace root,
     /// sorted. Explicit CLI and global MCP files are deliberate operator
@@ -76,12 +78,28 @@ pub struct WorkspaceTrustSurface {
 }
 
 impl WorkspaceTrustSurface {
-    /// Scan `cwd` for project-controlled executable surfaces.
+    /// Scan `cwd` for extension-capable project-controlled executable surfaces.
     ///
-    /// Returns `Ok(None)` when the workspace declares nothing to trust
-    /// (no `.pi/settings.json`, no `.pi/extensions/` entries, and no
-    /// project-local MCP configuration).
+    /// Returns `Ok(None)` when the workspace declares nothing to trust (no project settings,
+    /// extension files, or project-local MCP configuration).
     pub fn scan(cwd: &Path) -> Result<Option<Self>> {
+        Self::scan_with_surface_domain(cwd, true, TRUST_SURFACE_DIGEST_DOMAIN)
+    }
+
+    /// Scan only native project surfaces: bounded `.pi/settings.json` and project-local MCP
+    /// configuration. This entry point never enumerates, stats, or reads `.pi/extensions`.
+    ///
+    /// Its digest domain is separate from [`Self::scan`], so extension-capable trust records
+    /// cannot grant trust to this narrower surface (or vice versa).
+    pub fn scan_native(cwd: &Path) -> Result<Option<Self>> {
+        Self::scan_with_surface_domain(cwd, false, NATIVE_TRUST_SURFACE_DIGEST_DOMAIN)
+    }
+
+    fn scan_with_surface_domain(
+        cwd: &Path,
+        include_extensions: bool,
+        digest_domain: &[u8],
+    ) -> Result<Option<Self>> {
         const PROJECT_MCP_CONFIGS: &[&str] = &[
             ".agents/mcp.json",
             ".claude/mcp.json",
@@ -94,13 +112,14 @@ impl WorkspaceTrustSurface {
 
         let project_dir = cwd.join(Config::project_dir());
         let settings_path = project_dir.join("settings.json");
-        let extensions_dir = project_dir.join("extensions");
-
         let settings_bytes = read_bounded_regular_file(&settings_path, MAX_TRUST_CONFIG_BYTES)?;
 
         let mut extension_files = Vec::new();
-        collect_files_recursive(&extensions_dir, &extensions_dir, &mut extension_files)?;
-        extension_files.sort_by(|a, b| a.relative.cmp(&b.relative));
+        if include_extensions {
+            let extensions_dir = project_dir.join("extensions");
+            collect_files_recursive(&extensions_dir, &extensions_dir, &mut extension_files)?;
+            extension_files.sort_by(|a, b| a.relative.cmp(&b.relative));
+        }
 
         let mut mcp_config_files = Vec::new();
         for relative in PROJECT_MCP_CONFIGS {
@@ -124,11 +143,10 @@ impl WorkspaceTrustSurface {
             })
             .unwrap_or(0);
 
-        // Versioned, domain-separated records use raw path bytes and explicit
-        // lengths, so control characters or non-UTF-8 names cannot make two
-        // different surface sets hash to the same manifest.
+        // Versioned, domain-separated records use raw path bytes and explicit lengths, so
+        // control characters or non-UTF-8 names cannot alias distinct surface manifests.
         let mut surface_hasher = Sha256::new();
-        surface_hasher.update(TRUST_SURFACE_DIGEST_DOMAIN);
+        surface_hasher.update(digest_domain);
         if let Some(bytes) = &settings_bytes {
             hash_surface_record(
                 &mut surface_hasher,
@@ -450,15 +468,45 @@ pub fn workspace_key(cwd: &Path) -> String {
     encoded_workspace_key(&canonical)
 }
 
-/// Decide whether the workspace at `cwd` is trusted, prompting via `prompt`
-/// when allowed and necessary. `prompt` returns `Ok(true)` to trust.
+/// Decide extension-capable workspace trust, prompting via `prompt` when allowed and necessary.
+/// `prompt` returns `Ok(true)` to trust.
 pub fn establish(
     cwd: &Path,
     store_path: &Path,
     inputs: &TrustInputs,
     prompt: impl FnOnce(&WorkspaceTrustSurface) -> Result<bool>,
 ) -> Result<WorkspaceTrustState> {
-    let Some(surface) = WorkspaceTrustSurface::scan(cwd)? else {
+    establish_with_surface(cwd, store_path, inputs, WorkspaceTrustSurface::scan, prompt)
+}
+
+/// Decide native-only workspace trust without inspecting `.pi/extensions`.
+///
+/// Settings and project-local MCP files remain bounded trust inputs. The digest domain is
+/// separate from [`establish`], so a stored extension-capable decision cannot cross this
+/// trust boundary.
+pub fn establish_native(
+    cwd: &Path,
+    store_path: &Path,
+    inputs: &TrustInputs,
+    prompt: impl FnOnce(&WorkspaceTrustSurface) -> Result<bool>,
+) -> Result<WorkspaceTrustState> {
+    establish_with_surface(
+        cwd,
+        store_path,
+        inputs,
+        WorkspaceTrustSurface::scan_native,
+        prompt,
+    )
+}
+
+fn establish_with_surface(
+    cwd: &Path,
+    store_path: &Path,
+    inputs: &TrustInputs,
+    scan: fn(&Path) -> Result<Option<WorkspaceTrustSurface>>,
+    prompt: impl FnOnce(&WorkspaceTrustSurface) -> Result<bool>,
+) -> Result<WorkspaceTrustState> {
+    let Some(surface) = scan(cwd)? else {
         return Ok(WorkspaceTrustState {
             trusted: true,
             source: TrustSource::NoSurface,
@@ -593,6 +641,36 @@ mod tests {
     }
 
     #[test]
+    fn native_scan_ignores_extension_only_and_malformed_extension_locations() {
+        let extension_only = tempfile::tempdir().expect("tempdir");
+        write(
+            &extension_only.path().join(".pi/extensions/hook.js"),
+            "export {}\n",
+        );
+        assert!(
+            WorkspaceTrustSurface::scan_native(extension_only.path())
+                .expect("native scan must ignore extension-only surfaces")
+                .is_none()
+        );
+
+        let malformed_location = tempfile::tempdir().expect("tempdir");
+        write(&malformed_location.path().join(".pi/settings.json"), "{}");
+        write(
+            &malformed_location.path().join(".pi/extensions"),
+            "not an extension directory",
+        );
+        let native_surface = WorkspaceTrustSurface::scan_native(malformed_location.path())
+            .expect("native scan must not inspect the extension location")
+            .expect("settings remain a native trust surface");
+        assert!(native_surface.has_project_settings);
+        assert!(native_surface.extension_entries.is_empty());
+        assert!(
+            WorkspaceTrustSurface::scan(malformed_location.path()).is_err(),
+            "the extension-capable scanner should observe the malformed location"
+        );
+    }
+
+    #[test]
     fn scan_digest_is_stable_and_tracks_content() {
         let dir = tempfile::tempdir().expect("tempdir");
         write(
@@ -692,6 +770,109 @@ mod tests {
             vec![".codex/config.toml", ".pi/mcp.json"]
         );
         assert_ne!(changed.digest, foreign_added.digest);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn native_trust_is_domain_separated_and_tracks_settings_and_mcp_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings = dir.path().join(".pi/settings.json");
+        let mcp = dir.path().join(".pi/mcp.json");
+        write(&settings, r#"{"packages":["npm:first"]}"#);
+        write(&mcp, r#"{"mcpServers":{"local":{"command":"first"}}}"#);
+
+        let extension_surface = WorkspaceTrustSurface::scan(dir.path())
+            .expect("extension-capable scan")
+            .expect("settings and MCP surfaces");
+        let native_surface = WorkspaceTrustSurface::scan_native(dir.path())
+            .expect("native scan")
+            .expect("settings and MCP surfaces");
+        assert_ne!(
+            extension_surface.digest, native_surface.digest,
+            "identical native inputs still require a distinct trust digest domain"
+        );
+        assert!(native_surface.extension_entries.is_empty());
+
+        let store_path = dir.path().join("workspace-trust.json");
+        let key = workspace_key(dir.path());
+        WorkspaceTrustStore::load(&store_path)
+            .record(&key, &extension_surface.digest, TrustDecision::Trusted)
+            .expect("seed extension-capable trust record");
+        let legacy_trust = establish_native(dir.path(), &store_path, &inputs(), no_prompt)
+            .expect("old extension trust must not grant native trust");
+        assert!(!legacy_trust.trusted);
+        assert_eq!(legacy_trust.source, TrustSource::NonInteractive);
+
+        let denied = establish_native(
+            dir.path(),
+            &store_path,
+            &TrustInputs {
+                interactive: true,
+                ..inputs()
+            },
+            |_| Ok(false),
+        )
+        .expect("record native distrust");
+        assert!(!denied.trusted);
+        assert_eq!(denied.source, TrustSource::Prompt);
+        let denied_digest = denied
+            .surface
+            .as_ref()
+            .expect("native surface")
+            .digest
+            .clone();
+        let stored_denial = establish_native(dir.path(), &store_path, &inputs(), no_prompt)
+            .expect("native denial should persist");
+        assert!(!stored_denial.trusted);
+        assert_eq!(stored_denial.source, TrustSource::Store);
+
+        write(&mcp, r#"{"mcpServers":{"local":{"command":"changed"}}}"#);
+        let mcp_changed = establish_native(dir.path(), &store_path, &inputs(), no_prompt)
+            .expect("changed MCP config must invalidate the old decision");
+        assert!(!mcp_changed.trusted);
+        assert_eq!(mcp_changed.source, TrustSource::NonInteractive);
+        let store = WorkspaceTrustStore::load(&store_path);
+        assert_eq!(
+            store.decision(&key, &denied_digest),
+            Some(TrustDecision::Untrusted),
+            "a changed surface must not erase the prior distrust record"
+        );
+
+        let mcp_denied = establish_native(
+            dir.path(),
+            &store_path,
+            &TrustInputs {
+                interactive: true,
+                ..inputs()
+            },
+            |_| Ok(false),
+        )
+        .expect("re-prompt changed MCP surface");
+        assert!(!mcp_denied.trusted);
+        assert_eq!(mcp_denied.source, TrustSource::Prompt);
+
+        write(&settings, r#"{"packages":["npm:changed"]}"#);
+        let settings_changed = establish_native(dir.path(), &store_path, &inputs(), no_prompt)
+            .expect("changed settings must invalidate the saved distrust");
+        assert!(!settings_changed.trusted);
+        assert_eq!(settings_changed.source, TrustSource::NonInteractive);
+
+        let authorized = establish_native(
+            dir.path(),
+            &store_path,
+            &TrustInputs {
+                interactive: true,
+                ..inputs()
+            },
+            |_| Ok(true),
+        )
+        .expect("authorized native surface");
+        assert!(authorized.trusted);
+        assert_eq!(authorized.source, TrustSource::Prompt);
+        let followup = establish_native(dir.path(), &store_path, &inputs(), no_prompt)
+            .expect("authorized native trust should persist");
+        assert!(followup.trusted);
+        assert_eq!(followup.source, TrustSource::Store);
     }
 
     #[test]

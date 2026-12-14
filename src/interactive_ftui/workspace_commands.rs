@@ -1,6 +1,6 @@
 //! OMP workspace commands on the default stack: `/rules`, `/omfg`,
 //! `/commit`, `/review`, `/handoff`, `/approval`, `/advisor`, `/memory`,
-//! `/hub` (alias `/agents`), `/security`, `/plugins`, and `/goal`. The work is
+//! `/hub` (alias `/agents`), `/security`, and `/goal`. The work is
 //! shared with the classic stack (`interactive::workspace_reports`); this
 //! module routes them through the driver and renders the result.
 
@@ -27,7 +27,6 @@ pub enum WorkspaceCommand {
     Memory,
     Hub,
     Security,
-    Plugins,
     Goal,
 }
 
@@ -45,7 +44,6 @@ impl WorkspaceCommand {
             "/memory" => Self::Memory,
             "/hub" | "/agents" => Self::Hub,
             "/security" => Self::Security,
-            "/plugins" | "/packages" => Self::Plugins,
             "/goal" => Self::Goal,
             _ => return None,
         })
@@ -58,15 +56,13 @@ fn render(report: Report) -> PiMsg {
 }
 
 /// Run `command` with `args` against the live session; `advisor` is the
-/// label of the advisor this session was built with, if any, and
-/// `packages` the launch package manager.
+/// label of the advisor this session was built with, if any.
 pub async fn run(
     command: WorkspaceCommand,
     args: &str,
     handle: &mut AgentSessionHandle,
     cwd: &Path,
     advisor: Option<&str>,
-    packages: Option<&crate::package_manager::PackageManager>,
     agent_tx: &Sender<PiMsg>,
 ) {
     let msg = match command {
@@ -85,10 +81,6 @@ pub async fn run(
         )),
         WorkspaceCommand::Hub => render(workspace_reports::hub(args)),
         WorkspaceCommand::Security => render(workspace_reports::security(cwd, args)),
-        WorkspaceCommand::Plugins => packages.map_or_else(
-            || PiMsg::System(String::from("The package manager is not available here.")),
-            |manager| render(workspace_reports::plugins(manager)),
-        ),
         WorkspaceCommand::Handoff if model_handoff::is_option_command(args) => {
             match Box::pin(model_handoff::run(handle, args)).await {
                 Ok(preview) => PiMsg::System(preview),
@@ -297,7 +289,6 @@ mod tests {
             &mut handle,
             fixture.path(),
             None,
-            None,
             &sender,
         ));
         let PiMsg::System(report) = receiver.try_recv().expect("review result") else {
@@ -315,7 +306,6 @@ mod tests {
             "--offline",
             &mut handle,
             fixture.path(),
-            None,
             None,
             &sender,
         ));
@@ -352,7 +342,6 @@ mod tests {
             &mut handle,
             fixture.path(),
             None,
-            None,
             &sender,
         ));
         let PiMsg::System(error) = receiver.try_recv().expect("review failure") else {
@@ -382,11 +371,24 @@ mod tests {
             ("/hub", WorkspaceCommand::Hub),
             ("/agents", WorkspaceCommand::Hub),
             ("/security", WorkspaceCommand::Security),
-            ("/plugins", WorkspaceCommand::Plugins),
-            ("/packages", WorkspaceCommand::Plugins),
         ] {
             assert_eq!(WorkspaceCommand::parse(token), Some(expected), "{token}");
         }
+        for token in ["/plugins", "/packages"] {
+            assert_eq!(
+                WorkspaceCommand::parse(token),
+                None,
+                "retired token: {token}"
+            );
+        }
+        assert_eq!(
+            WorkspaceCommand::parse("/rules"),
+            Some(WorkspaceCommand::Rules)
+        );
+        assert_eq!(
+            WorkspaceCommand::parse("/goal"),
+            Some(WorkspaceCommand::Goal)
+        );
         assert_eq!(WorkspaceCommand::parse("/rule"), None);
         assert_eq!(WorkspaceCommand::parse("rules"), None);
     }
@@ -459,7 +461,6 @@ mod tests {
             &mut handle,
             Path::new("."),
             None,
-            None,
             &sender,
         ));
         let PiMsg::System(status) = receiver.try_recv().unwrap() else {
@@ -474,7 +475,6 @@ mod tests {
             &format!("create {token} -- routed objective"),
             &mut handle,
             Path::new("."),
-            None,
             None,
             &sender,
         ));
@@ -491,7 +491,6 @@ mod tests {
             &format!("drop {token} -- stale queued command"),
             &mut handle,
             Path::new("."),
-            None,
             None,
             &sender,
         ));

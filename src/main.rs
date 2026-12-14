@@ -26,30 +26,21 @@ use asupersync::runtime::{RuntimeBuilder, RuntimeHandle};
 use asupersync::sync::{Mutex, OwnedMutexGuard};
 use bubbletea::{Cmd, KeyMsg, KeyType, Message as BubbleMessage, Program, quit};
 use clap::error::ErrorKind;
-use pi::agent::{
-    AbortHandle, Agent, AgentConfig, AgentEvent, AgentSession, PreWarmedExtensionRuntime,
-};
+use pi::agent::{AbortHandle, Agent, AgentConfig, AgentEvent, AgentSession};
 use pi::app::StartupError;
 use pi::auth::{AuthCredential, AuthStorage};
 use pi::cli;
 use pi::compaction::ResolvedCompactionSettings;
 use pi::config::Config;
 use pi::config::SettingsScope;
-use pi::extension_index::{
-    DEFAULT_INDEX_MAX_AGE, ExtensionIndex, ExtensionIndexEntry, ExtensionIndexStore,
-    ExtensionSafetyProvenance,
-};
-use pi::extensions::{
-    ALL_CAPABILITIES, Capability, ExtensionLoadSpec, ExtensionRegion, ExtensionRuntimeHandle,
-    JsExtensionRuntimeHandle, NativeRustExtensionRuntimeHandle, PolicyDecision,
-    resolve_extension_load_spec,
-};
-use pi::extensions_js::PiJsRuntimeConfig;
+#[cfg(test)]
+use pi::extension_index::{DEFAULT_INDEX_MAX_AGE, ExtensionIndex, ExtensionSafetyProvenance};
 use pi::file_identity::FileIdentity;
-use pi::model::{AssistantMessage, ContentBlock, StopReason, ThinkingLevel};
+#[cfg(test)]
+use pi::model::ThinkingLevel;
+use pi::model::{AssistantMessage, ContentBlock, StopReason};
 use pi::models::{
-    ExtensionProviderBinding, ModelEntry, ModelRegistry, default_models_path,
-    extension_provider_bindings, fetched_models_path,
+    ExtensionProviderBinding, ModelEntry, ModelRegistry, default_models_path, fetched_models_path,
 };
 use pi::package_manager::{
     PackageEntry, PackageManager, PackageScope, ResolvedPaths, ResolvedResource, ResourceOrigin,
@@ -183,6 +174,7 @@ struct ResourceDiagnosticCursor {
 }
 
 impl ResourceDiagnosticCursor {
+    #[cfg(test)]
     fn at_end(resources: &ResourceLoader) -> Self {
         Self {
             skills: resources.skill_diagnostics().len(),
@@ -226,10 +218,6 @@ fn main() {
     // spawn until its wrapper is covered by kill-on-close Job discipline.
     #[cfg(windows)]
     if let Some(exit_code) = pi::tools::run_windows_share_job_child_if_requested() {
-        std::process::exit(exit_code);
-    }
-
-    if let Some(exit_code) = pi::tools::run_structured_read_worker_if_requested() {
         std::process::exit(exit_code);
     }
 
@@ -393,9 +381,9 @@ fn report_fatal_error_and_exit(err: &anyhow::Error) -> ! {
     std::process::exit(exit_code);
 }
 
-fn parse_cli_args(raw_args: Vec<String>) -> Result<Option<(cli::Cli, Vec<cli::ExtensionCliFlag>)>> {
-    match cli::parse_with_extension_flags(raw_args) {
-        Ok(parsed) => Ok(Some((parsed.cli, parsed.extension_flags))),
+fn parse_cli_args(raw_args: Vec<String>) -> Result<Option<cli::Cli>> {
+    match cli::parse_args(raw_args) {
+        Ok(cli) => Ok(Some(cli)),
         Err(err) => {
             if matches!(
                 err.kind(),
@@ -409,12 +397,9 @@ fn parse_cli_args(raw_args: Vec<String>) -> Result<Option<(cli::Cli, Vec<cli::Ex
     }
 }
 
-type ParsedCliEnvironment = (cli::Cli, Vec<cli::ExtensionCliFlag>, Vec<String>);
-
-fn parse_cli_from_env() -> Result<Option<ParsedCliEnvironment>> {
+fn parse_cli_from_env() -> Result<Option<(cli::Cli, Vec<String>)>> {
     let raw_args = std::env::args().collect::<Vec<_>>();
-    Ok(parse_cli_args(raw_args.clone())?
-        .map(|(cli, extension_flags)| (cli, extension_flags, raw_args)))
+    Ok(parse_cli_args(raw_args.clone())?.map(|cli| (cli, raw_args)))
 }
 
 fn add_fetch_models_conflict(
@@ -429,21 +414,10 @@ fn add_fetch_models_conflict(
 
 fn collect_fetch_models_execution_conflicts(
     cli: &cli::Cli,
-    extension_flags: &[cli::ExtensionCliFlag],
     raw_args: &[String],
     conflicts: &mut Vec<&'static str>,
 ) {
     add_fetch_models_conflict(conflicts, cli.version, "--version");
-    add_fetch_models_conflict(
-        conflicts,
-        cli.explain_extension_policy,
-        "--explain-extension-policy",
-    );
-    add_fetch_models_conflict(
-        conflicts,
-        cli.explain_repair_policy,
-        "--explain-repair-policy",
-    );
     add_fetch_models_conflict(conflicts, cli.list_models.is_some(), "--list-models");
     add_fetch_models_conflict(conflicts, cli.list_providers, "--list-providers");
     add_fetch_models_conflict(conflicts, cli.export.is_some(), "--export");
@@ -455,11 +429,6 @@ fn collect_fetch_models_execution_conflicts(
     add_fetch_models_conflict(conflicts, cli.acp, "--acp");
     add_fetch_models_conflict(conflicts, cli.command.is_some(), "a subcommand");
     add_fetch_models_conflict(conflicts, !cli.args.is_empty(), "prompt or file arguments");
-    add_fetch_models_conflict(
-        conflicts,
-        !cli.extension.is_empty() || !extension_flags.is_empty(),
-        "extension arguments",
-    );
     let has_selection_arguments = raw_args
         .iter()
         .skip(1)
@@ -503,17 +472,12 @@ fn collect_fetch_models_context_conflicts(
     add_fetch_models_conflict(conflicts, cli.no_mcp, "--no-mcp");
     add_fetch_models_conflict(
         conflicts,
-        cli.extension_policy.is_some() || cli.repair_policy.is_some(),
-        "policy arguments",
-    );
-    add_fetch_models_conflict(
-        conflicts,
         !cli.skill.is_empty() || !cli.prompt_template.is_empty(),
         "skill or prompt-template arguments",
     );
     add_fetch_models_conflict(
         conflicts,
-        cli.no_extensions || cli.no_skills || cli.no_prompt_templates || cli.no_themes,
+        cli.no_skills || cli.no_prompt_templates || cli.no_themes,
         "resource-discovery disable arguments",
     );
     add_fetch_models_conflict(
@@ -536,17 +500,13 @@ fn collect_fetch_models_context_conflicts(
     );
 }
 
-fn validate_fetch_models_is_standalone(
-    cli: &cli::Cli,
-    extension_flags: &[cli::ExtensionCliFlag],
-    raw_args: &[String],
-) -> Result<()> {
+fn validate_fetch_models_is_standalone(cli: &cli::Cli, raw_args: &[String]) -> Result<()> {
     if cli.fetch_models.is_none() {
         return Ok(());
     }
 
     let mut conflicts = Vec::new();
-    collect_fetch_models_execution_conflicts(cli, extension_flags, raw_args, &mut conflicts);
+    collect_fetch_models_execution_conflicts(cli, raw_args, &mut conflicts);
     collect_fetch_models_context_conflicts(cli, raw_args, &mut conflicts);
 
     if conflicts.is_empty() {
@@ -559,16 +519,22 @@ fn validate_fetch_models_is_standalone(
     }
 }
 
+fn reload_model_registry(auth: &AuthStorage, models_path: &Path) -> ModelRegistry {
+    let registry = ModelRegistry::load(auth, Some(models_path.to_path_buf()));
+    if let Some(error) = registry.error() {
+        eprintln!("Warning: models.json error: {error}");
+    }
+    registry
+}
+
+#[cfg(test)]
 fn reload_model_registry_with_extra_entries(
     auth: &AuthStorage,
     models_path: &Path,
     extension_bindings: &[ExtensionProviderBinding],
     extra_entries: &[ModelEntry],
 ) -> Result<ModelRegistry> {
-    let mut registry = ModelRegistry::load(auth, Some(models_path.to_path_buf()));
-    if let Some(error) = registry.error() {
-        eprintln!("Warning: models.json error: {error}");
-    }
+    let mut registry = reload_model_registry(auth, models_path);
     if !extension_bindings.is_empty() || !extra_entries.is_empty() {
         registry.merge_extension_registry(extension_bindings, extra_entries.to_vec())?;
     }
@@ -586,8 +552,6 @@ async fn resolve_selection_with_auth(
     auth: &mut AuthStorage,
     models_path: &Path,
     allow_setup_prompt: bool,
-    extension_bindings: &[ExtensionProviderBinding],
-    extra_entries: &[ModelEntry],
 ) -> Result<Option<(pi::app::ModelSelection, Option<String>)>> {
     loop {
         let scoped_models = pi::app::resolve_startup_model_scope(
@@ -613,12 +577,7 @@ async fn resolve_selection_with_auth(
                     && allow_setup_prompt
                 {
                     if run_first_time_setup(startup, auth, cli, models_path).await? {
-                        *model_registry = reload_model_registry_with_extra_entries(
-                            auth,
-                            models_path,
-                            extension_bindings,
-                            extra_entries,
-                        )?;
+                        *model_registry = reload_model_registry(auth, models_path);
                         continue;
                     }
                     return Ok(None);
@@ -638,12 +597,7 @@ async fn resolve_selection_with_auth(
                     && allow_setup_prompt
                 {
                     if run_first_time_setup(startup, auth, cli, models_path).await? {
-                        *model_registry = reload_model_registry_with_extra_entries(
-                            auth,
-                            models_path,
-                            extension_bindings,
-                            extra_entries,
-                        )?;
+                        *model_registry = reload_model_registry(auth, models_path);
                         continue;
                     }
                     return Ok(None);
@@ -654,6 +608,7 @@ async fn resolve_selection_with_auth(
     }
 }
 
+#[cfg(test)]
 fn should_retry_selection_after_extensions(
     cli: &cli::Cli,
     err: &anyhow::Error,
@@ -676,6 +631,7 @@ fn should_retry_selection_after_extensions(
     message.contains(" not found") || message.contains("no models available for provider")
 }
 
+#[cfg(test)]
 fn build_extension_bootstrap_selection(
     config: &Config,
     model_registry: &ModelRegistry,
@@ -788,11 +744,11 @@ fn handle_recover_blocking(
 #[allow(clippy::too_many_lines)]
 fn main_impl() -> Result<()> {
     // Parse CLI arguments
-    let Some((mut cli, extension_flags, raw_args)) = parse_cli_from_env()? else {
+    let Some((mut cli, raw_args)) = parse_cli_from_env()? else {
         return Ok(());
     };
 
-    validate_fetch_models_is_standalone(&cli, &extension_flags, &raw_args)?;
+    validate_fetch_models_is_standalone(&cli, &raw_args)?;
     if cli.session_workdir.is_some() && cli.command.is_some() {
         bail!("--session-workdir requires resuming an existing --session");
     }
@@ -858,31 +814,13 @@ fn main_impl() -> Result<()> {
         .command
         .as_ref()
         .filter(|command| subcommand_uses_package_manager(command))
-        .map(|_| establish_package_subcommand_trust(&cwd, cli.trust))
+        .map(|_| establish_package_trust(&cwd, cli.trust))
         .transpose()?;
 
     // Ultra-fast paths that don't need tracing or the async runtime.
     if let Some(command) = &cli.command {
         let project_trusted = package_subcommand_trust;
         match command {
-            cli::Commands::Install { source, local } => {
-                let manager =
-                    PackageManager::new(cwd).with_project_trust(project_trusted.unwrap_or(false));
-                handle_package_install_blocking(&manager, source, *local)?;
-                return Ok(());
-            }
-            cli::Commands::Remove { source, local } => {
-                let manager =
-                    PackageManager::new(cwd).with_project_trust(project_trusted.unwrap_or(false));
-                handle_package_remove_blocking(&manager, source, *local)?;
-                return Ok(());
-            }
-            cli::Commands::Update { source } => {
-                let manager =
-                    PackageManager::new(cwd).with_project_trust(project_trusted.unwrap_or(false));
-                handle_package_update_blocking(&manager, source.as_deref())?;
-                return Ok(());
-            }
             cli::Commands::ContextPreview {
                 format,
                 bead,
@@ -950,33 +888,8 @@ fn main_impl() -> Result<()> {
                 handle_package_list_blocking(&manager)?;
                 return Ok(());
             }
-            cli::Commands::Info { name } => {
-                handle_info_blocking(name)?;
-                return Ok(());
-            }
-            cli::Commands::Search {
-                query,
-                tag,
-                sort,
-                limit,
-            } if handle_search_blocking(query, tag.as_deref(), sort, *limit)? => {
-                return Ok(());
-            }
-            cli::Commands::Doctor {
-                path,
-                format,
-                policy,
-                fix,
-                only,
-            } => {
-                handle_doctor(
-                    &cwd,
-                    path.as_deref(),
-                    format,
-                    policy.as_deref(),
-                    *fix,
-                    only.as_deref(),
-                )?;
+            cli::Commands::Doctor { format, fix, only } => {
+                handle_doctor(&cwd, format, *fix, only.as_deref())?;
                 return Ok(());
             }
             cli::Commands::Config { show, paths, json } => {
@@ -997,9 +910,8 @@ fn main_impl() -> Result<()> {
                             handle_config_json_fast(&cwd)?;
                             return Ok(());
                         }
-                    } else if let Some(packages) =
-                        collect_config_packages_blocking(&manager, entries)?
-                    {
+                    } else {
+                        let packages = collect_config_packages_blocking(&manager, entries)?;
                         let report = build_config_report(&cwd, &packages);
                         if *json {
                             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1014,21 +926,6 @@ fn main_impl() -> Result<()> {
         }
     }
 
-    if cli.explain_extension_policy {
-        let config = Config::load()?;
-        let resolved =
-            config.resolve_extension_policy_with_metadata(cli.extension_policy.as_deref());
-        print_resolved_extension_policy(&resolved)?;
-        return Ok(());
-    }
-
-    if cli.explain_repair_policy {
-        let config = Config::load()?;
-        let resolved = config.resolve_repair_policy_with_metadata(cli.repair_policy.as_deref());
-        print_resolved_repair_policy(&resolved)?;
-        return Ok(());
-    }
-
     // List-providers is a fast offline query that uses only static metadata.
     if cli.list_providers {
         list_providers();
@@ -1037,8 +934,7 @@ fn main_impl() -> Result<()> {
 
     // List-models is an offline query; avoid loading resources or booting the runtime when possible.
     //
-    // IMPORTANT: if extension compat scanning is enabled, or explicit CLI extensions are provided,
-    // we must boot the normal startup path so the compat ledger can be emitted deterministically.
+    // List-models is an offline query; avoid loading resources or booting the runtime when possible.
     if cli.command.is_none()
         && let Some(pattern) = &cli.list_models
     {
@@ -1048,9 +944,7 @@ fn main_impl() -> Result<()> {
                 "1" | "true" | "yes" | "on"
             )
         });
-        let has_cli_extensions = !cli.extension.is_empty();
-
-        if !compat_scan_enabled && !has_cli_extensions {
+        if !compat_scan_enabled {
             // Note: we intentionally skip OAuth refresh here to keep this path fast and offline.
             let models_path = default_models_path(&Config::global_dir());
             if let Some(payload) = load_list_models_cache(&models_path) {
@@ -1155,7 +1049,7 @@ fn main_impl() -> Result<()> {
         .build()
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let handle = runtime.handle();
-    let result = runtime.block_on(run(cli, extension_flags, handle, package_subcommand_trust));
+    let result = runtime.block_on(run(cli, handle, package_subcommand_trust));
     // `run()` owns graceful application shutdown. Exiting here avoids waiting on
     // runtime-owned background tasks after the CLI/TUI has already finished.
     // Background bash jobs are session-scoped (bd-cv653.3.10): kill any
@@ -1238,250 +1132,6 @@ fn validate_theme_path_spec(theme_spec: Option<&str>, cwd: &Path) -> Result<()> 
     {
         pi::theme::Theme::resolve_spec(theme_spec, cwd).map_err(anyhow::Error::new)?;
     }
-    Ok(())
-}
-
-fn policy_config_example(profile: &str, allow_dangerous: bool) -> serde_json::Value {
-    serde_json::json!({
-        "extensionPolicy": {
-            "profile": profile,
-            "allowDangerous": allow_dangerous,
-        }
-    })
-}
-
-fn policy_default_toggle_example(default_permissive: bool) -> serde_json::Value {
-    serde_json::json!({
-        "extensionPolicy": {
-            "defaultPermissive": default_permissive,
-        }
-    })
-}
-
-fn extension_policy_migration_guardrails(
-    resolved: &pi::config::ResolvedExtensionPolicy,
-) -> serde_json::Value {
-    serde_json::json!({
-        "default_profile": "permissive",
-        "active_default_profile": resolved.profile_source.eq("default") && resolved.effective_profile.eq("permissive"),
-        "profile_source": resolved.profile_source,
-        "permissive_by_default_reason": "Fresh installs favor extension compatibility and custom UI out of the box.",
-        "override_cli": {
-            "safe_strict_mode": "pi --extension-policy safe <your command>",
-            "balanced_prompt_mode": "pi --extension-policy balanced <your command>",
-            "balanced_with_dangerous_caps": "PI_EXTENSION_ALLOW_DANGEROUS=1 pi --extension-policy balanced <your command>",
-            "explicit_permissive": "pi --extension-policy permissive <your command>",
-        },
-        "settings_examples": {
-            "default_permissive": policy_default_toggle_example(true),
-            "default_safe": policy_default_toggle_example(false),
-            "safe_strict_mode": policy_config_example("safe", false),
-            "balanced_prompt_mode": policy_config_example("balanced", false),
-            "balanced_with_dangerous_caps": policy_config_example("balanced", true),
-            "explicit_permissive": policy_config_example("permissive", false),
-        },
-        "revert_to_safe_cli": "pi --extension-policy safe <your command>",
-    })
-}
-
-const fn maybe_print_extension_policy_migration_notice(
-    _resolved: &pi::config::ResolvedExtensionPolicy,
-) {
-}
-
-fn policy_reason_detail(reason: &str) -> &'static str {
-    match reason {
-        "extension_deny" => "Denied by an extension-specific override.",
-        "deny_caps" => "Denied by the global deny list.",
-        "extension_allow" => "Allowed by an extension-specific override.",
-        "default_caps" => "Allowed by profile defaults.",
-        "not_in_default_caps" => "Not part of profile defaults in strict mode.",
-        "prompt_required" => "Requires an explicit runtime prompt decision.",
-        "permissive" => "Allowed because permissive mode bypasses prompts.",
-        "empty_capability" => "Invalid request: capability name is empty.",
-        _ => "Policy engine returned an implementation-defined reason.",
-    }
-}
-
-fn capability_remediation(capability: Capability, decision: PolicyDecision) -> serde_json::Value {
-    let is_dangerous = capability.is_dangerous();
-
-    let (to_allow_cli, to_allow_config, recommendation) = match (is_dangerous, decision) {
-        (true, PolicyDecision::Deny) => (
-            vec![
-                "PI_EXTENSION_ALLOW_DANGEROUS=1 pi --extension-policy balanced <your command>",
-                "pi --extension-policy permissive <your command>",
-            ],
-            vec![
-                policy_config_example("balanced", true),
-                policy_config_example("permissive", false),
-            ],
-            "Prefer balanced + allowDangerous=true over permissive for narrower blast radius.",
-        ),
-        (true, PolicyDecision::Prompt) => (
-            vec![
-                "Approve the runtime capability prompt (Allow once/always).",
-                "pi --extension-policy permissive <your command>",
-            ],
-            vec![
-                policy_config_example("balanced", true),
-                policy_config_example("permissive", false),
-            ],
-            "Use prompt approvals first; move to permissive only if prompts are operationally impossible.",
-        ),
-        (true, PolicyDecision::Allow) => (
-            Vec::new(),
-            Vec::new(),
-            "Capability is already allowed; keep this only if the extension truly needs it.",
-        ),
-        (false, PolicyDecision::Deny) => (
-            vec![
-                "pi --extension-policy balanced <your command>",
-                "pi --extension-policy permissive <your command>",
-            ],
-            vec![
-                policy_config_example("balanced", false),
-                policy_config_example("permissive", false),
-            ],
-            "Balanced is usually enough; permissive should be temporary.",
-        ),
-        (false, PolicyDecision::Prompt) => (
-            vec![
-                "Approve the runtime capability prompt (Allow once/always).",
-                "pi --extension-policy permissive <your command>",
-            ],
-            vec![
-                policy_config_example("balanced", false),
-                policy_config_example("permissive", false),
-            ],
-            "Prompt mode keeps explicit approval in the loop while preserving least privilege.",
-        ),
-        (false, PolicyDecision::Allow) => (
-            Vec::new(),
-            Vec::new(),
-            "Capability is already allowed in the active profile.",
-        ),
-    };
-
-    let to_restrict_cli = if is_dangerous {
-        vec![
-            "pi --extension-policy balanced <your command>",
-            "pi --extension-policy safe <your command>",
-        ]
-    } else {
-        vec!["pi --extension-policy safe <your command>"]
-    };
-    let to_restrict_config = if is_dangerous {
-        vec![
-            policy_config_example("balanced", false),
-            policy_config_example("safe", false),
-        ]
-    } else {
-        vec![policy_config_example("safe", false)]
-    };
-
-    serde_json::json!({
-        "dangerous_capability": is_dangerous,
-        "to_allow_cli": to_allow_cli,
-        "to_allow_config_examples": to_allow_config,
-        "to_restrict_cli": to_restrict_cli,
-        "to_restrict_config_examples": to_restrict_config,
-        "recommendation": recommendation,
-    })
-}
-
-fn print_resolved_extension_policy(resolved: &pi::config::ResolvedExtensionPolicy) -> Result<()> {
-    let capability_decisions = ALL_CAPABILITIES
-        .iter()
-        .map(|capability| {
-            let check = resolved.policy.evaluate(capability.as_str());
-            serde_json::json!({
-                "capability": capability.as_str(),
-                "decision": check.decision,
-                "reason": check.reason,
-                "reason_detail": policy_reason_detail(&check.reason),
-                "remediation": capability_remediation(*capability, check.decision),
-            })
-        })
-        .collect::<Vec<_>>();
-
-    let dangerous_capabilities = Capability::dangerous_list()
-        .iter()
-        .map(|capability| {
-            let check = resolved.policy.evaluate(capability.as_str());
-            serde_json::json!({
-                "capability": capability.as_str(),
-                "decision": check.decision,
-                "reason": check.reason,
-                "reason_detail": policy_reason_detail(&check.reason),
-                "remediation": capability_remediation(*capability, check.decision),
-            })
-        })
-        .collect::<Vec<_>>();
-
-    let profile_presets = serde_json::json!([
-        {
-            "profile": "safe",
-            "summary": "Strict deny-by-default profile.",
-            "cli": "pi --extension-policy safe <your command>",
-            "config_example": policy_config_example("safe", false),
-        },
-        {
-            "profile": "balanced",
-            "summary": "Prompt-based profile (legacy alias: standard).",
-            "cli": "pi --extension-policy balanced <your command>",
-            "config_example": policy_config_example("balanced", false),
-        },
-        {
-            "profile": "permissive",
-            "summary": "Allow-most profile for compatibility-first workflows.",
-            "cli": "pi --extension-policy permissive <your command>",
-            "config_example": policy_config_example("permissive", false),
-        },
-    ]);
-
-    let payload = serde_json::json!({
-        "requested_profile": resolved.requested_profile,
-        "effective_profile": resolved.effective_profile,
-        "profile_aliases": {
-            "standard": "balanced",
-        },
-        "profile_source": resolved.profile_source,
-        "allow_dangerous": resolved.allow_dangerous,
-        "profile_presets": profile_presets,
-        "dangerous_capability_opt_in": {
-            "cli": "PI_EXTENSION_ALLOW_DANGEROUS=1 pi --extension-policy balanced <your command>",
-            "env_var": "PI_EXTENSION_ALLOW_DANGEROUS=1",
-            "config_example": policy_config_example("balanced", true),
-        },
-        "migration_guardrails": extension_policy_migration_guardrails(resolved),
-        "mode": resolved.policy.mode,
-        "default_caps": resolved.policy.default_caps.clone(),
-        "deny_caps": resolved.policy.deny_caps.clone(),
-        "dangerous_capabilities": dangerous_capabilities,
-        "capability_decisions": capability_decisions,
-    });
-
-    println!("{}", serde_json::to_string_pretty(&payload)?);
-    Ok(())
-}
-
-fn print_resolved_repair_policy(resolved: &pi::config::ResolvedRepairPolicy) -> Result<()> {
-    let payload = serde_json::json!({
-        "requested_mode": resolved.requested_mode,
-        "effective_mode": resolved.effective_mode,
-        "source": resolved.source,
-        "modes": {
-            "off": "Disable all repair functionality.",
-            "suggest": "Only suggest fixes in diagnostics (default).",
-            "auto-safe": "Automatically apply safe fixes (e.g., config updates).",
-            "auto-strict": "Automatically apply all fixes including code changes.",
-        },
-        "cli_override": "pi --repair-policy <mode> <your command>",
-        "env_var": "PI_REPAIR_POLICY=<mode>",
-    });
-
-    println!("{}", serde_json::to_string_pretty(&payload)?);
     Ok(())
 }
 
@@ -1650,7 +1300,6 @@ async fn resolve_cli_session_workdir(
 )]
 async fn run(
     mut cli: cli::Cli,
-    extension_flags: Vec<cli::ExtensionCliFlag>,
     runtime_handle: RuntimeHandle,
     package_subcommand_trust: Option<bool>,
 ) -> Result<()> {
@@ -1703,7 +1352,7 @@ async fn run(
         let project_trusted = if subcommand_uses_package_manager(&command) {
             match package_subcommand_trust {
                 Some(trusted) => trusted,
-                None => establish_package_subcommand_trust(&cwd, cli.trust)?,
+                None => establish_package_trust(&cwd, cli.trust)?,
             }
         } else {
             false
@@ -1736,17 +1385,17 @@ async fn run(
     }
 
     let config_path = Config::config_path_override_from_env(&cwd);
-    // Workspace trust (GH #151): before any project settings merge or
-    // resource resolution, decide whether this workspace's project-local
-    // configuration (.pi/settings.json packages, .pi/extensions/) may load
-    // and execute. Explicit CLI resource paths are user consent and stay
-    // ungated.
+    // Workspace trust (GH #151): before merging project settings or resolving native
+    // declarative resources, decide whether project settings and project-local MCP config
+    // are trusted. Native trust intentionally excludes extension paths; explicit CLI
+    // resource paths remain user consent and stay ungated.
     let workspace_trusted = {
-        // Always scan the complete workspace-controlled execution surface.
-        // Even when skills/extensions/themes are disabled or PI_CONFIG_PATH
-        // overrides settings, project MCP discovery remains independently
-        // enabled and must not bypass this gate. A workspace with no surface
-        // returns TrustSource::NoSurface without prompting or persisting.
+        // Evaluate bounded project settings and MCP surfaces even when resource categories
+        // are disabled or PI_CONFIG_PATH overrides project settings; MCP discovery remains
+        // independently enabled and must not bypass this gate. Native records have a separate
+        // digest domain, so existing extension-capable approvals may require one deliberate
+        // interactive reapproval. No native surface returns NoSurface without prompting or
+        // persisting.
         let interactive_allowed = cli.command.is_none()
             && cli.export.is_none()
             && !cli.print
@@ -1771,7 +1420,7 @@ async fn run(
             env_override: std::env::var(pi::workspace_trust::TRUST_ENV_VAR).ok(),
             interactive: interactive_allowed,
         };
-        let state = pi::workspace_trust::establish(
+        let state = pi::workspace_trust::establish_native(
             &cwd,
             &pi::workspace_trust::WorkspaceTrustStore::default_path(),
             &inputs,
@@ -1884,22 +1533,22 @@ async fn run(
     let resource_cli = ResourceCliOptions {
         no_skills: cli.no_skills,
         no_prompt_templates: cli.no_prompt_templates,
-        no_extensions: cli.no_extensions,
+        no_extensions: false,
         no_themes: cli.no_themes,
         skill_paths: cli.skill.clone(),
         prompt_paths: cli.prompt_template.clone(),
-        extension_paths: cli.extension.clone(),
+        extension_paths: Vec::new(),
         theme_paths: cli.theme_path.clone(),
     };
     // Run resource loading and auth loading in parallel — they are independent.
     let auth_path = Config::auth_path();
     let (resources_result, auth_result) = futures::future::join(
-        ResourceLoader::load(&package_manager, &cwd, &config, &resource_cli),
+        ResourceLoader::load_declarative(&package_manager, &cwd, &config, &resource_cli),
         AuthStorage::load_async(auth_path),
     )
     .await;
 
-    let mut resources = match resources_result {
+    let resources = match resources_result {
         Ok(resources) => resources,
         Err(err) => {
             eprintln!("Warning: Failed to load skills/prompts/themes/extensions: {err}");
@@ -1917,71 +1566,15 @@ async fn run(
         ResourceDiagnosticCursor::default(),
     );
 
-    // Fail early when extension flags were extracted from the CLI but no extensions
-    // are available.  Without this check the binary proceeds to model selection which
-    // may fail for an unrelated reason (e.g. "No models available") and mask the real
-    // usage error.
-    if !extension_flags.is_empty() && resources.extensions().is_empty() {
-        let rendered = extension_flags
-            .iter()
-            .map(cli::ExtensionCliFlag::display_name)
-            .collect::<Vec<_>>()
-            .join(", ");
-        tracing::debug!(
-            event = "pi.extensions.flags.ignored_no_extensions",
-            flags = %rendered,
-            "Extension flags provided but no extensions are loaded; ignoring."
-        );
-    }
-
-    let mut has_js_extensions = false;
-    let mut has_native_extensions = false;
-    for entry in resources.extensions() {
-        match resolve_extension_load_spec(entry) {
-            Ok(ExtensionLoadSpec::NativeRust(_)) => has_native_extensions = true,
-            Ok(ExtensionLoadSpec::Js(_)) => has_js_extensions = true,
-            #[cfg(feature = "wasm-host")]
-            Ok(ExtensionLoadSpec::Wasm(_)) => {}
-            Err(err) => {
-                return Err(anyhow::Error::new(err));
-            }
-        }
-    }
-
-    if has_js_extensions && has_native_extensions {
-        return Err(pi::error::Error::validation(
-            "Mixed extension runtimes are not supported in one session yet. Use either JS/TS extensions (QuickJS) or native-rust descriptors (*.native.json), but not both at once."
-                .to_string(),
-        )
-        .into());
-    }
-
-    let prewarm_policy = config
-        .resolve_extension_policy_with_metadata(cli.extension_policy.as_deref())
-        .policy;
-    let prewarm_repair = config.resolve_repair_policy_with_metadata(cli.repair_policy.as_deref());
-    let prewarm_repair_mode = if prewarm_repair.source.eq("default") {
-        pi::extensions::RepairPolicyMode::AutoStrict
-    } else {
-        prewarm_repair.effective_mode
-    };
-    let prewarm_memory_limit_bytes =
-        (prewarm_policy.max_memory_mb as usize).saturating_mul(1024 * 1024);
-
     let is_interactive = !cli.print && cli.mode.is_none() && cli.export.is_none();
     if !is_interactive && (cli.prewalk || cli.prewalk_into.is_some()) {
         bail!(
             "Prewalk CLI flags require interactive mode; SDK callers can use SessionOptions.prewalk"
         );
     }
-    // The default FTUI stack runs on an SDK session that boots its own
-    // extension runtime (`pi::sdk::create_agent_session`), so the classic
-    // startup below must not boot one as well: until 2026-09-02 every FTUI
-    // launch started the JS/native runtime twice and dispatched the
-    // startup/session_start hooks twice (bd-2crrf). Everything FTUI takes from
-    // this function (provider/model flags, resources, workspace trust, approval
-    // state, enabled tools) is threaded through `SessionOptions`, and the SDK
-    // session cannot reach extension-provided providers or models anyway.
+    // The default FTUI stack uses an SDK-owned session, but the normal binary
+    // supplies no extension paths or extension policy to it. Direct SDK callers
+    // retain the independent extension lifecycle exposed by SessionOptions.
     // `cli.ftui` is redundant with `!cli.classic` while the two are declared
     // `conflicts_with` each other, and it is named here on purpose: it was the
     // one Cli field nothing in the crate read, so `--ftui` was a documented
@@ -1993,15 +1586,12 @@ async fn run(
     let ftui_requested = false;
 
     // Session undo recorder (bd-cv653.3.13): write/edit/hashline_edit snapshot
-    // file content through it so /undo and /redo can roll back. Created before
-    // the extension pre-warm so the runtime's hostcall registry shares it.
+    // file content through it so /undo and /redo can roll back.
     let session_mutation_recorder = Arc::new(pi::undo::FileMutationRecorder::default());
 
-    // One tool registry for the whole session (bd-4t6oz): the extension
-    // runtime pre-warmed below and the Agent constructed later resolve tools
-    // through the same handle, so `pi.tool` hostcalls apply the session's
-    // undo/workspace policy and see tools mounted after boot (extension
-    // wrappers, MCP tools, plan tools).
+    // One tool registry for the whole session (bd-4t6oz): the Agent and native
+    // tool mounts share undo/workspace policy and see tools added during boot
+    // (MCP tools, plan tools).
     let shared_enabled_tools = cli.enabled_tools();
     // A name the registry does not know is dropped without a word, so
     // `--tools read,bsah,edit` hands the model two tools and reports three.
@@ -2040,91 +1630,6 @@ async fn run(
             Some(&workspace),
         )
     });
-
-    // Pre-warm extension runtime in a background task so startup work can overlap
-    // with auth refresh, model selection, and session creation.
-    let extension_prewarm_handle =
-        if ftui_requested || resources.extensions().is_empty() || has_js_extensions {
-            if ftui_requested || resources.extensions().is_empty() {
-                None
-            } else {
-                let pre_mgr = pi::extensions::ExtensionManager::new();
-                pre_mgr.set_cwd(cwd.display().to_string());
-
-                // The runtime resolves tools through the session's shared
-                // registry (undo recorder, workspace roots, later mounts).
-                let pre_tools = shared_tools.clone();
-
-                let resolved_risk = config.resolve_extension_risk_with_metadata();
-                pre_mgr.set_runtime_risk_config(resolved_risk.settings);
-
-                let pre_mgr_for_runtime = pre_mgr.clone();
-                let pre_tools_for_runtime = pre_tools.clone();
-                let prewarm_policy_for_runtime = prewarm_policy.clone();
-                let prewarm_cwd = cwd.display().to_string();
-                Some((
-                    pre_mgr,
-                    pre_tools,
-                    runtime_handle.spawn(async move {
-                        let mut js_config = PiJsRuntimeConfig {
-                            cwd: prewarm_cwd,
-                            repair_mode: AgentSession::runtime_repair_mode_from_policy_mode(
-                                prewarm_repair_mode,
-                            ),
-                            ..PiJsRuntimeConfig::default()
-                        };
-                        js_config.limits.memory_limit_bytes =
-                            Some(prewarm_memory_limit_bytes).filter(|bytes| *bytes > 0);
-                        let runtime = JsExtensionRuntimeHandle::start_with_policy(
-                            js_config,
-                            pre_tools_for_runtime,
-                            pre_mgr_for_runtime,
-                            prewarm_policy_for_runtime,
-                        )
-                        .await
-                        .map(ExtensionRuntimeHandle::Js)
-                        .map_err(anyhow::Error::new)?;
-                        tracing::info!(
-                            event = "pi.extension_runtime.engine_decision",
-                            stage = "main_prewarm",
-                            requested = "quickjs",
-                            selected = "quickjs",
-                            fallback = false,
-                            "Extension runtime engine selected for prewarm (legacy JS/TS)"
-                        );
-                        Ok::<ExtensionRuntimeHandle, anyhow::Error>(runtime)
-                    }),
-                ))
-            }
-        } else {
-            let pre_mgr = pi::extensions::ExtensionManager::new();
-            pre_mgr.set_cwd(cwd.display().to_string());
-            // Same shared registry as the JS pre-warm (bd-4t6oz).
-            let pre_tools = shared_tools.clone();
-
-            let resolved_risk = config.resolve_extension_risk_with_metadata();
-            pre_mgr.set_runtime_risk_config(resolved_risk.settings);
-
-            Some((
-                pre_mgr,
-                pre_tools,
-                runtime_handle.spawn(async move {
-                    let runtime = NativeRustExtensionRuntimeHandle::start()
-                        .await
-                        .map(ExtensionRuntimeHandle::NativeRust)
-                        .map_err(anyhow::Error::new)?;
-                    tracing::info!(
-                        event = "pi.extension_runtime.engine_decision",
-                        stage = "main_prewarm",
-                        requested = "native-rust",
-                        selected = "native-rust",
-                        fallback = false,
-                        "Extension runtime engine selected for prewarm (native-rust)"
-                    );
-                    Ok::<ExtensionRuntimeHandle, anyhow::Error>(runtime)
-                }),
-            ))
-        };
 
     // gh #217: an explicit `--api-key` makes the stored credentials optional,
     // so an unreadable auth store degrades to "no stored credentials" instead
@@ -2286,8 +1791,6 @@ async fn run(
         })
         .collect()
     };
-    let has_extensions = !resources.extensions().is_empty();
-
     validate_startup_api_key_scope(&cli, &scoped_patterns)?;
 
     let allow_setup_prompt =
@@ -2295,7 +1798,7 @@ async fn run(
     let session =
         startup_session.ok_or_else(|| anyhow::anyhow!("Runtime session was not initialized"))?;
 
-    let (mut selection, mut resolved_key) = match resolve_selection_with_auth(
+    let Some((selection, resolved_key)) = resolve_selection_with_auth(
         &mut cli,
         &config,
         &session,
@@ -2305,33 +1808,17 @@ async fn run(
         &mut auth,
         &models_path,
         allow_setup_prompt,
-        &[],
-        &[],
     )
-    .await
-    {
-        Ok(Some(result)) => result,
-        Ok(None) => return Ok(()),
-        Err(err) => {
-            if should_retry_selection_after_extensions(&cli, &err, has_extensions) {
-                (
-                    build_extension_bootstrap_selection(&config, &model_registry, &models_path)?,
-                    None,
-                )
-            } else {
-                return Err(err);
-            }
-        }
+    .await?
+    else {
+        return Ok(());
     };
-    // Extensions can replace this preliminary selection, including the native
-    // bootstrap used while an allowed scoped extension model is unregistered.
-    // The SDK validates its final destination; classic/RPC does so below.
     validate_startup_oauth_refresh(
         &cli,
         &startup_oauth_refresh,
         &selection.model_entry.model.provider,
         &[],
-        has_extensions,
+        false,
     )?;
 
     let prewalk_enabled = is_interactive
@@ -2415,15 +1902,12 @@ async fn run(
             session_path: cli.session.as_ref().map(PathBuf::from),
             session_dir: cli.session_dir.as_ref().map(PathBuf::from),
             workspace: Some(workspace.clone()),
-            // Extensions load with UI prompts bridged (bd-1eoh4): the
-            // ResourceLoader's set, which already folds in explicit -e
-            // paths and honors trust/policy filtering. `--no-extensions`
-            // only turns off discovery there, so `-e` still loads (as on
-            // the classic stack); emptying the list here dropped `-e` too.
-            extension_paths: resources.extensions().to_vec(),
-            extension_policy: cli.extension_policy.clone(),
-            repair_policy: cli.repair_policy.clone(),
-            extension_flags: extension_flags.clone(),
+            // The normal binary FTUI session is deliberately extension-free;
+            // direct SDK callers retain their independent extension options.
+            extension_paths: Vec::new(),
+            extension_policy: None,
+            repair_policy: None,
+            extension_flags: Vec::new(),
             // Prompt/tool/thinking flags flow through so deterministic
             // harnesses (VCR body matching) and users get the same
             // behavior as the default stack.
@@ -2801,7 +2285,7 @@ async fn run(
     // servers under a bounded global budget, and mount their tools as
     // first-class mcp__<server>__<tool> tools. Pending/denied servers are
     // never spawned; /mcp shows provenance + health for everything. The
-    // default FTUI launched above owns its manager through its SDK session.
+    // FTUI SDK session bootstraps its MCP manager from the same CLI options.
     let mcp_manager = if cli.no_mcp {
         None
     } else {
@@ -2815,273 +2299,11 @@ async fn run(
             .with_default_timeout(config.mcp_default_timeout_ms()),
         ))
     };
-    let mut extension_bindings = Vec::new();
-    let mut extension_model_entries = Vec::new();
-
-    if !resources.extensions().is_empty() {
-        // Await the pre-warmed extension runtime (spawned earlier to overlap with
-        // auth refresh, model selection, and session creation).
-        let pre_warmed = if let Some((mgr, tools, join_handle)) = extension_prewarm_handle {
-            match join_handle.await {
-                Ok(runtime) => {
-                    tracing::info!(
-                        event = "pi.extension_runtime.prewarm.success",
-                        runtime = runtime.runtime_name(),
-                        "Pre-warmed extension runtime ready"
-                    );
-                    Some(PreWarmedExtensionRuntime {
-                        manager: mgr,
-                        runtime,
-                        tools,
-                    })
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        event = "pi.extension_runtime.prewarm.failed",
-                        error = %e,
-                        "Extension runtime pre-warm failed, falling back to inline creation"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        let resolved_ext_policy =
-            config.resolve_extension_policy_with_metadata(cli.extension_policy.as_deref());
-        let resolved_repair_policy =
-            config.resolve_repair_policy_with_metadata(cli.repair_policy.as_deref());
-        let effective_repair_policy = if resolved_repair_policy.source.eq("default") {
-            // Compatibility-first default for extension-heavy workloads:
-            // if the user did not choose a repair policy explicitly, prefer
-            // aggressive deterministic repairs while capability policy stays enforced.
-            pi::extensions::RepairPolicyMode::AutoStrict
-        } else {
-            resolved_repair_policy.effective_mode
-        };
-        tracing::info!(
-            event = "pi.extension_repair_policy.resolved",
-            requested = %resolved_repair_policy.requested_mode,
-            source = resolved_repair_policy.source,
-            effective = ?effective_repair_policy,
-            "Resolved extension repair policy for runtime"
-        );
-        maybe_print_extension_policy_migration_notice(&resolved_ext_policy);
-        agent_session
-            .enable_extensions_with_policy(
-                &enabled_tools,
-                &cwd,
-                Some(&config),
-                resources.extensions(),
-                Some(resolved_ext_policy.policy),
-                Some(effective_repair_policy),
-                pre_warmed,
-                pi::agent::ExtensionHostConfiguration {
-                    ui_handler: None,
-                    persist_permission_decisions: true,
-                    cli_flags: extension_flags.clone(),
-                },
-            )
-            .await
-            .map_err(anyhow::Error::new)?;
-
-        // Merge extension-registered providers into the model registry.
-        if let Some(region) = &agent_session.extensions {
-            // Bridge extension-registered MCP servers into the unified MCP
-            // client registry (bd-cv653.6.1): same spawn path, same trust
-            // gate, provenance=extension in /mcp.
-            if let Some(mcp_manager) = &mcp_manager {
-                for spec in region.manager().extension_mcp_servers() {
-                    let name = spec
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    if !name.is_empty() {
-                        mcp_manager.register_extension_server(&name, &spec);
-                    }
-                }
-            }
-            extension_bindings =
-                extension_provider_bindings(&region.manager().extension_providers())?;
-            extension_model_entries = region.manager().extension_model_entries();
-            if !extension_bindings.is_empty() || !extension_model_entries.is_empty() {
-                // Build the refresh map from provider bindings so OAuth-only
-                // providers remain reachable without declared model rows.
-                let ext_oauth_configs: std::collections::HashMap<String, pi::models::OAuthConfig> =
-                    extension_bindings
-                        .iter()
-                        .filter_map(|binding| {
-                            binding
-                                .oauth_config
-                                .as_ref()
-                                .map(|cfg| (binding.provider.clone(), cfg.clone()))
-                        })
-                        .collect();
-
-                model_registry.merge_extension_registry(
-                    &extension_bindings,
-                    extension_model_entries.clone(),
-                )?;
-
-                // Refresh expired OAuth tokens for extension-registered providers.
-                if !ext_oauth_configs.is_empty() {
-                    let client = pi::http::client::Client::new();
-                    if let Err(e) = auth
-                        .refresh_expired_extension_oauth_tokens(&client, &ext_oauth_configs)
-                        .await
-                    {
-                        tracing::warn!(
-                            event = "pi.auth.extension_oauth_refresh.failed",
-                            error = %e,
-                            "Failed to refresh extension OAuth tokens, continuing with existing credentials"
-                        );
-                    }
-                }
-            }
-
-            let discovered = region.manager().discover_resources(&cwd, "startup").await;
-            if !discovered.is_empty() {
-                let diagnostic_cursor = ResourceDiagnosticCursor::at_end(&resources);
-                if let Err(err) = resources.extend_with_paths(&cwd, &discovered) {
-                    eprintln!(
-                        "Warning: Failed to apply extension-discovered resource paths: {err}"
-                    );
-                } else {
-                    let _ = write_resource_diagnostics_since(
-                        &mut io::stderr().lock(),
-                        &resources,
-                        diagnostic_cursor,
-                    );
-                    let skills_prompt = if enabled_tools.contains(&"read") {
-                        resources.format_skills_for_prompt()
-                    } else {
-                        String::new()
-                    };
-                    let system_prompt = pi::app::build_system_prompt(
-                        &cli,
-                        &cwd,
-                        &enabled_tools,
-                        if skills_prompt.is_empty() {
-                            None
-                        } else {
-                            Some(skills_prompt.as_str())
-                        },
-                        &global_dir,
-                        &package_dir,
-                        test_mode,
-                        !cli.hide_cwd_in_prompt,
-                        Some(&foreign_rules),
-                        &config,
-                    )?;
-                    agent_session.agent.set_system_prompt(Some(system_prompt));
-                }
-            }
-        }
-    } else if !extension_flags.is_empty() {
-        let rendered = extension_flags
-            .iter()
-            .map(pi::cli::ExtensionCliFlag::display_name)
-            .collect::<Vec<_>>()
-            .join(", ");
-        tracing::debug!(
-            event = "pi.extensions.flags.ignored_no_extensions",
-            flags = %rendered,
-            "Extension flags provided but no extensions are loaded; ignoring."
-        );
-    }
-
-    // The classic/RPC session owns this manager; FTUI's SDK-owned manager
-    // performs its own connect-and-mount pass after that session's
-    // extensions load (bd-vjfol).
+    // MCP bootstrap and connection remain native binary startup paths; no
+    // extension manager participates in the agent session.
     if let Some(mcp_manager) = &mcp_manager {
         mcp_manager.connect_trusted().await;
         pi::mcp::reconcile_tools(mcp_manager, &agent_session.agent.shared_tools());
-    }
-
-    if has_extensions {
-        let session_snapshot = {
-            let cx = pi::agent_cx::AgentCx::for_request();
-            let session = agent_session
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            session.clone()
-        };
-
-        let final_selection = resolve_selection_with_auth(
-            &mut cli,
-            &config,
-            &session_snapshot,
-            &cwd,
-            &mut model_registry,
-            &scoped_patterns,
-            &mut auth,
-            &models_path,
-            allow_setup_prompt,
-            &extension_bindings,
-            &extension_model_entries,
-        )
-        .await?;
-        let Some((updated_selection, updated_key)) = final_selection else {
-            return Ok(());
-        };
-
-        validate_startup_oauth_refresh(
-            &cli,
-            &startup_oauth_refresh,
-            &updated_selection.model_entry.model.provider,
-            &extension_bindings,
-            false,
-        )?;
-        selection = updated_selection;
-        resolved_key = updated_key;
-
-        let provider = providers::create_provider_with_auth(
-            &selection.model_entry,
-            agent_session
-                .extensions
-                .as_ref()
-                .map(ExtensionRegion::manager),
-            Some(&auth),
-        )
-        .map_err(anyhow::Error::new)?;
-        agent_session.agent.set_provider(provider);
-        agent_session.agent.set_keyword_max_thinking_level(
-            selection
-                .model_entry
-                .clamp_thinking_level(pi::model::ThinkingLevel::Max),
-        );
-        agent_session
-            .agent
-            .set_tool_call_dialect(selection.model_entry.tool_call_dialect());
-        agent_session.agent.set_model_accepts_images(
-            selection
-                .model_entry
-                .model
-                .input
-                .contains(&InputType::Image),
-        );
-        {
-            let stream_options = agent_session.agent.stream_options_mut();
-            stream_options.api_key.clone_from(&resolved_key);
-            stream_options
-                .headers
-                .clone_from(&selection.model_entry.headers);
-            stream_options.thinking_level = Some(selection.thinking_level);
-            stream_options.max_tokens = Some(selection.model_entry.model.max_tokens);
-        }
-        agent_session
-            .set_compaction_context_window(context_window_tokens_for_entry(&selection.model_entry));
-        agent_session.refresh_extension_completion_host_state();
-        if let Some(region) = &agent_session.extensions {
-            region.manager().set_current_model(
-                Some(selection.model_entry.model.provider.clone()),
-                Some(selection.model_entry.model.id.clone()),
-            );
-        }
     }
 
     {
@@ -3137,8 +2359,7 @@ async fn run(
             })
             .collect::<Vec<_>>();
         // The RPC loop owns the session for the whole process, so it also
-        // owns the MCP manager: servers extensions register after startup are
-        // synced into the session at the next prompt (bd-1wr1n).
+        // owns the MCP manager and keeps its tools synchronized across prompts.
         let mut agent_session = agent_session;
         if let Some(mcp_manager) = &mcp_manager {
             agent_session.set_mcp_manager(mcp_manager.clone());
@@ -3262,13 +2483,6 @@ async fn run(
             }),
         )
         .await;
-        // Explicitly shut down extension runtimes before the session drops.
-        // Without this, ExtensionRegion::drop() runs synchronously and cannot
-        // coordinate with the QuickJS runtime thread, causing a GC assertion
-        // failure (non-empty gc_obj_list) when 2+ JS extensions are loaded.
-        if let Some(ref ext) = agent_session.extensions {
-            ext.shutdown().await;
-        }
         result
     };
 
@@ -3290,10 +2504,7 @@ async fn run(
 const fn subcommand_uses_package_manager(command: &cli::Commands) -> bool {
     matches!(
         command,
-        cli::Commands::Install { .. }
-            | cli::Commands::Remove { .. }
-            | cli::Commands::Update { .. }
-            | cli::Commands::List
+        cli::Commands::List
             | cli::Commands::Review { offline: false, .. }
             | cli::Commands::Config {
                 show: true,
@@ -3313,7 +2524,7 @@ const fn subcommand_uses_package_manager(command: &cli::Commands) -> bool {
     )
 }
 
-fn establish_package_subcommand_trust(cwd: &Path, cli_trust: bool) -> Result<bool> {
+fn establish_package_trust(cwd: &Path, cli_trust: bool) -> Result<bool> {
     let trust_all_workspaces = Config::load_global_only()
         .ok()
         .and_then(|global| global.trust_all_workspaces)
@@ -3322,12 +2533,12 @@ fn establish_package_subcommand_trust(cwd: &Path, cli_trust: bool) -> Result<boo
         cli_trust,
         trust_all_workspaces,
         env_override: std::env::var(pi::workspace_trust::TRUST_ENV_VAR).ok(),
-        // Package subcommands do not run the interactive agent UI. Project
+        // Subcommands do not run the interactive agent UI. Project
         // configuration therefore requires a stored decision or an explicit
         // --trust/env/global override.
         interactive: false,
     };
-    let state = pi::workspace_trust::establish(
+    let state = pi::workspace_trust::establish_native(
         cwd,
         &pi::workspace_trust::WorkspaceTrustStore::default_path(),
         &inputs,
@@ -3335,7 +2546,7 @@ fn establish_package_subcommand_trust(cwd: &Path, cli_trust: bool) -> Result<boo
     )?;
     if !state.trusted {
         eprintln!(
-            "Warning: workspace not trusted; project-local package configuration is disabled for this subcommand. Pass --trust once or set {}=trusted to enable it.",
+            "Warning: workspace not trusted; project-local configuration is disabled for this subcommand. Pass --trust once or set {}=trusted to enable it.",
             pi::workspace_trust::TRUST_ENV_VAR
         );
     }
@@ -3351,18 +2562,6 @@ async fn handle_subcommand(
 ) -> Result<()> {
     let manager = PackageManager::new(cwd.to_path_buf()).with_project_trust(project_trusted);
     match command {
-        cli::Commands::Install { source, local } => {
-            handle_package_install(&manager, &source, local).await?;
-        }
-        cli::Commands::Remove { source, local } => {
-            handle_package_remove(&manager, &source, local).await?;
-        }
-        cli::Commands::Update { source } => {
-            handle_package_update(&manager, source).await?;
-        }
-        cli::Commands::UpdateIndex => {
-            handle_update_index().await?;
-        }
         cli::Commands::Worktree {
             action,
             older_than_days,
@@ -3550,38 +2749,14 @@ async fn handle_subcommand(
         cli::Commands::ValidationBroker { command } => {
             handle_validation_broker_blocking(cwd, &command)?;
         }
-        cli::Commands::Search {
-            query,
-            tag,
-            sort,
-            limit,
-        } => {
-            handle_search(&query, tag.as_deref(), &sort, limit).await?;
-        }
-        cli::Commands::Info { name } => {
-            handle_info_blocking(&name)?;
-        }
         cli::Commands::List => {
             handle_package_list(&manager).await?;
         }
         cli::Commands::Config { show, paths, json } => {
             handle_config(&manager, cwd, show, paths, json).await?;
         }
-        cli::Commands::Doctor {
-            path,
-            format,
-            policy,
-            fix,
-            only,
-        } => {
-            handle_doctor(
-                cwd,
-                path.as_deref(),
-                &format,
-                policy.as_deref(),
-                fix,
-                only.as_deref(),
-            )?;
+        cli::Commands::Doctor { format, fix, only } => {
+            handle_doctor(cwd, &format, fix, only.as_deref())?;
         }
         cli::Commands::Usage { format, refresh } => {
             let auth = AuthStorage::load(Config::auth_path())?;
@@ -5407,261 +4582,68 @@ fn spawn_session_index_maintenance() {
     });
 }
 
-const fn scope_from_flag(local: bool) -> PackageScope {
-    if local {
-        PackageScope::Project
-    } else {
-        PackageScope::User
-    }
-}
-
-async fn handle_package_install(manager: &PackageManager, source: &str, local: bool) -> Result<()> {
-    let scope = scope_from_flag(local);
-    let resolved_source = manager.resolve_install_source_alias(source);
-    let safety_index = load_extension_safety_index();
-    print_install_safety_advisory(&resolved_source, safety_index.as_ref());
-    manager.install(&resolved_source, scope).await?;
-    manager.add_package_source(&resolved_source, scope).await?;
-    if resolved_source.eq(source) {
-        println!("Installed {source}");
-    } else {
-        println!("Installed {source} (resolved to {resolved_source})");
-    }
-    Ok(())
-}
-
-fn handle_package_install_blocking(
-    manager: &PackageManager,
-    source: &str,
-    local: bool,
-) -> Result<()> {
-    let scope = scope_from_flag(local);
-    let resolved_source = manager.resolve_install_source_alias(source);
-    let safety_index = load_extension_safety_index();
-    print_install_safety_advisory(&resolved_source, safety_index.as_ref());
-    manager.install_blocking(&resolved_source, scope)?;
-    manager.add_package_source_blocking(&resolved_source, scope)?;
-    if resolved_source.eq(source) {
-        println!("Installed {source}");
-    } else {
-        println!("Installed {source} (resolved to {resolved_source})");
-    }
-    Ok(())
-}
-
-async fn handle_package_remove(manager: &PackageManager, source: &str, local: bool) -> Result<()> {
-    let scope = scope_from_flag(local);
-    let resolved_source = manager.resolve_install_source_alias(source);
-    manager.remove(&resolved_source, scope).await?;
-    manager
-        .remove_package_source(&resolved_source, scope)
-        .await?;
-    if resolved_source.eq(source) {
-        println!("Removed {source}");
-    } else {
-        println!("Removed {source} (resolved to {resolved_source})");
-    }
-    Ok(())
-}
-
-fn handle_package_remove_blocking(
-    manager: &PackageManager,
-    source: &str,
-    local: bool,
-) -> Result<()> {
-    let scope = scope_from_flag(local);
-    let resolved_source = manager.resolve_install_source_alias(source);
-    manager.remove_blocking(&resolved_source, scope)?;
-    manager.remove_package_source_blocking(&resolved_source, scope)?;
-    if resolved_source.eq(source) {
-        println!("Removed {source}");
-    } else {
-        println!("Removed {source} (resolved to {resolved_source})");
-    }
-    Ok(())
-}
-
-async fn handle_package_update(manager: &PackageManager, source: Option<String>) -> Result<()> {
-    let entries = manager.list_packages().await?;
-
-    if let Some(source) = source {
-        let source = source.trim();
-        if source.is_empty() {
-            bail!(pi::error::Error::validation(
-                "Package source must be non-empty"
-            ));
-        }
-
-        let resolved_source = manager.resolve_install_source_alias(source);
-        let identity = manager.package_identity(&resolved_source);
-        let mut matched = false;
-        for entry in entries {
-            if manager.package_identity(&entry.source).ne(&identity) {
-                continue;
-            }
-            matched = true;
-            manager.update_source(&entry.source, entry.scope).await?;
-        }
-        if !matched {
-            bail!(pi::error::Error::validation(format!(
-                "Package source not found: {source}"
-            )));
-        }
-        if resolved_source.eq(source) {
-            println!("Updated {source}");
-        } else {
-            println!("Updated {source} (resolved to {resolved_source})");
-        }
-        return Ok(());
-    }
-
-    let mut failed = 0;
-    for entry in entries {
-        if let Err(e) = manager.update_source(&entry.source, entry.scope).await {
-            eprintln!("Failed to update {}: {}", entry.source, e);
-            failed += 1;
-        }
-    }
-
-    if failed > 0 {
-        bail!("Failed to update {failed} packages");
-    }
-    println!("Updated packages");
-    Ok(())
-}
-
-fn handle_package_update_blocking(manager: &PackageManager, source: Option<&str>) -> Result<()> {
-    let entries = manager.list_packages_blocking()?;
-
-    if let Some(source) = source {
-        let source = source.trim();
-        if source.is_empty() {
-            bail!(pi::error::Error::validation(
-                "Package source must be non-empty"
-            ));
-        }
-
-        let resolved_source = manager.resolve_install_source_alias(source);
-        let identity = manager.package_identity(&resolved_source);
-        let mut matched = false;
-        for entry in entries {
-            if manager.package_identity(&entry.source).ne(&identity) {
-                continue;
-            }
-            matched = true;
-            manager.update_source_blocking(&entry.source, entry.scope)?;
-        }
-        if !matched {
-            bail!(pi::error::Error::validation(format!(
-                "Package source not found: {source}"
-            )));
-        }
-        if resolved_source.eq(source) {
-            println!("Updated {source}");
-        } else {
-            println!("Updated {source} (resolved to {resolved_source})");
-        }
-        return Ok(());
-    }
-
-    let mut failed = 0;
-    for entry in entries {
-        if let Err(e) = manager.update_source_blocking(&entry.source, entry.scope) {
-            eprintln!("Failed to update {}: {}", entry.source, e);
-            failed += 1;
-        }
-    }
-
-    if failed > 0 {
-        bail!("Failed to update {failed} packages");
-    }
-    println!("Updated packages");
-    Ok(())
-}
-
 async fn handle_package_list(manager: &PackageManager) -> Result<()> {
     let entries = manager.list_packages().await?;
-    let (user, project) = split_package_entries(entries);
-    let safety_index = load_extension_safety_index();
-
-    if user.is_empty() && project.is_empty() {
-        println!("No packages installed.");
-        return Ok(());
-    }
-
-    if !user.is_empty() {
-        println!("User packages:");
-        for entry in &user {
-            print_package_entry(manager, entry, safety_index.as_ref()).await?;
-        }
-    }
-
-    if !project.is_empty() {
-        if !user.is_empty() {
-            println!();
-        }
-        println!("Project packages:");
-        for entry in &project {
-            print_package_entry(manager, entry, safety_index.as_ref()).await?;
-        }
-    }
-
+    print_configured_package_list(&entries);
     Ok(())
 }
 
 fn handle_package_list_blocking(manager: &PackageManager) -> Result<()> {
     let entries = manager.list_packages_blocking()?;
-    let safety_index = load_extension_safety_index();
-    print_package_list_entries_blocking(manager, entries, |manager, entry| {
-        print_package_entry_blocking(manager, entry, safety_index.as_ref())
-    })
+    print_configured_package_list(&entries);
+    Ok(())
 }
 
-fn split_package_entries(entries: Vec<PackageEntry>) -> (Vec<PackageEntry>, Vec<PackageEntry>) {
+const fn is_declarative_package_entry(entry: &PackageEntry) -> bool {
+    let Some(filter) = &entry.filter else {
+        return true;
+    };
+    filter.skills.is_some() || filter.prompts.is_some() || filter.themes.is_some()
+}
+
+fn print_configured_package_list(entries: &[PackageEntry]) {
     let mut user = Vec::new();
     let mut project = Vec::new();
-    for entry in entries {
+    for entry in entries
+        .iter()
+        .filter(|entry| is_declarative_package_entry(entry))
+    {
         match entry.scope {
             PackageScope::User => user.push(entry),
             PackageScope::Project | PackageScope::Temporary => project.push(entry),
         }
     }
-    (user, project)
-}
-
-fn print_package_list_entries_blocking<F>(
-    manager: &PackageManager,
-    entries: Vec<PackageEntry>,
-    mut print_entry: F,
-) -> Result<()>
-where
-    F: FnMut(&PackageManager, &PackageEntry) -> Result<()>,
-{
-    let (user, project) = split_package_entries(entries);
-
     if user.is_empty() && project.is_empty() {
-        println!("No packages installed.");
-        return Ok(());
+        println!("No declarative package sources configured.");
+        return;
     }
-
-    if !user.is_empty() {
-        println!("User packages:");
-        for entry in &user {
-            print_entry(manager, entry)?;
+    for (heading, entries) in [("User sources", user), ("Project sources", project)] {
+        if entries.is_empty() {
+            continue;
+        }
+        println!("{heading}:");
+        for entry in entries {
+            let scope = match entry.scope {
+                PackageScope::User => "user",
+                PackageScope::Project => "project",
+                PackageScope::Temporary => "temporary",
+            };
+            println!("  {} ({scope})", entry.source);
+            if let Some(filter) = &entry.filter {
+                for (label, values) in [
+                    ("skills", &filter.skills),
+                    ("prompts", &filter.prompts),
+                    ("themes", &filter.themes),
+                ] {
+                    if let Some(values) = values {
+                        println!("    {label}: {}", values.join(", "));
+                    }
+                }
+            } else {
+                println!("    configured (not verified installed)");
+            }
         }
     }
-
-    if !project.is_empty() {
-        if !user.is_empty() {
-            println!();
-        }
-        println!("Project packages:");
-        for entry in &project {
-            print_entry(manager, entry)?;
-        }
-    }
-
-    Ok(())
 }
 
 /// `pi import --from-claude|--from-codex [PATH]` (bd-cv653.6.4): convert a
@@ -6229,8 +5211,6 @@ async fn review_model_client(
         &mut auth,
         &models_path,
         false,
-        &[],
-        &[],
     )
     .await?
     .ok_or_else(|| anyhow::anyhow!("No review model selected"))?;
@@ -6351,88 +5331,7 @@ fn handle_worktree(cwd: &std::path::Path, action: &str, older_than_days: u64) ->
     Ok(())
 }
 
-async fn handle_update_index() -> Result<()> {
-    let store = ExtensionIndexStore::default_store();
-    let client = pi::http::client::Client::new();
-    let (_, stats) = store.refresh_best_effort(&client).await?;
-
-    if !stats.refreshed {
-        println!(
-            "Extension index refresh skipped: remote sources unavailable; using existing seed/cache."
-        );
-        return Ok(());
-    }
-
-    println!(
-        "Extension index refreshed: {} merged entries (npm: {}, github: {}) at {}",
-        stats.merged_entries,
-        stats.npm_entries,
-        stats.github_entries,
-        store.path().display()
-    );
-    Ok(())
-}
-
-async fn handle_search(query: &str, tag: Option<&str>, sort: &str, limit: usize) -> Result<()> {
-    let store = ExtensionIndexStore::default_store();
-
-    // Load cached index; auto-refresh only if a cache file exists but is stale.
-    // If no cache exists, use the built-in seed index without a network call.
-    let mut index = store.load_or_seed()?;
-    let has_cache = store.path().exists();
-    if has_cache && index.is_stale(chrono::Utc::now(), DEFAULT_INDEX_MAX_AGE) {
-        println!("Refreshing extension index...");
-        let client = pi::http::client::Client::new();
-        match store.refresh_best_effort(&client).await {
-            Ok((refreshed, _)) => index = refreshed,
-            Err(_) => {
-                println!(
-                    "Warning: Could not refresh index (network unavailable). Using cached results."
-                );
-            }
-        }
-    }
-
-    render_search_results(&index, query, tag, sort, limit);
-    Ok(())
-}
-
-fn handle_search_blocking(
-    query: &str,
-    tag: Option<&str>,
-    sort: &str,
-    limit: usize,
-) -> Result<bool> {
-    let store = ExtensionIndexStore::default_store();
-    let index = store.load_or_seed()?;
-
-    // Preserve refresh semantics: if cache is stale, fall back to async path so we can
-    // attempt network refresh before searching.
-    let has_cache = store.path().exists();
-    if has_cache && index.is_stale(chrono::Utc::now(), DEFAULT_INDEX_MAX_AGE) {
-        return Ok(false);
-    }
-
-    render_search_results(&index, query, tag, sort, limit);
-    Ok(true)
-}
-
-fn render_search_results(
-    index: &pi::extension_index::ExtensionIndex,
-    query: &str,
-    tag: Option<&str>,
-    sort: &str,
-    limit: usize,
-) {
-    let hits = collect_search_hits(index, tag, sort, limit, query);
-    if hits.is_empty() {
-        println!("No extensions found for \"{query}\".");
-        return;
-    }
-
-    print_search_results(&hits, index);
-}
-
+#[cfg(test)]
 fn collect_search_hits(
     index: &pi::extension_index::ExtensionIndex,
     tag: Option<&str>,
@@ -6471,127 +5370,15 @@ fn collect_search_hits(
     hits
 }
 
-fn truncate_chars(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
-        return value.to_string();
-    }
-    let keep = max_chars.saturating_sub(3);
-    let truncated = value.chars().take(keep).collect::<String>();
-    format!("{truncated}...")
-}
-
-#[allow(clippy::uninlined_format_args)]
-fn print_search_results(hits: &[pi::extension_index::ExtensionSearchHit], index: &ExtensionIndex) {
-    // Column widths
-    let name_w = hits
-        .iter()
-        .map(|h| h.entry.name.len())
-        .max()
-        .unwrap_or(0)
-        .max(4); // "Name"
-    let desc_w = hits
-        .iter()
-        .map(|h| h.entry.description.as_deref().unwrap_or("").len().min(50))
-        .max()
-        .unwrap_or(0)
-        .max(11); // "Description"
-    let tags_w = hits
-        .iter()
-        .map(|h| h.entry.tags.join(", ").len().min(30))
-        .max()
-        .unwrap_or(0)
-        .max(4); // "Tags"
-    let source_w = 6; // "Source"
-    let safety_w = hits
-        .iter()
-        .map(|h| {
-            ExtensionSafetyProvenance::from_index_entry(&h.entry, index, DEFAULT_INDEX_MAX_AGE)
-                .compact_label()
-                .len()
-                .min(44)
-        })
-        .max()
-        .unwrap_or(0)
-        .max(6); // "Safety"
-
-    // Header
-    println!(
-        "  {:<name_w$}  {:<desc_w$}  {:<tags_w$}  {:<source_w$}  {:<safety_w$}",
-        "Name", "Description", "Tags", "Source", "Safety"
-    );
-    println!(
-        "  {:<name_w$}  {:<desc_w$}  {:<tags_w$}  {:<source_w$}  {:<safety_w$}",
-        "-".repeat(name_w),
-        "-".repeat(desc_w),
-        "-".repeat(tags_w),
-        "-".repeat(source_w),
-        "-".repeat(safety_w)
-    );
-
-    // Rows
-    for hit in hits {
-        let desc = hit.entry.description.as_deref().unwrap_or("");
-        let desc_truncated = if desc.chars().count() > 50 {
-            let truncated: String = desc.chars().take(47).collect();
-            format!("{truncated}...")
-        } else {
-            desc.to_string()
-        };
-        let tags_joined = hit.entry.tags.join(", ");
-        let tags_truncated = if tags_joined.chars().count() > 30 {
-            let truncated: String = tags_joined.chars().take(27).collect();
-            format!("{truncated}...")
-        } else {
-            tags_joined
-        };
-        let source_label = match &hit.entry.source {
-            Some(pi::extension_index::ExtensionIndexSource::Npm { .. }) => "npm",
-            Some(pi::extension_index::ExtensionIndexSource::Git { .. }) => "git",
-            Some(pi::extension_index::ExtensionIndexSource::Url { .. }) => "url",
-            None => "-",
-        };
-        let safety =
-            ExtensionSafetyProvenance::from_index_entry(&hit.entry, index, DEFAULT_INDEX_MAX_AGE)
-                .compact_label();
-        let safety_truncated = truncate_chars(&safety, 44);
-        println!(
-            "  {:<name_w$}  {:<desc_w$}  {:<tags_w$}  {:<source_w$}  {:<safety_w$}",
-            hit.entry.name, desc_truncated, tags_truncated, source_label, safety_truncated
-        );
-    }
-
-    let count = hits.len();
-    let noun = if count.eq(&1) {
-        "extension"
-    } else {
-        "extensions"
-    };
-    println!("\n  {count} {noun} found. Install with: pi install <name>");
-}
-
-fn handle_info_blocking(name: &str) -> Result<()> {
-    let index = ExtensionIndexStore::default_store().load_or_seed()?;
-    match find_index_entry_by_name_or_id(&index, name) {
-        ExtensionInfoLookup::Found(entry) => print_extension_info(entry, &index),
-        ExtensionInfoLookup::Ambiguous => {
-            println!("Extension query \"{name}\" is ambiguous.");
-            println!("Try: pi search {name}");
-        }
-        ExtensionInfoLookup::NotFound => {
-            println!("Extension \"{name}\" not found.");
-            println!("Try: pi search {name}");
-        }
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, Copy)]
+#[cfg(test)]
 enum ExtensionInfoLookup<'a> {
     Found(&'a pi::extension_index::ExtensionIndexEntry),
     NotFound,
     Ambiguous,
 }
 
+#[cfg(test)]
 fn find_index_entry_by_name_or_id<'a>(
     index: &'a pi::extension_index::ExtensionIndex,
     name: &str,
@@ -6624,131 +5411,7 @@ fn find_index_entry_by_name_or_id<'a>(
         .map_or(ExtensionInfoLookup::NotFound, ExtensionInfoLookup::Found)
 }
 
-fn print_extension_info(entry: &ExtensionIndexEntry, index: &ExtensionIndex) {
-    let width = 60;
-    let bar = "─".repeat(width);
-
-    // Header
-    println!("  ┌{bar}┐");
-    let title = &entry.name;
-    let padding = width.saturating_sub(title.len() + 1);
-    println!("  │ {title}{:padding$}│", "");
-
-    // ID (if different from name)
-    if entry.id.ne(&entry.name) {
-        let id_line = format!("id: {}", entry.id);
-        let padding = width.saturating_sub(id_line.len() + 1);
-        println!("  │ {id_line}{:padding$}│", "");
-    }
-
-    // Description
-    if let Some(desc) = &entry.description {
-        println!("  │{:width$}│", "");
-        for line in wrap_text(desc, width - 2) {
-            let padding = width.saturating_sub(line.len() + 1);
-            println!("  │ {line}{:padding$}│", "");
-        }
-    }
-
-    // Separator
-    println!("  ├{bar}┤");
-
-    // Tags
-    if !entry.tags.is_empty() {
-        let tags_line = format!("Tags: {}", entry.tags.join(", "));
-        let padding = width.saturating_sub(tags_line.len() + 1);
-        println!("  │ {tags_line}{:padding$}│", "");
-    }
-
-    // License
-    if let Some(license) = &entry.license {
-        let lic_line = format!("License: {license}");
-        let padding = width.saturating_sub(lic_line.len() + 1);
-        println!("  │ {lic_line}{:padding$}│", "");
-    }
-
-    // Source
-    if let Some(source) = &entry.source {
-        let source_line = match source {
-            pi::extension_index::ExtensionIndexSource::Npm {
-                package, version, ..
-            } => {
-                let ver = version.as_deref().unwrap_or("latest");
-                format!("Source: npm:{package}@{ver}")
-            }
-            pi::extension_index::ExtensionIndexSource::Git { repo, path, .. } => {
-                let suffix = path.as_deref().map_or(String::new(), |p| format!(" ({p})"));
-                format!("Source: git:{repo}{suffix}")
-            }
-            pi::extension_index::ExtensionIndexSource::Url { url } => {
-                format!("Source: {url}")
-            }
-        };
-        for line in wrap_text(&source_line, width - 2) {
-            let padding = width.saturating_sub(line.len() + 1);
-            println!("  │ {line}{:padding$}│", "");
-        }
-    }
-
-    // Safety provenance
-    let safety = ExtensionSafetyProvenance::from_index_entry(entry, index, DEFAULT_INDEX_MAX_AGE);
-    println!("  ├{bar}┤");
-    for line in extension_safety_lines(&safety) {
-        let padding = width.saturating_sub(line.len() + 1);
-        println!("  │ {line}{:padding$}│", "");
-    }
-
-    // Install command
-    println!("  ├{bar}┤");
-    if let Some(install_source) = &entry.install_source {
-        let install_line = format!("Install: pi install {install_source}");
-        for line in wrap_text(&install_line, width - 2) {
-            let padding = width.saturating_sub(line.len() + 1);
-            println!("  │ {line}{:padding$}│", "");
-        }
-    } else {
-        let hint = "Install source not available";
-        let padding = width.saturating_sub(hint.len() + 1);
-        println!("  │ {hint}{:padding$}│", "");
-    }
-
-    println!("  └{bar}┘");
-}
-
-/// Wrap text to fit within `max_width` characters.
-fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
-        if paragraph.is_empty() {
-            lines.push(String::new());
-            continue;
-        }
-        let mut current = String::new();
-        for word in paragraph.split_whitespace() {
-            if current.is_empty() {
-                current = word.to_string();
-            } else if current.len() + 1 + word.len() <= max_width {
-                current.push(' ');
-                current.push_str(word);
-            } else {
-                lines.push(current);
-                current = word.to_string();
-            }
-        }
-        if !current.is_empty() {
-            lines.push(current);
-        }
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
-}
-
-fn load_extension_safety_index() -> Option<ExtensionIndex> {
-    ExtensionIndexStore::default_store().load_or_seed().ok()
-}
-
+#[cfg(test)]
 fn extension_safety_for_source(
     source: &str,
     index: Option<&ExtensionIndex>,
@@ -6764,92 +5427,18 @@ fn extension_safety_for_source(
     ExtensionSafetyProvenance::from_install_source(source)
 }
 
-fn extension_safety_lines(safety: &ExtensionSafetyProvenance) -> Vec<String> {
-    let capabilities = if safety.requested_capabilities.is_empty() {
-        "none".to_string()
-    } else {
-        safety.requested_capabilities.join(",")
-    };
-    let mut lines = vec![
-        format!(
-            "Safety: source={} license={} risk={} confidence={}",
-            safety.source_type,
-            safety.license_status,
-            safety.risk_profile,
-            safety.source_confidence
-        ),
-        format!(
-            "Signals: categories={} capabilities={} freshness={}",
-            safety.registration_categories.join(","),
-            capabilities,
-            safety.freshness
-        ),
-    ];
-    if !safety.degraded_reasons.is_empty() {
-        lines.push(format!("Degraded: {}", safety.degraded_reasons.join(",")));
-    }
-    lines
-}
-
-fn print_install_safety_advisory(source: &str, index: Option<&ExtensionIndex>) {
-    let safety = extension_safety_for_source(source, index);
-    for line in extension_safety_lines(&safety) {
-        println!("{line}");
-    }
-}
-
-async fn print_package_entry(
-    manager: &PackageManager,
-    entry: &PackageEntry,
-    index: Option<&ExtensionIndex>,
-) -> Result<()> {
-    let display = if entry.filter.is_some() {
-        format!("{} (filtered)", entry.source)
-    } else {
-        entry.source.clone()
-    };
-    println!("  {display}");
-    if let Some(path) = manager.installed_path(&entry.source, entry.scope).await? {
-        println!("    {}", path.display());
-    }
-    let safety = extension_safety_for_source(&entry.source, index);
-    println!("    Safety: {}", safety.compact_label());
-    Ok(())
-}
-
-fn print_package_entry_blocking(
-    manager: &PackageManager,
-    entry: &PackageEntry,
-    index: Option<&ExtensionIndex>,
-) -> Result<()> {
-    let display = if entry.filter.is_some() {
-        format!("{} (filtered)", entry.source)
-    } else {
-        entry.source.clone()
-    };
-    println!("  {display}");
-    if let Some(path) = manager.installed_path_blocking(&entry.source, entry.scope)? {
-        println!("    {}", path.display());
-    }
-    let safety = extension_safety_for_source(&entry.source, index);
-    println!("    Safety: {}", safety.compact_label());
-    Ok(())
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ConfigResourceKind {
-    Extensions,
     Skills,
     Prompts,
     Themes,
 }
 
 impl ConfigResourceKind {
-    const ALL: [Self; 4] = [Self::Extensions, Self::Skills, Self::Prompts, Self::Themes];
+    const ALL: [Self; 3] = [Self::Skills, Self::Prompts, Self::Themes];
 
     const fn field_name(self) -> &'static str {
         match self {
-            Self::Extensions => "extensions",
             Self::Skills => "skills",
             Self::Prompts => "prompts",
             Self::Themes => "themes",
@@ -6858,7 +5447,6 @@ impl ConfigResourceKind {
 
     const fn label(self) -> &'static str {
         match self {
-            Self::Extensions => "extension",
             Self::Skills => "skill",
             Self::Prompts => "prompt",
             Self::Themes => "theme",
@@ -6867,10 +5455,9 @@ impl ConfigResourceKind {
 
     const fn order(self) -> usize {
         match self {
-            Self::Extensions => 0,
-            Self::Skills => 1,
-            Self::Prompts => 2,
-            Self::Themes => 3,
+            Self::Skills => 0,
+            Self::Prompts => 1,
+            Self::Themes => 2,
         }
     }
 }
@@ -6928,7 +5515,6 @@ struct ConfigReport {
 
 #[derive(Debug, Clone, Default)]
 struct PackageFilterState {
-    extensions: Option<Vec<String>>,
     skills: Option<Vec<String>>,
     prompts: Option<Vec<String>>,
     themes: Option<Vec<String>>,
@@ -6937,7 +5523,6 @@ struct PackageFilterState {
 impl PackageFilterState {
     fn set_kind(&mut self, kind: ConfigResourceKind, values: Vec<String>) {
         match kind {
-            ConfigResourceKind::Extensions => self.extensions = Some(values),
             ConfigResourceKind::Skills => self.skills = Some(values),
             ConfigResourceKind::Prompts => self.prompts = Some(values),
             ConfigResourceKind::Themes => self.themes = Some(values),
@@ -6946,7 +5531,6 @@ impl PackageFilterState {
 
     const fn values_for_kind(&self, kind: ConfigResourceKind) -> Option<&Vec<String>> {
         match kind {
-            ConfigResourceKind::Extensions => self.extensions.as_ref(),
             ConfigResourceKind::Skills => self.skills.as_ref(),
             ConfigResourceKind::Prompts => self.prompts.as_ref(),
             ConfigResourceKind::Themes => self.themes.as_ref(),
@@ -6954,10 +5538,7 @@ impl PackageFilterState {
     }
 
     const fn has_any_field(&self) -> bool {
-        self.extensions.is_some()
-            || self.skills.is_some()
-            || self.prompts.is_some()
-            || self.themes.is_some()
+        self.skills.is_some() || self.prompts.is_some() || self.themes.is_some()
     }
 }
 
@@ -7217,7 +5798,7 @@ fn sort_and_dedupe_package_resources(packages: &mut [ConfigPackageState]) {
 
 fn collect_config_packages_from_entries(
     entries: Vec<PackageEntry>,
-    resolved_paths: Option<ResolvedPaths>,
+    resolved_paths: ResolvedPaths,
 ) -> Vec<ConfigPackageState> {
     let mut packages = Vec::new();
     let mut lookup = std::collections::HashMap::<String, usize>::new();
@@ -7238,56 +5819,46 @@ fn collect_config_packages_from_entries(
         });
     }
 
-    if let Some(ResolvedPaths {
-        extensions,
+    let ResolvedPaths {
         skills,
         prompts,
         themes,
-    }) = resolved_paths
-    {
-        merge_resolved_resources(
-            ConfigResourceKind::Extensions,
-            &extensions,
-            &mut packages,
-            &mut lookup,
-        );
-        merge_resolved_resources(
-            ConfigResourceKind::Skills,
-            &skills,
-            &mut packages,
-            &mut lookup,
-        );
-        merge_resolved_resources(
-            ConfigResourceKind::Prompts,
-            &prompts,
-            &mut packages,
-            &mut lookup,
-        );
-        merge_resolved_resources(
-            ConfigResourceKind::Themes,
-            &themes,
-            &mut packages,
-            &mut lookup,
-        );
-    }
+        ..
+    } = resolved_paths;
+    merge_resolved_resources(
+        ConfigResourceKind::Skills,
+        &skills,
+        &mut packages,
+        &mut lookup,
+    );
+    merge_resolved_resources(
+        ConfigResourceKind::Prompts,
+        &prompts,
+        &mut packages,
+        &mut lookup,
+    );
+    merge_resolved_resources(
+        ConfigResourceKind::Themes,
+        &themes,
+        &mut packages,
+        &mut lookup,
+    );
 
     sort_and_dedupe_package_resources(&mut packages);
     packages
 }
 
 async fn collect_config_packages(manager: &PackageManager) -> Result<Vec<ConfigPackageState>> {
-    let entries = manager.list_packages().await?;
-    if entries.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let resolved_paths = match manager.resolve().await {
-        Ok(paths) => Some(paths),
-        Err(err) => {
-            eprintln!("Warning: failed to resolve package resources for config UI: {err}");
-            None
-        }
-    };
+    let manager = manager.clone();
+    let (entries, resolved_paths) = asupersync::runtime::spawn_blocking_io(move || {
+        let result = manager.list_packages_blocking().and_then(|entries| {
+            manager
+                .resolve_declarative_resources_blocking()
+                .map(|paths| (entries, paths))
+        });
+        Ok::<_, std::io::Error>(result)
+    })
+    .await??;
 
     Ok(collect_config_packages_from_entries(
         entries,
@@ -7298,14 +5869,12 @@ async fn collect_config_packages(manager: &PackageManager) -> Result<Vec<ConfigP
 fn collect_config_packages_blocking(
     manager: &PackageManager,
     entries: Vec<PackageEntry>,
-) -> Result<Option<Vec<ConfigPackageState>>> {
-    let Some(resolved_paths) = manager.resolve_package_resources_blocking()? else {
-        return Ok(None);
-    };
-    Ok(Some(collect_config_packages_from_entries(
+) -> Result<Vec<ConfigPackageState>> {
+    let resolved_paths = manager.resolve_declarative_resources_blocking()?;
+    Ok(collect_config_packages_from_entries(
         entries,
-        Some(resolved_paths),
-    )))
+        resolved_paths,
+    ))
 }
 
 fn build_config_report(cwd: &Path, packages: &[ConfigPackageState]) -> ConfigReport {
@@ -7774,14 +6343,7 @@ fn handle_session_migrate(path: &str, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-fn handle_doctor(
-    cwd: &Path,
-    extension_path: Option<&str>,
-    format: &str,
-    policy_override: Option<&str>,
-    fix: bool,
-    only: Option<&str>,
-) -> Result<()> {
+fn handle_doctor(cwd: &Path, format: &str, fix: bool, only: Option<&str>) -> Result<()> {
     use pi::doctor::{CheckCategory, DoctorOptions};
 
     let only_set = if let Some(raw) = only {
@@ -7801,13 +6363,13 @@ fn handle_doctor(
         }
         if !invalid.is_empty() {
             bail!(
-                "Unknown --only categories: {} (valid: config, dirs, auth, shell, sessions, swarm, extensions)",
+                "Unknown --only categories: {} (valid: config, dirs, auth, shell, sessions, swarm)",
                 invalid.join(", ")
             );
         }
         if parsed.is_empty() {
             bail!(
-                "--only must include at least one category (valid: config, dirs, auth, shell, sessions, swarm, extensions)"
+                "--only must include at least one category (valid: config, dirs, auth, shell, sessions, swarm)"
             );
         }
         Some(parsed)
@@ -7817,8 +6379,8 @@ fn handle_doctor(
 
     let opts = DoctorOptions {
         cwd,
-        extension_path,
-        policy_override,
+        extension_path: None,
+        policy_override: None,
         fix,
         only: only_set,
     };
@@ -10637,9 +9199,62 @@ fn default_export_path(input: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use anyhow::anyhow;
-    use clap::Parser as _;
+    use clap::Parser;
     use serde_json::json;
     use tempfile::TempDir;
+
+    #[test]
+    fn package_list_preserves_declarative_filters_and_omits_extension_only_sources() {
+        let entries = [
+            PackageEntry {
+                scope: PackageScope::User,
+                source: "npm:legacy-unverified".to_string(),
+                filter: None,
+            },
+            PackageEntry {
+                scope: PackageScope::Project,
+                source: "git:github.com/example/declarative".to_string(),
+                filter: Some(pi::package_manager::PackageFilter {
+                    extensions: None,
+                    skills: Some(vec!["skills/**/*.md".to_string()]),
+                    prompts: None,
+                    themes: Some(vec!["themes/**/*.json".to_string()]),
+                }),
+            },
+            PackageEntry {
+                scope: PackageScope::Project,
+                source: "npm:extension-only".to_string(),
+                filter: Some(pi::package_manager::PackageFilter {
+                    extensions: Some(vec!["extensions/**/*.js".to_string()]),
+                    skills: None,
+                    prompts: None,
+                    themes: None,
+                }),
+            },
+        ];
+        let listed = entries
+            .iter()
+            .filter(|entry| is_declarative_package_entry(entry))
+            .collect::<Vec<_>>();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].scope, PackageScope::User);
+        assert!(listed[0].filter.is_none());
+        assert_eq!(listed[1].scope, PackageScope::Project);
+        let declarative = listed[1].filter.as_ref().expect("declarative filter");
+        assert_eq!(
+            declarative.skills.as_deref(),
+            Some(["skills/**/*.md".to_string()].as_slice())
+        );
+        assert_eq!(
+            declarative.themes.as_deref(),
+            Some(["themes/**/*.json".to_string()].as_slice())
+        );
+        assert!(
+            !listed
+                .iter()
+                .any(|entry| entry.source == "npm:extension-only")
+        );
+    }
 
     fn run_cli_workdir_test<T>(future: impl std::future::Future<Output = T>) -> T {
         let runtime = RuntimeBuilder::current_thread()
@@ -11525,12 +10140,12 @@ mod tests {
         .into_iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>();
-        let (cli, extension_flags) = parse_cli_args(raw_args.clone())
+        let cli = parse_cli_args(raw_args.clone())
             .expect("parse result")
             .expect("parsed CLI");
         assert_eq!(cli.args, vec!["--hide-cwd-in-prompt"]);
 
-        let error = validate_fetch_models_is_standalone(&cli, &extension_flags, &raw_args)
+        let error = validate_fetch_models_is_standalone(&cli, &raw_args)
             .expect_err("positional prompt remains incompatible with standalone fetch");
         let message = error.to_string();
         assert!(message.contains("prompt or file arguments"), "{message}");
@@ -11553,10 +10168,10 @@ mod tests {
         .into_iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>();
-        let (cli, extension_flags) = parse_cli_args(text_args.clone())
+        let cli = parse_cli_args(text_args.clone())
             .expect("parse result")
             .expect("parsed CLI");
-        validate_fetch_models_is_standalone(&cli, &extension_flags, &text_args)
+        validate_fetch_models_is_standalone(&cli, &text_args)
             .expect("redundant text output flags remain valid for standalone fetch");
 
         let conflicting_args = [
@@ -11566,7 +10181,6 @@ mod tests {
             "--mode",
             "json",
             "--no-migrations",
-            "--no-extensions",
             "--no-skills",
             "--no-prompt-templates",
             "--no-themes",
@@ -11574,11 +10188,11 @@ mod tests {
         .into_iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>();
-        let (cli, extension_flags) = parse_cli_args(conflicting_args.clone())
+        let cli = parse_cli_args(conflicting_args.clone())
             .expect("parse result")
             .expect("parsed CLI");
 
-        let error = validate_fetch_models_is_standalone(&cli, &extension_flags, &conflicting_args)
+        let error = validate_fetch_models_is_standalone(&cli, &conflicting_args)
             .expect_err("standalone fetch must reject silently ignored flags");
         let message = error.to_string();
         for expected in [
@@ -11635,75 +10249,73 @@ mod tests {
     }
 
     #[test]
-    fn parse_cli_args_extracts_extension_flags() {
-        let parsed = parse_cli_args(vec![
-            "pi".to_string(),
-            "--model".to_string(),
-            "gpt-4o".to_string(),
-            "--extension-plan".to_string(),
-            "ship-it".to_string(),
-            "--dry-run".to_string(),
-            "--print".to_string(),
-            "hello".to_string(),
-        ])
-        .expect("parse args")
-        .expect("parsed cli payload");
-
-        assert_eq!(parsed.0.model.as_deref(), Some("gpt-4o"));
-        assert!(parsed.0.print);
-        assert!(parsed.0.plan.is_none());
-        assert_eq!(parsed.1.len(), 2);
-        assert_eq!(parsed.1[0].name, "extension-plan");
-        assert_eq!(parsed.1[0].value.as_deref(), Some("ship-it"));
-        assert_eq!(parsed.1[1].name, "dry-run");
-        assert!(parsed.1[1].value.is_none());
+    fn parse_cli_args_uses_clap_unknown_argument_errors_for_retired_flags() {
+        for args in [
+            vec!["pi", "-e", "extension.js"],
+            vec!["pi", "--extension", "extension.js"],
+            vec!["pi", "--extension-policy", "safe"],
+            vec!["pi", "--repair-policy", "off"],
+            vec!["pi", "--explain-extension-policy"],
+            vec!["pi", "--explain-repair-policy"],
+        ] {
+            let error = parse_cli_args(args.into_iter().map(str::to_string).collect())
+                .expect_err("retired flags are ordinary unknown arguments");
+            let clap_error = error
+                .downcast_ref::<clap::Error>()
+                .expect("Clap errors remain typed");
+            assert_eq!(clap_error.kind(), ErrorKind::UnknownArgument);
+        }
     }
 
-    /// bd-oqm4z: production `parse_cli_args` must keep formerly omitted
-    /// built-in flags (including `--plan` as the plan-role model spec and
-    /// `--plan-mode`) instead of diverting them to extension-flag extraction.
+    #[test]
+    fn parse_cli_args_rejects_unknown_options_around_prompt_text() {
+        for args in [
+            vec!["pi", "--unknown-option", "hello"],
+            vec!["pi", "hello", "--unknown-option"],
+        ] {
+            assert!(parse_cli_args(args.into_iter().map(str::to_string).collect()).is_err());
+        }
+
+        let cli = parse_cli_args(vec![
+            "pi".into(),
+            "hello".into(),
+            "--".into(),
+            "--unknown-option".into(),
+        ])
+        .expect("literal prompt parse")
+        .expect("CLI parsed");
+        assert_eq!(cli.message_args(), vec!["hello", "--unknown-option"]);
+    }
+
+    /// Native role and workspace options continue to parse through Clap.
     #[test]
     fn parse_cli_args_binds_plan_mode_role_and_yolo_alias() {
         let parsed = parse_cli_args(vec![
-            "pi".to_string(),
-            "--plan".to_string(),
-            "openai/plan".to_string(),
-            "--plan-mode".to_string(),
-            "--auto-approve".to_string(),
-            "--mcp-config".to_string(),
-            "project.mcp.json".to_string(),
-            "--max-time".to_string(),
-            "12".to_string(),
-            "--ext-after".to_string(),
-            "1".to_string(),
-            "hello".to_string(),
-            "--ext-before-end".to_string(),
+            "pi".into(),
+            "hello".into(),
+            "--plan".into(),
+            "openai/plan".into(),
+            "--plan-mode".into(),
+            "--auto-approve".into(),
+            "--mcp-config".into(),
+            "project.mcp.json".into(),
+            "--max-time".into(),
+            "12".into(),
         ])
         .expect("parse args")
-        .expect("parsed cli payload");
+        .expect("parsed CLI");
 
-        assert_eq!(parsed.0.plan.as_deref(), Some("openai/plan"));
-        assert!(parsed.0.plan_mode);
-        assert!(parsed.0.yolo);
+        assert_eq!(parsed.plan.as_deref(), Some("openai/plan"));
+        assert!(parsed.plan_mode);
+        assert!(parsed.yolo);
         assert_eq!(
-            parsed.0.mcp_config,
+            parsed.mcp_config,
             vec![std::path::PathBuf::from("project.mcp.json")]
         );
-        assert_eq!(parsed.0.max_time, Some(12));
-        assert_eq!(parsed.0.message_args(), vec!["hello"]);
-        assert_eq!(parsed.1.len(), 2);
-        assert_eq!(parsed.1[0].name, "ext-after");
-        assert_eq!(parsed.1[0].value.as_deref(), Some("1"));
-        assert_eq!(parsed.1[1].name, "ext-before-end");
-        assert!(parsed.1[1].value.is_none());
+        assert_eq!(parsed.max_time, Some(12));
+        assert_eq!(parsed.message_args(), vec!["hello"]);
     }
 
-    /// bd-cv653.3.12 / bd-cv653.7.12 / bd-cv653.7.12.1 regression: the
-    /// pre-parser's `known_long_option` allowlist must include every
-    /// top-level flag, or clap never sees it (silently diverted to
-    /// extension-flag extraction). These flags shipped missing and parsed
-    /// as false at runtime despite green unit tests that bypassed the
-    /// pre-parser.
     #[test]
     fn parse_cli_args_binds_workspace_crash_and_profile_flags() {
         let parsed = parse_cli_args(vec![
@@ -11716,15 +10328,15 @@ mod tests {
             "hello".to_string(),
         ])
         .expect("parse args")
-        .expect("parsed cli payload");
+        .expect("parsed CLI");
 
         assert_eq!(
-            parsed.0.add_dir,
+            parsed.add_dir,
             vec![std::path::PathBuf::from("/tmp/extra-root")]
         );
-        assert!(parsed.0.crash_test, "--crash-test must bind");
-        assert!(parsed.0.profile, "--profile must bind");
-        assert!(parsed.0.print);
+        assert!(parsed.crash_test, "--crash-test must bind");
+        assert!(parsed.profile, "--profile must bind");
+        assert!(parsed.print);
     }
     #[test]
     fn apply_extension_cli_flags_ignores_unknown_flags() {
@@ -11795,42 +10407,6 @@ mod tests {
         let err = pi::extensions::coerce_cli_flag_value(&flag, "bool")
             .expect_err("invalid bool should fail");
         assert!(err.to_string().contains("Invalid boolean value"));
-    }
-
-    #[test]
-    fn handle_package_update_rejects_blank_explicit_source() {
-        let temp = TempDir::new().expect("tempdir");
-        let manager = PackageManager::new(temp.path().to_path_buf());
-        let runtime = RuntimeBuilder::current_thread()
-            .build()
-            .expect("build runtime");
-
-        let err = runtime
-            .block_on(handle_package_update(&manager, Some("   ".to_string())))
-            .expect_err("blank package update source should fail");
-
-        assert!(err.to_string().contains("Package source must be non-empty"));
-    }
-
-    #[test]
-    fn handle_package_update_errors_when_source_is_not_installed() {
-        let temp = TempDir::new().expect("tempdir");
-        let manager = PackageManager::new(temp.path().to_path_buf());
-        let runtime = RuntimeBuilder::current_thread()
-            .build()
-            .expect("build runtime");
-
-        let err = runtime
-            .block_on(handle_package_update(
-                &manager,
-                Some("npm:missing".to_string()),
-            ))
-            .expect_err("unknown explicit package source should fail");
-
-        assert!(
-            err.to_string()
-                .contains("Package source not found: npm:missing")
-        );
     }
 
     #[test]
@@ -12527,30 +11103,6 @@ mod tests {
     }
 
     #[test]
-    fn extension_safety_lines_project_redacted_cli_provenance() {
-        let safety = pi::extension_index::ExtensionSafetyProvenance {
-            schema: pi::extension_index::EXTENSION_SAFETY_PROVENANCE_SCHEMA,
-            source_type: "npm".to_string(),
-            license_status: "present".to_string(),
-            registration_categories: vec!["tool".to_string()],
-            requested_capabilities: vec!["redacted-capability".to_string()],
-            risk_profile: "unknown".to_string(),
-            freshness: "offline".to_string(),
-            source_confidence: "degraded".to_string(),
-            degraded_reasons: vec!["redacted_capability_signal".to_string()],
-        };
-
-        let lines = extension_safety_lines(&safety);
-        let rendered = lines.join("\n");
-
-        assert!(rendered.contains("Safety: source=npm license=present"));
-        assert!(rendered.contains("Signals: categories=tool capabilities=redacted-capability"));
-        assert!(rendered.contains("Degraded: redacted_capability_signal"));
-        assert!(!rendered.contains("OPENAI_API_KEY"));
-        assert!(!rendered.contains("sk-should-not-appear"));
-    }
-
-    #[test]
     fn find_index_entry_by_name_or_id_returns_unique_fuzzy_hit() -> Result<(), String> {
         let index = test_extension_index(vec![
             test_extension_entry("npm/foo-helper", "foo-helper"),
@@ -12643,13 +11195,13 @@ mod tests {
                 source: "local:demo".to_string(),
                 resources: vec![
                     ConfigResourceState {
-                        kind: ConfigResourceKind::Extensions,
-                        path: "extensions/a.js".to_string(),
+                        kind: ConfigResourceKind::Skills,
+                        path: "skills/demo/SKILL.md".to_string(),
                         enabled: true,
                     },
                     ConfigResourceState {
-                        kind: ConfigResourceKind::Skills,
-                        path: "skills/demo/SKILL.md".to_string(),
+                        kind: ConfigResourceKind::Prompts,
+                        path: "prompts/demo.md".to_string(),
                         enabled: false,
                     },
                 ],
@@ -12722,7 +11274,10 @@ mod tests {
         std::fs::write(
             global_dir.join("settings.json"),
             serde_json::to_string_pretty(&json!({
-                "packages": ["npm:foo"]
+                "packages": [{
+                    "source": "npm:foo",
+                    "extensions": ["extensions/legacy.js"]
+                }]
             }))
             .expect("serialize global settings"),
         )
@@ -12747,18 +11302,11 @@ mod tests {
             ConfigPackageState {
                 scope: SettingsScope::Global,
                 source: "npm:foo".to_string(),
-                resources: vec![
-                    ConfigResourceState {
-                        kind: ConfigResourceKind::Extensions,
-                        path: "extensions/a.js".to_string(),
-                        enabled: true,
-                    },
-                    ConfigResourceState {
-                        kind: ConfigResourceKind::Extensions,
-                        path: "extensions/b.js".to_string(),
-                        enabled: false,
-                    },
-                ],
+                resources: vec![ConfigResourceState {
+                    kind: ConfigResourceKind::Skills,
+                    path: "skills/global/SKILL.md".to_string(),
+                    enabled: true,
+                }],
             },
             ConfigPackageState {
                 scope: SettingsScope::Project,
@@ -12798,7 +11346,7 @@ mod tests {
                 .iter()
                 .filter_map(serde_json::Value::as_str)
                 .collect::<Vec<_>>(),
-            vec!["extensions/a.js"]
+            vec!["extensions/legacy.js"]
         );
 
         let project_value: serde_json::Value = serde_json::from_str(
@@ -12936,18 +11484,11 @@ mod tests {
             ConfigPackageState {
                 scope: SettingsScope::Global,
                 source: "npm:override".to_string(),
-                resources: vec![
-                    ConfigResourceState {
-                        kind: ConfigResourceKind::Extensions,
-                        path: "extensions/new.js".to_string(),
-                        enabled: true,
-                    },
-                    ConfigResourceState {
-                        kind: ConfigResourceKind::Extensions,
-                        path: "extensions/disabled.js".to_string(),
-                        enabled: false,
-                    },
-                ],
+                resources: vec![ConfigResourceState {
+                    kind: ConfigResourceKind::Themes,
+                    path: "themes/new.json".to_string(),
+                    enabled: true,
+                }],
             },
             // Defensive regression: a full config override uses one file, so mixed
             // scope package states must still be persisted together into that file.
@@ -12978,12 +11519,17 @@ mod tests {
             .as_array()
             .expect("override packages array");
         assert_eq!(override_packages.len(), 2);
+        assert_eq!(
+            override_packages[0]["extensions"],
+            json!(["extensions/old.js"]),
+            "config toggles must preserve dormant extension settings"
+        );
 
         assert_override_package(
             &override_packages[0],
             "npm:override",
-            "extensions",
-            &["extensions/new.js"],
+            "themes",
+            &["themes/new.json"],
         );
         assert_override_package(
             &override_packages[1],
@@ -13297,7 +11843,7 @@ mod tests {
                             .expect("write extension");
                         let manager = pi::extensions::ExtensionManager::new();
                         manager.set_native_runtime(
-                            NativeRustExtensionRuntimeHandle::start()
+                            pi::extensions::NativeRustExtensionRuntimeHandle::start()
                                 .await
                                 .expect("native runtime"),
                         );

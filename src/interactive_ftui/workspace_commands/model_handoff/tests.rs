@@ -161,7 +161,6 @@ fn default_dispatcher_synthesizes_with_current_model_without_changing_history() 
         &mut handle,
         Path::new("."),
         None,
-        None,
         &sender,
     ));
     let crate::interactive::PiMsg::System(output) = receiver.try_recv().unwrap() else {
@@ -201,7 +200,6 @@ fn old_handoff_path_remains_provider_free() {
         "",
         &mut handle,
         Path::new("."),
-        None,
         None,
         &sender,
     ));
@@ -544,7 +542,6 @@ fn dispatcher_exports_a_complete_branch_local_bundle_without_mutating_history() 
         &export_command(&path),
         &mut handle,
         directory.path(),
-        None,
         None,
         &sender,
     ));

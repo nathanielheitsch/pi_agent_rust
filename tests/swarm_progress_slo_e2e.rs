@@ -849,24 +849,30 @@ fn scenarios() -> Vec<Scenario> {
 
 fn live_repo_guard_bytes() -> TestResult<Vec<(PathBuf, Option<Vec<u8>>)>> {
     let root = repo_root();
-    let paths = [
-        root.join(".git").join("HEAD"),
-        root.join(".beads").join("issues.jsonl"),
-    ];
-    let mut guards = Vec::with_capacity(paths.len());
-    for path in paths {
-        let contents = match fs::read(&path) {
-            Ok(contents) => Some(contents),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        guards.push((path, contents));
+    let head_path_output = run_git(
+        &root,
+        &["rev-parse", "--path-format=absolute", "--git-path", "HEAD"],
+    )?;
+    let head_path_text = std::str::from_utf8(&head_path_output.stdout)
+        .map_err(|error| test_error(format!("git returned a non-UTF-8 HEAD path: {error}")))?;
+    let head_path = PathBuf::from(head_path_text.trim_end_matches(['\r', '\n']));
+    if !head_path.is_absolute() {
+        return Err(test_error(format!(
+            "git returned a non-absolute HEAD path: {}",
+            head_path.display()
+        )));
     }
-    if guards.iter().all(|(_, contents)| contents.is_none()) {
-        return Err(test_error(
-            "live repo has neither Git HEAD nor Beads ledger to guard",
-        ));
-    }
+
+    // HEAD is mandatory: an inaccessible worktree pointer must fail, not silently
+    // reduce the live-repository mutation guard to the optional Beads sentinel.
+    let mut guards = vec![(head_path.clone(), Some(fs::read(&head_path)?))];
+    let beads_path = root.join(".beads").join("issues.jsonl");
+    let beads_contents = match fs::read(&beads_path) {
+        Ok(contents) => Some(contents),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    guards.push((beads_path, beads_contents));
     Ok(guards)
 }
 

@@ -200,7 +200,6 @@ fn e2e_tan_runs_in_background_and_delivers_at_next_turn_boundary() {
         "subagent",
         "--no-skills",
         "--no-prompt-templates",
-        "--no-extensions",
         "--no-themes",
         // Classic charmed stack (pane-text assertions). The ftui stack runs
         // the same scenario in

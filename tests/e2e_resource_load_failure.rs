@@ -1,23 +1,16 @@
 //! End-to-end tests for resource loading failure detection (gh #223 / bd-fpaso).
 //!
 //! Verifies that:
-//! 1. When a configured package in `settings.json` fails to install/resolve,
-//!    running without explicit resource flags (`-e`, `--skill`, etc.) fails
-//!    with distinct exit code 4 (`EXIT_CODE_RESOURCE_LOAD_FAILED`), emits
-//!    a machine-readable fatal error record with code `"resource.load_failed"`
-//!    on stdout in `--mode json`, and prints the human-facing warning to stderr.
-//! 2. When an explicit `-e` path is provided, the same configured package failure
-//!    yields the existing hard error exit code 1, does not double-report fatal records,
-//!    and also emits the warning to stderr.
-//! 3. A healthy run with valid/empty configuration exits 0 with no warning and
-//!    no error record.
+//! 1. A configured native skill package with an unsafe resource path fails
+//!    with distinct exit code 4 (`EXIT_CODE_RESOURCE_LOAD_FAILED`) and emits
+//!    the exact `resource.load_failed` fatal-record contract in JSON mode.
+//! 2. Retired `-e` extension loading is a named usage error with one JSON record.
+//! 3. A healthy version control exits 0 without a warning or error record.
 
 mod common;
 
 use common::TestHarness;
 use serde_json::Value;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -40,6 +33,7 @@ fn run_pi(harness: &TestHarness, env_vars: &[(&str, &str)], args: &[&str]) -> Ex
         cmd.env(key, val);
     }
 
+    cmd.env_remove("ANTHROPIC_API_KEY");
     let output = cmd.output().expect("execute pi binary");
     let exit_code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -64,6 +58,28 @@ fn parse_fatal_error_records(stdout: &str) -> Vec<Value> {
         .collect()
 }
 
+fn has_fatal_error_contract(
+    record: &Value,
+    code: &str,
+    exit_code: i64,
+    phase: &str,
+    message_contains: &str,
+) -> bool {
+    let Some(object) = record.as_object() else {
+        return false;
+    };
+    let mut keys = object.keys().cloned().collect::<Vec<_>>();
+    keys.sort();
+    keys == ["code", "exit_code", "message", "phase", "type"]
+        && record["type"] == "error"
+        && record["code"] == code
+        && record["exit_code"] == exit_code
+        && record["phase"] == phase
+        && record["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(message_contains))
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn e2e_resource_load_failure_modes() {
@@ -72,32 +88,36 @@ fn e2e_resource_load_failure_modes() {
     let agent_dir = harness.temp_path("agent");
     let packages_dir = harness.temp_path("packages");
     let sessions_dir = harness.temp_path("sessions");
-    let non_writable_prefix = harness.temp_path("ro-prefix");
 
     std::fs::create_dir_all(&agent_dir).expect("create agent dir");
     std::fs::create_dir_all(&packages_dir).expect("create packages dir");
     std::fs::create_dir_all(&sessions_dir).expect("create sessions dir");
-    std::fs::create_dir_all(&non_writable_prefix).expect("create prefix dir");
 
-    #[cfg(unix)]
-    {
-        let ro_perms = std::fs::Permissions::from_mode(0o555);
-        std::fs::set_permissions(&non_writable_prefix, ro_perms).expect("set ro permissions");
-    }
+    // A real native skill resource is declared alongside a forbidden path,
+    // making package resource resolution fail before any provider/auth fallback.
+    let native_package = packages_dir.join("native-skill-package");
+    let native_skill_dir = native_package.join("skills/native-skill");
+    std::fs::create_dir_all(&native_skill_dir).expect("create native skill dir");
+    std::fs::write(
+        native_skill_dir.join("SKILL.md"),
+        "---\nname: native-skill\ndescription: Native fixture skill\n---\n# Native skill\n",
+    )
+    .expect("write native skill");
+    let package_manifest = serde_json::json!({
+        "pi": {
+            "skills": ["skills/native-skill/SKILL.md", "../outside.md"]
+        }
+    })
+    .to_string();
+    std::fs::write(native_package.join("package.json"), package_manifest)
+        .expect("write native package manifest");
 
-    // Broken settings.json referencing an unreachable package.
     let broken_settings = harness.temp_path("settings.broken.json");
     let broken_settings_content = serde_json::json!({
-        "packages": [
-            "npm:unreachable-package-xyz-nonexistent-12345"
-        ]
+        "packages": [native_package.to_string_lossy()]
     })
     .to_string();
     std::fs::write(&broken_settings, &broken_settings_content).expect("write broken settings");
-
-    // Explicit dummy extension file for case 2.
-    let dummy_ext = harness.temp_path("dummy_ext.js");
-    std::fs::write(&dummy_ext, "export default function (pi) {}\n").expect("write dummy ext");
 
     // Healthy settings.json for case 3.
     let healthy_settings = harness.temp_path("settings.healthy.json");
@@ -109,29 +129,19 @@ fn e2e_resource_load_failure_modes() {
         ("PI_CONFIG_PATH", broken_settings.to_str().unwrap()),
         ("PI_PACKAGE_DIR", packages_dir.to_str().unwrap()),
         ("PI_SESSIONS_DIR", sessions_dir.to_str().unwrap()),
-        ("npm_config_prefix", non_writable_prefix.to_str().unwrap()),
-        ("npm_config_audit", "false"),
-        ("npm_config_fund", "false"),
-        ("npm_config_update_notifier", "false"),
-        ("npm_config_registry", "http://127.0.0.1:9/"),
-        ("npm_config_fetch_retries", "0"),
-        ("npm_config_fetch_retry_mintimeout", "1"),
-        ("npm_config_fetch_retry_maxtimeout", "1"),
     ];
 
     let mut report_lines = Vec::new();
     report_lines
         .push("=== E2E RESOURCE LOAD FAILURE COMPARISON (gh #223 / bd-fpaso) ===".to_string());
-    report_lines.push(format!("Settings (broken): {broken_settings_content}"));
     report_lines.push(format!(
-        "Prefix (non-writable): {}",
-        non_writable_prefix.display()
+        "Settings (native resource failure): {broken_settings_content}"
     ));
     report_lines.push(String::new());
 
     // ------------------------------------------------------------------------
-    // CASE 1: Without -e (configured package load failure)
-    // Must exit with code 4, emit warning to stderr, and emit code "resource.load_failed" in JSON.
+    // CASE 1: Configured native declarative skill manifest failure.
+    // Must exit 4 with the exact resource.load_failed startup record.
     // ------------------------------------------------------------------------
     let case1_args = [
         "-p",
@@ -146,7 +156,7 @@ fn e2e_resource_load_failure_modes() {
     let case1_out = run_pi(&harness, &broken_env, &case1_args);
     let case1_records = parse_fatal_error_records(&case1_out.stdout);
 
-    report_lines.push("--- CASE 1: WITHOUT -e (Configured Resource Load Failure) ---".to_string());
+    report_lines.push("--- CASE 1: NATIVE DECLARATIVE RESOURCE FAILURE ---".to_string());
     report_lines.push(format!("argv: {:?}", case1_out.argv));
     report_lines.push(format!("exit_code: {}", case1_out.exit_code));
     report_lines.push(format!("stdout:\n{}", case1_out.stdout));
@@ -172,6 +182,15 @@ fn e2e_resource_load_failure_modes() {
         .and_then(|r| r.get("phase"))
         .and_then(Value::as_str)
         == Some("startup");
+    let pass_c1_rec_contract = case1_records.first().is_some_and(|record| {
+        has_fatal_error_contract(
+            record,
+            "resource.load_failed",
+            4,
+            "startup",
+            "Invalid package manifest",
+        )
+    });
 
     report_lines.push(format!(
         "[{}] case 1 exit code == 4 (actual: {})",
@@ -199,62 +218,57 @@ fn e2e_resource_load_failure_modes() {
         "[{}] case 1 record phase == 'startup'",
         if pass_c1_rec_phase { "PASS" } else { "FAIL" }
     ));
+    report_lines.push(format!(
+        "[{}] case 1 exact resource.load_failed startup record contract",
+        if pass_c1_rec_contract { "PASS" } else { "FAIL" }
+    ));
     report_lines.push(String::new());
 
     // ------------------------------------------------------------------------
-    // CASE 2: With explicit -e (explicit path hard error)
-    // Must exit with code 1, emit warning to stderr, and not double-report fatal records.
+    // CASE 2: Retired -e extension loading is a usage error.
+    // Must exit 2 and emit exactly one startup record with code "usage".
     // ------------------------------------------------------------------------
-    let dummy_ext_str = dummy_ext.to_str().unwrap();
     let case2_args = [
         "-p",
         "--mode",
         "json",
-        "--provider",
-        "anthropic",
-        "--model",
-        "claude-sonnet-4-5",
         "-e",
-        dummy_ext_str,
+        "retired-extension.mjs",
         "hello",
     ];
     let case2_out = run_pi(&harness, &broken_env, &case2_args);
     let case2_records = parse_fatal_error_records(&case2_out.stdout);
 
-    report_lines.push("--- CASE 2: WITH -e (Explicit Path Hard Error) ---".to_string());
+    report_lines.push("--- CASE 2: RETIRED -e USAGE ERROR ---".to_string());
     report_lines.push(format!("argv: {:?}", case2_out.argv));
     report_lines.push(format!("exit_code: {}", case2_out.exit_code));
     report_lines.push(format!("stdout:\n{}", case2_out.stdout));
     report_lines.push(format!("stderr:\n{}", case2_out.stderr));
 
-    let pass_c2_exit = case2_out.exit_code == 1;
-    let pass_c2_warning = case2_out
-        .stderr
-        .contains("Warning: Failed to load skills/prompts/themes/extensions:");
-    let pass_c2_rec_count = case2_records.len() == 1; // Does not double-report
-    let pass_c2_rec_exit = case2_records
+    let pass_c2_exit = case2_out.exit_code == 2;
+    let pass_c2_rec_count = case2_records.len() == 1;
+    let pass_c2_rec_contract = case2_records
         .first()
-        .and_then(|r| r.get("exit_code"))
-        .and_then(Value::as_i64)
-        == Some(1);
+        .is_some_and(|record| has_fatal_error_contract(record, "usage", 2, "startup", "-e"));
+    let pass_c2_diagnostic = case2_out.stderr.contains("-e");
 
     report_lines.push(format!(
-        "[{}] case 2 exit code == 1 (actual: {})",
+        "[{}] case 2 exit code == 2 (actual: {})",
         if pass_c2_exit { "PASS" } else { "FAIL" },
         case2_out.exit_code
     ));
     report_lines.push(format!(
-        "[{}] case 2 stderr contains warning",
-        if pass_c2_warning { "PASS" } else { "FAIL" }
-    ));
-    report_lines.push(format!(
-        "[{}] case 2 exactly one fatal record (no double-report, actual: {})",
+        "[{}] case 2 exactly one usage record (actual: {})",
         if pass_c2_rec_count { "PASS" } else { "FAIL" },
         case2_records.len()
     ));
     report_lines.push(format!(
-        "[{}] case 2 record exit_code == 1",
-        if pass_c2_rec_exit { "PASS" } else { "FAIL" }
+        "[{}] case 2 exact usage startup record names -e",
+        if pass_c2_rec_contract { "PASS" } else { "FAIL" }
+    ));
+    report_lines.push(format!(
+        "[{}] case 2 stderr usage diagnostic names -e",
+        if pass_c2_diagnostic { "PASS" } else { "FAIL" }
     ));
     report_lines.push(String::new());
 
@@ -321,7 +335,7 @@ fn e2e_resource_load_failure_modes() {
     );
     assert!(
         pass_c1_rec_count,
-        "Case 1 must have 1 fatal record, got {}",
+        "Case 1 must have exactly one fatal record, got {}",
         case1_records.len()
     );
     assert!(
@@ -339,16 +353,16 @@ fn e2e_resource_load_failure_modes() {
         "Case 1 record phase must be startup, got {:?}",
         case1_records.first()
     );
+    assert!(
+        pass_c1_rec_contract,
+        "Case 1 fatal record must have the exact resource.load_failed startup shape, got {:?}",
+        case1_records.first()
+    );
 
     assert!(
         pass_c2_exit,
-        "Case 2 exit code must be 1, got {}",
+        "Case 2 retired -e must exit 2, got {}",
         case2_out.exit_code
-    );
-    assert!(
-        pass_c2_warning,
-        "Case 2 stderr must contain warning, got:\n{}",
-        case2_out.stderr
     );
     assert!(
         pass_c2_rec_count,
@@ -356,9 +370,14 @@ fn e2e_resource_load_failure_modes() {
         case2_records.len()
     );
     assert!(
-        pass_c2_rec_exit,
-        "Case 2 record exit_code must be 1, got {:?}",
+        pass_c2_rec_contract,
+        "Case 2 must have the exact named usage record, got {:?}",
         case2_records.first()
+    );
+    assert!(
+        pass_c2_diagnostic,
+        "Case 2 stderr must name retired -e usage, got:\n{}",
+        case2_out.stderr
     );
 
     assert!(

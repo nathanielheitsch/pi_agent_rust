@@ -258,13 +258,13 @@ fn e2e_failover_429_walks_chain_and_completes() {
 }
 
 /// Observe the actual provider request bodies: retries and the replacement
-/// provider must receive the same hook-selected instructions as attempt one.
+/// provider must receive the same native instructions as attempt one.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn e2e_print_and_rpc_keep_extension_prompt_through_retry_and_failover() {
+fn e2e_print_and_rpc_keep_native_system_prompt_through_retry_and_failover() {
     const TURN_PROMPT: &str = "Keep the approved per-turn instructions on every provider attempt.";
     for mode in ["print", "rpc"] {
-        let harness = TestHarness::new(format!("e2e_{mode}_recovery_prompt"));
+        let harness = TestHarness::new(format!("e2e_{mode}_system_prompt_recovery"));
         let server = harness.start_mock_http_server();
         server.add_route(
             "POST",
@@ -277,7 +277,7 @@ fn e2e_print_and_rpc_keep_extension_prompt_through_retry_and_failover() {
         server.add_route(
             "POST",
             "/backup/v1/chat/completions",
-            sse_response(text_sse_body("recovered with the turn instructions")),
+            sse_response(text_sse_body("recovered with the system prompt")),
         );
         let env = PiEnv::new(&harness);
         env.write_models(&server.base_url());
@@ -294,32 +294,22 @@ fn e2e_print_and_rpc_keep_extension_prompt_through_retry_and_failover() {
             .expect("encode settings"),
         )
         .expect("write settings");
-        let extension = env.root.join("turn-prompt.native.json");
-        std::fs::write(
-            &extension,
-            serde_json::to_vec(&serde_json::json!({
-                "id": "recovery-prompt", "name": "recovery-prompt", "version": "1.0.0",
-                "apiVersion": pi::extensions::PROTOCOL_VERSION,
-                "eventHooks": ["before_agent_start"],
-                "eventResponses": {"before_agent_start": {"systemPrompt": TURN_PROMPT}}
-            }))
-            .expect("encode extension"),
-        )
-        .expect("write extension");
         let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_pi"));
         let mut command = env.command(&binary);
-        command
-            .args([
-                "--provider",
-                "e2eprimary",
-                "--model",
-                "primary-model",
-                "--system-prompt",
-                "ordinary-system",
-                "--no-extensions",
-                "-e",
-            ])
-            .arg(&extension);
+        // Isolate native cwd metadata from checkout instructions and AGENTS.md.
+        let isolated_cwd = env.root.canonicalize().expect("canonicalize isolated cwd");
+        command.current_dir(&isolated_cwd);
+        let expected_cwd = isolated_cwd.display().to_string();
+        let approved_prompt_prefix = format!("{TURN_PROMPT}\nCurrent date and time: ");
+        command.args([
+            "--provider",
+            "e2eprimary",
+            "--model",
+            "primary-model",
+            "--no-context-files",
+            "--system-prompt",
+            TURN_PROMPT,
+        ]);
         if mode == "print" {
             command.args(["--print", "--mode", "json", "--no-session", "ping"]);
         } else {
@@ -337,7 +327,7 @@ fn e2e_print_and_rpc_keep_extension_prompt_through_retry_and_failover() {
         }
         let (stdout, stderr) = run_and_collect(child, 60);
         assert!(
-            stdout.contains("recovered with the turn instructions"),
+            stdout.contains("recovered with the system prompt"),
             "{mode}: fallback did not complete\n{stdout}\n{stderr}"
         );
         let requests = server
@@ -353,6 +343,7 @@ fn e2e_print_and_rpc_keep_extension_prompt_through_retry_and_failover() {
         assert_eq!(requests[0].path, "/primary/v1/chat/completions");
         assert_eq!(requests[1].path, "/primary/v1/chat/completions");
         assert_eq!(requests[2].path, "/backup/v1/chat/completions");
+        let mut first_system_prompt: Option<String> = None;
         for request in requests {
             let body: serde_json::Value =
                 serde_json::from_slice(&request.body).expect("provider request JSON");
@@ -364,11 +355,41 @@ fn e2e_print_and_rpc_keep_extension_prompt_through_retry_and_failover() {
                 .map(|message| message["content"].clone())
                 .collect::<Vec<_>>();
             assert_eq!(
-                systems,
-                vec![serde_json::json!(TURN_PROMPT)],
-                "{mode}: {} lost or duplicated the hook prompt",
+                systems.len(),
+                1,
+                "{mode}: {} must contain exactly one system message",
                 request.path
             );
+            let system_prompt = systems[0]
+                .as_str()
+                .expect("system prompt content must be text");
+            let metadata = system_prompt
+                .strip_prefix(&approved_prompt_prefix)
+                .unwrap_or_else(|| panic!("{mode}: unexpected prompt prefix: {system_prompt:?}"));
+            let (date, cwd) = metadata
+                .split_once("\nCurrent working directory: ")
+                .unwrap_or_else(|| {
+                    panic!("{mode}: missing native date/cwd metadata: {metadata:?}")
+                });
+            let parsed_date = chrono::NaiveDate::parse_from_str(date, "%A, %B %-d, %Y")
+                .unwrap_or_else(|error| {
+                    panic!("{mode}: invalid native date metadata {date:?}: {error}")
+                });
+            assert_eq!(
+                parsed_date.format("%A, %B %-d, %Y").to_string(),
+                date,
+                "{mode}: date metadata must use the exact native format"
+            );
+            assert_eq!(cwd, expected_cwd, "{mode}: unexpected cwd metadata");
+            if let Some(first_prompt) = &first_system_prompt {
+                assert_eq!(
+                    system_prompt, first_prompt,
+                    "{mode}: {} changed the full system prompt across attempts",
+                    request.path
+                );
+            } else {
+                first_system_prompt = Some(system_prompt.to_owned());
+            }
         }
     }
 }
@@ -397,7 +418,6 @@ fn run_rpc_failover(
             "e2eprimary",
             "--model",
             "primary-model",
-            "--no-extensions",
         ])
         .stdin(Stdio::piped());
     harness.log().info("action", label);
@@ -454,7 +474,6 @@ fn run_rpc_failover_then_abort(
             "e2eprimary",
             "--model",
             "primary-model",
-            "--no-extensions",
         ])
         .stdin(Stdio::piped());
     harness.log().info("action", label);

@@ -444,7 +444,9 @@ pub(super) async fn execute(
         owner
             .checkpoint()
             .map_err(|_| error("download cancelled before publication"))?;
-        crate::artifact_output::publish(&target, &bytes, "browser")?;
+        // read_completed verified the exact received byte count, including zero;
+        // all final transfer, source and policy checks above still precede publication.
+        crate::artifact_output::publish_verified_browser_download(&target, &bytes, "browser")?;
 
         Ok(output(
             format!(

@@ -558,6 +558,9 @@ impl PiApp {
                 }
                 // Escape: Abort if processing, otherwise context-dependent
                 if self.agent_state != AgentState::Idle {
+                    if let Some(handle) = &self.abort_handle {
+                        handle.abort();
+                    }
                     self.last_escape_time = None;
                     let restored = self.restore_queued_messages_to_editor(true);
                     if restored > 0 {

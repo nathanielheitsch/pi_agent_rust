@@ -730,8 +730,6 @@ mod tests {
         };
         let details = serde_json::json!({
             "tools": "read,bash,edit,write,grep,find,ls,hashline_edit,web_search,ast_grep,ast_edit,lsp,debug,ask,todo,submit_plan,jobs,hub,current_time",
-            "extension": [],
-            "extension_flags": [],
             "theme_path": [],
             "prompt_template": [],
             "skill": [],
@@ -747,11 +745,6 @@ mod tests {
             "theme": null,
             "no_prompt_templates": false,
             "no_skills": false,
-            "explain_repair_policy": false,
-            "repair_policy": null,
-            "explain_extension_policy": false,
-            "extension_policy": null,
-            "no_extensions": false,
             "no_tools": false,
             "verbose": false,
             "acp": false,

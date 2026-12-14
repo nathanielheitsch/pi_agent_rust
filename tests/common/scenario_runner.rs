@@ -11,7 +11,6 @@
 //! ```ignore
 //! let scenario = CliScenario::new("basic_chat")
 //!     .arg("--no-tools")
-//!     .arg("--no-extensions")
 //!     .env("PI_TEST_MODE", "1")
 //!     .step(ScenarioStep::send_text("Hello", "Hello").label("greeting"))
 //!     .step(ScenarioStep::wait("response text").timeout_secs(30))
@@ -1357,13 +1356,12 @@ mod tests {
     fn scenario_builder() {
         let scenario = CliScenario::new("test_scenario")
             .arg("--no-tools")
-            .arg("--no-extensions")
             .env("FOO", "bar")
             .step(ScenarioStep::send_text("hi", "response"))
             .exit(ExitStrategy::CtrlC);
 
         assert_eq!(scenario.name, "test_scenario");
-        assert_eq!(scenario.args, vec!["--no-tools", "--no-extensions"]);
+        assert_eq!(scenario.args, vec!["--no-tools"]);
         assert_eq!(scenario.env.get("FOO").unwrap(), "bar");
         assert_eq!(scenario.steps.len(), 1);
     }

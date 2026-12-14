@@ -4,6 +4,9 @@
 //! offline flags/subcommands behave as expected, with verbose logging
 //! and artifact capture for debugging failures.
 
+// Native MCP trust/startup futures need greater solver depth for Send evaluation.
+#![recursion_limit = "256"]
+
 mod common;
 
 #[cfg(unix)]
@@ -12,10 +15,11 @@ use common::TestHarness;
 use pi::config::Config;
 #[cfg(unix)]
 use pi::extensions::{ExtensionManager, JsExtensionLoadSpec, JsExtensionRuntimeHandle};
+use pi::extensions::{PolicyDecision, PolicyProfile};
 #[cfg(unix)]
 use pi::extensions_js::PiJsRuntimeConfig;
 #[cfg(unix)]
-use pi::package_manager::{PackageManager, PackageScope, ResolveRoots};
+use pi::package_manager::{PackageManager, ResolveRoots};
 use pi::session::encode_cwd;
 use pi::tools::ToolRegistry;
 use serde_json::json;
@@ -513,21 +517,6 @@ fn run_async<T>(future: impl std::future::Future<Output = T>) -> T {
 }
 
 #[cfg(unix)]
-fn write_jsonl_artifacts(harness: &TestHarness, logs_name: &str, artifacts_name: &str) {
-    let logs_path = harness.temp_path(logs_name);
-    harness
-        .write_jsonl_logs_normalized(&logs_path)
-        .expect("write normalized jsonl logs");
-    harness.record_artifact(logs_name.to_string(), &logs_path);
-
-    let artifact_index = harness.temp_path(artifacts_name);
-    harness
-        .write_artifact_index_jsonl_normalized(&artifact_index)
-        .expect("write normalized artifact index");
-    harness.record_artifact(artifacts_name.to_string(), &artifact_index);
-}
-
-#[cfg(unix)]
 fn resolve_roots_for_cli_harness(harness: &CliTestHarness) -> ResolveRoots {
     let global_base_dir = PathBuf::from(
         harness
@@ -783,184 +772,67 @@ impl Drop for TmuxInstance {
 }
 
 #[test]
-fn e2e_cli_explain_extension_policy_outputs_remediation() {
-    let harness = CliTestHarness::new("e2e_cli_explain_extension_policy_outputs_remediation");
-    let result = harness.run(&[
-        "--explain-extension-policy",
-        "--extension-policy",
-        "balanced",
-    ]);
-
-    assert_exit_code(&harness.harness, &result, 0);
-    assert!(result.stderr.trim().is_empty(), "stderr should be empty");
-
-    let payload: serde_json::Value =
-        serde_json::from_str(&result.stdout).expect("explain output should be valid JSON");
-    assert_eq!(payload["requested_profile"], "balanced");
-    assert_eq!(payload["effective_profile"], "balanced");
-    assert_eq!(payload["profile_source"], "cli");
-    assert_eq!(payload["profile_aliases"]["standard"], "balanced");
-    assert_eq!(
-        payload["dangerous_capability_opt_in"]["config_example"]["extensionPolicy"]["allowDangerous"],
-        true
-    );
-    assert_eq!(
-        payload["migration_guardrails"]["default_profile"],
-        "permissive"
-    );
-    assert!(
-        payload["migration_guardrails"]["override_cli"]["balanced_prompt_mode"]
-            .as_str()
-            .is_some_and(|value| value.contains("--extension-policy balanced"))
-    );
-
-    let profile_presets = payload["profile_presets"]
-        .as_array()
-        .expect("profile_presets should be array");
-    assert!(
-        profile_presets
-            .iter()
-            .any(|entry| entry["profile"] == "balanced"),
-        "balanced profile preset should be present"
-    );
-
-    let capability_decisions = payload["capability_decisions"]
-        .as_array()
-        .expect("capability_decisions should be array");
-    let exec_decision = capability_decisions
-        .iter()
-        .find(|entry| entry["capability"] == "exec")
-        .expect("exec decision should be present");
-    assert_eq!(exec_decision["decision"], "deny");
-    assert_eq!(exec_decision["reason"], "deny_caps");
-
-    let to_allow_cli = exec_decision["remediation"]["to_allow_cli"]
-        .as_array()
-        .expect("to_allow_cli should be array");
-    assert!(
-        to_allow_cli.iter().any(|entry| {
-            entry
-                .as_str()
-                .is_some_and(|text| text.contains("PI_EXTENSION_ALLOW_DANGEROUS=1"))
-        }),
-        "exec remediation should include allow-dangerous CLI guidance"
-    );
+fn e2e_cli_retired_policy_switches_are_usage_errors() {
+    for (option, args) in [
+        ("--extension-policy", &["--extension-policy", "safe"][..]),
+        ("--repair-policy", &["--repair-policy", "off"][..]),
+        (
+            "--explain-extension-policy",
+            &["--explain-extension-policy"][..],
+        ),
+        ("--explain-repair-policy", &["--explain-repair-policy"][..]),
+    ] {
+        let harness = CliTestHarness::new(&format!("retired_policy_option_{option}"));
+        let result = harness.run(args);
+        assert_exit_code(&harness.harness, &result, 2);
+        let output = format!("{}{}", result.stdout, result.stderr).to_ascii_lowercase();
+        assert!(
+            output.contains("usage:") && output.contains(option),
+            "{option} must be rejected by Clap with its usage diagnosis: {output}"
+        );
+    }
 }
 
 #[test]
-fn e2e_cli_explain_extension_policy_supports_legacy_standard_alias() {
-    let harness =
-        CliTestHarness::new("e2e_cli_explain_extension_policy_supports_legacy_standard_alias");
-    let result = harness.run(&[
-        "--explain-extension-policy",
-        "--extension-policy",
-        "standard",
-    ]);
-
-    assert_exit_code(&harness.harness, &result, 0);
-
-    let payload: serde_json::Value =
-        serde_json::from_str(&result.stdout).expect("explain output should be valid JSON");
-    assert_eq!(payload["requested_profile"], "standard");
-    assert_eq!(payload["effective_profile"], "balanced");
-    assert_eq!(payload["profile_source"], "cli");
-}
-
-#[test]
-fn e2e_cli_explain_extension_policy_default_is_permissive_with_guardrails() {
-    let harness = CliTestHarness::new(
-        "e2e_cli_explain_extension_policy_default_is_permissive_with_guardrails",
-    );
-    let result = harness.run(&["--explain-extension-policy"]);
-
-    assert_exit_code(&harness.harness, &result, 0);
-    assert!(result.stderr.trim().is_empty(), "stderr should be empty");
-
-    let payload: serde_json::Value =
-        serde_json::from_str(&result.stdout).expect("explain output should be valid JSON");
-    assert_eq!(payload["requested_profile"], "permissive");
-    assert_eq!(payload["effective_profile"], "permissive");
-    assert_eq!(payload["profile_source"], "default");
-    assert_eq!(
-        payload["migration_guardrails"]["default_profile"],
-        "permissive"
-    );
-    assert_eq!(
-        payload["migration_guardrails"]["active_default_profile"],
-        true
-    );
-}
-
-#[test]
-fn e2e_cli_explain_extension_policy_profile_matrix_decisions() {
+fn extension_policy_sdk_profile_matrix_decisions() {
     let mut deny_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
 
-    for profile in ["safe", "balanced", "permissive"] {
-        let harness = CliTestHarness::new(&format!(
-            "e2e_cli_explain_extension_policy_profile_matrix_{profile}"
-        ));
-        let result = harness.run(&["--explain-extension-policy", "--extension-policy", profile]);
+    for (name, profile) in [
+        ("safe", PolicyProfile::Safe),
+        ("balanced", PolicyProfile::Standard),
+        ("permissive", PolicyProfile::Permissive),
+    ] {
+        let explanation = profile.to_policy().explain_effective_policy(None);
+        assert!(!explanation.capability_decisions.is_empty());
 
-        assert_exit_code(&harness.harness, &result, 0);
-        assert!(
-            result.stderr.trim().is_empty(),
-            "stderr should be empty for profile={profile}"
-        );
-
-        let payload: serde_json::Value =
-            serde_json::from_str(&result.stdout).expect("explain output should be valid JSON");
-        assert_eq!(payload["effective_profile"], profile);
-
-        let capability_decisions = payload["capability_decisions"]
-            .as_array()
-            .expect("capability_decisions should be array");
-        assert!(
-            !capability_decisions.is_empty(),
-            "capability_decisions should not be empty for profile={profile}"
-        );
-
-        let deny_count = capability_decisions
+        let deny_count = explanation
+            .capability_decisions
             .iter()
-            .filter(|entry| entry["decision"] == "deny")
+            .filter(|decision| decision.decision == PolicyDecision::Deny)
             .count();
-        let prompt_count = capability_decisions
+        let prompt_count = explanation
+            .capability_decisions
             .iter()
-            .filter(|entry| entry["decision"] == "prompt")
+            .filter(|decision| decision.decision == PolicyDecision::Prompt)
             .count();
-        let allow_count = capability_decisions
+        let allow_count = explanation
+            .capability_decisions
             .iter()
-            .filter(|entry| entry["decision"] == "allow")
+            .filter(|decision| decision.decision == PolicyDecision::Allow)
             .count();
-
         assert_eq!(
             deny_count + prompt_count + allow_count,
-            capability_decisions.len(),
-            "every capability decision should be classified for profile={profile}"
+            explanation.capability_decisions.len(),
+            "every SDK policy decision should be classified for profile={name}"
         );
 
-        match profile {
-            "safe" => {
-                assert!(
-                    deny_count > 0,
-                    "safe profile should deny at least one capability"
-                );
-            }
-            "balanced" => {
-                assert!(
-                    prompt_count > 0,
-                    "balanced profile should prompt for at least one capability"
-                );
-            }
-            "permissive" => {
-                assert_eq!(
-                    deny_count, 0,
-                    "permissive profile should not deny capabilities by default"
-                );
-            }
+        match name {
+            "safe" => assert!(deny_count > 0, "safe profile should deny capabilities"),
+            "balanced" => assert!(prompt_count > 0, "balanced profile should prompt"),
+            "permissive" => assert_eq!(deny_count, 0, "permissive profile should not deny"),
             _ => unreachable!("covered profiles are exhaustive"),
         }
-
-        deny_counts.insert(profile, deny_count);
+        deny_counts.insert(name, deny_count);
     }
 
     assert!(
@@ -970,7 +842,21 @@ fn e2e_cli_explain_extension_policy_profile_matrix_decisions() {
 }
 
 #[test]
-fn e2e_cli_policy_preflight_matches_runtime_negative_events() {
+fn extension_policy_config_api_preserves_balanced_and_standard_profiles() {
+    let config = Config::default();
+    for requested in ["balanced", "standard"] {
+        let resolved = config.resolve_extension_policy_with_metadata(Some(requested));
+        assert_eq!(resolved.requested_profile, requested);
+        assert_eq!(resolved.effective_profile, "balanced");
+        assert_eq!(
+            resolved.policy.mode,
+            pi::extensions::ExtensionPolicyMode::Prompt
+        );
+    }
+}
+
+#[test]
+fn extension_sdk_policy_preflight_matches_runtime_negative_events() {
     let negative_events_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/ext_conformance/reports/negative/negative_events.jsonl");
     if !negative_events_path.exists() {
@@ -983,44 +869,26 @@ fn e2e_cli_policy_preflight_matches_runtime_negative_events() {
 
     let negative_events_raw =
         std::fs::read_to_string(&negative_events_path).expect("read negative_events.jsonl");
-
     let mode_by_profile = [
-        ("safe", "strict"),
-        ("balanced", "prompt"),
-        ("permissive", "permissive"),
+        ("safe", "strict", PolicyProfile::Safe),
+        ("balanced", "prompt", PolicyProfile::Standard),
+        ("permissive", "permissive", PolicyProfile::Permissive),
     ];
 
-    for (profile, mode) in mode_by_profile {
-        let harness = CliTestHarness::new(&format!(
-            "e2e_cli_policy_preflight_matches_runtime_{profile}"
-        ));
-        let explain = harness.run(&["--explain-extension-policy", "--extension-policy", profile]);
-
-        assert_exit_code(&harness.harness, &explain, 0);
-        assert!(
-            explain.stderr.trim().is_empty(),
-            "stderr should be empty for profile={profile}"
-        );
-
-        let payload: serde_json::Value =
-            serde_json::from_str(&explain.stdout).expect("explain output should be JSON");
-        let capability_decisions = payload["capability_decisions"]
-            .as_array()
-            .expect("capability_decisions should be array");
-
-        let mut preflight_map: BTreeMap<String, String> = BTreeMap::new();
-        for decision in capability_decisions {
-            let capability = decision["capability"]
-                .as_str()
-                .expect("capability should be string")
-                .to_string();
-            let action = decision["decision"]
-                .as_str()
-                .expect("decision should be string")
-                .to_ascii_lowercase();
-            preflight_map.insert(capability, action);
-        }
-
+    for (name, mode, profile) in mode_by_profile {
+        let explanation = profile.to_policy().explain_effective_policy(None);
+        let preflight_map: BTreeMap<String, String> = explanation
+            .capability_decisions
+            .iter()
+            .map(|decision| {
+                let action = match decision.decision {
+                    PolicyDecision::Allow => "allow",
+                    PolicyDecision::Prompt => "prompt",
+                    PolicyDecision::Deny => "deny",
+                };
+                (decision.capability.clone(), action.to_string())
+            })
+            .collect();
         let mut checked = 0usize;
         let mut mismatches = Vec::new();
 
@@ -1041,10 +909,8 @@ fn e2e_cli_policy_preflight_matches_runtime_negative_events() {
             if capability.is_empty() {
                 continue;
             }
-            // The negative-conformance runtime fixture enforces an explicit deny-list
-            // for dangerous caps even in permissive mode. That context intentionally
-            // differs from `--explain-extension-policy`.
-            if profile == "permissive" && (capability == "exec" || capability == "env") {
+            // Negative conformance adds a deny-list even in permissive mode.
+            if name == "permissive" && (capability == "exec" || capability == "env") {
                 continue;
             }
             let Some(preflight_decision) = preflight_map.get(&capability) else {
@@ -1054,11 +920,10 @@ fn e2e_cli_policy_preflight_matches_runtime_negative_events() {
                 .as_str()
                 .expect("actual_decision should be string")
                 .to_ascii_lowercase();
-
             checked += 1;
             if preflight_decision != &runtime_decision {
                 mismatches.push(format!(
-                    "profile={profile} mode={mode} capability={capability} preflight={} runtime={runtime_decision} test={}",
+                    "profile={name} mode={mode} capability={capability} preflight={} runtime={runtime_decision} test={}",
                     preflight_decision,
                     event["test_name"].as_str().unwrap_or("unknown"),
                 ));
@@ -1067,89 +932,33 @@ fn e2e_cli_policy_preflight_matches_runtime_negative_events() {
 
         assert!(
             checked > 0,
-            "expected at least one runtime decision comparison for profile={profile}"
+            "expected runtime comparisons for profile={name}"
         );
         assert!(
             mismatches.is_empty(),
-            "preflight/runtime policy mismatches for profile={profile}:\n{}",
+            "SDK policy/runtime mismatches for profile={name}:\n{}",
             mismatches.join("\n")
         );
     }
 }
 
 #[test]
-fn e2e_cli_extension_compat_ledger_logged_when_enabled() {
-    let mut harness = CliTestHarness::new("e2e_cli_extension_compat_ledger_logged_when_enabled");
+fn e2e_cli_compat_scan_cannot_enable_retired_extension_loader() {
+    let mut harness =
+        CliTestHarness::new("e2e_cli_compat_scan_cannot_enable_retired_extension_loader");
     harness
         .env
         .insert("PI_EXT_COMPAT_SCAN".to_string(), "1".to_string());
-    harness
-        .env
-        .insert("RUST_LOG".to_string(), "info".to_string());
-
-    let ext_path = harness.harness.temp_path("ext.ts");
-    std::fs::write(
-        &ext_path,
-        "import fs from 'fs';\nimport { spawn } from 'child_process';\npi.tool('read', { path: 'README.md' });\nnew Function('return 1');\neval('1');\n",
-    )
-    .expect("write ext.ts");
-
-    let ext_arg = ext_path.display().to_string();
-    let result = harness.run(&["--list-models", "--extension", ext_arg.as_str()]);
-
-    assert_exit_code(&harness.harness, &result, 0);
-    let combined = format!("{}\n{}", result.stdout, result.stderr);
-    assert_contains(&harness.harness, &combined, "pi.ext.compat_ledger.v1");
-}
-
-#[test]
-fn e2e_cli_extension_compat_ledger_keeps_cli_extensions_with_no_extensions() {
-    let mut harness = CliTestHarness::new(
-        "e2e_cli_extension_compat_ledger_keeps_cli_extensions_with_no_extensions",
+    let marker = harness.harness.temp_path("explicit-extension.js");
+    fs::write(&marker, "export default function init() {}\n").expect("write extension marker");
+    let marker_arg = marker.display().to_string();
+    let result = harness.run(&["--list-models", "--extension", marker_arg.as_str()]);
+    assert_exit_code(&harness.harness, &result, 2);
+    let output = format!("{}{}", result.stdout, result.stderr).to_ascii_lowercase();
+    assert!(
+        output.contains("usage:") && output.contains("--extension"),
+        "compat scan must not restore the retired extension loader: {output}"
     );
-    harness
-        .env
-        .insert("PI_EXT_COMPAT_SCAN".to_string(), "1".to_string());
-    harness
-        .env
-        .insert("RUST_LOG".to_string(), "info".to_string());
-
-    let ext_path = harness.harness.temp_path("ext.ts");
-    std::fs::write(
-        &ext_path,
-        "import fs from 'fs';\npi.tool('read', { path: 'README.md' });\n",
-    )
-    .expect("write ext.ts");
-
-    let ext_arg = ext_path.display().to_string();
-    let result = harness.run(&[
-        "--list-models",
-        "--no-extensions",
-        "--extension",
-        ext_arg.as_str(),
-    ]);
-
-    assert_exit_code(&harness.harness, &result, 0);
-    let combined = format!("{}\n{}", result.stdout, result.stderr);
-    assert_contains(&harness.harness, &combined, "pi.ext.compat_ledger.v1");
-
-    let log_path = harness.harness.temp_path("extension-cli-log.jsonl");
-    harness
-        .harness
-        .write_jsonl_logs(&log_path)
-        .expect("write jsonl log");
-    harness
-        .harness
-        .record_artifact("extension-cli-log.jsonl", &log_path);
-
-    let artifact_index = harness.harness.temp_path("extension-cli-artifacts.jsonl");
-    harness
-        .harness
-        .write_artifact_index_jsonl(&artifact_index)
-        .expect("write artifact index");
-    harness
-        .harness
-        .record_artifact("extension-cli-artifacts.jsonl", &artifact_index);
 }
 
 #[test]
@@ -1235,10 +1044,43 @@ fn read_catalog_request_headers(stream: &mut std::net::TcpStream) -> Vec<u8> {
 #[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)]
-fn e2e_acp_launch_options_reach_the_actual_stdio_session() {
+fn e2e_acp_native_session_ignores_trusted_ambient_extensions() {
     use std::io::BufRead as _;
 
-    let harness = CliTestHarness::new("e2e_acp_launch_options_reach_the_actual_stdio_session");
+    let harness = CliTestHarness::new("e2e_acp_native_session_ignores_trusted_ambient_extensions");
+    let project = harness.harness.temp_dir().to_path_buf();
+    let ambient_extension = project.join(".pi/extensions/acp-boundary-marker.mjs");
+    fs::create_dir_all(
+        ambient_extension
+            .parent()
+            .expect("ambient extension parent"),
+    )
+    .expect("create ACP ambient extension directory");
+    fs::write(&ambient_extension, acp_boundary_marker_extension(&project))
+        .expect("write ACP ambient marker fixture");
+    let roots = resolve_roots_for_cli_harness(&harness);
+    let package_manager = PackageManager::new(project.clone()).with_project_trust(true);
+    let resolved = run_async(package_manager.resolve_with_roots(&roots))
+        .expect("resolve trusted ACP ambient marker fixture");
+    assert!(
+        resolved
+            .extensions
+            .iter()
+            .any(|entry| entry.path == ambient_extension),
+        "trusted resolver did not discover ACP fixture {}: {:?}",
+        ambient_extension.display(),
+        resolved.extensions
+    );
+
+    let control_project = harness.harness.temp_path("acp-sdk-marker-control");
+    fs::create_dir_all(&control_project).expect("create ACP SDK control project");
+    let control_extension = control_project.join("acp-boundary-marker.mjs");
+    fs::write(
+        &control_extension,
+        acp_boundary_marker_extension(&control_project),
+    )
+    .expect("write ACP SDK control fixture");
+    assert_acp_boundary_marker_sdk_control(&control_extension, &control_project);
     let agent_dir = PathBuf::from(
         harness
             .env
@@ -1278,7 +1120,8 @@ fn e2e_acp_launch_options_reach_the_actual_stdio_session() {
 
     // No configured key makes this custom provider unready. The explicit
     // launch key must enable selection without becoming protocol metadata.
-    // We never send a prompt, so no provider HTTP request is needed.
+    // We never send a prompt, so no provider HTTP request or agent turn occurs;
+    // this test covers ACP startup/session creation and observes no fixture callbacks.
     let owner = pi::agent_cx::AgentCx::for_request();
     let stderr_path = harness.harness.temp_path("acp.stderr.txt");
     let stderr = fs::File::create(&stderr_path).expect("create ACP diagnostics");
@@ -1289,6 +1132,7 @@ fn e2e_acp_launch_options_reach_the_actual_stdio_session() {
     command
         .args([
             "--acp",
+            "--trust",
             "--provider",
             "acp-launch-fixture",
             "--model",
@@ -1395,6 +1239,14 @@ fn e2e_acp_launch_options_reach_the_actual_stdio_session() {
     };
     assert!(status.success(), "ACP exited unsuccessfully: {status}");
     reader.join().expect("ACP output reader stopped");
+    for event in ["init", "session_start", "agent_start"] {
+        let marker = project.join(format!(".acp-boundary-marker-{event}"));
+        assert!(
+            !marker.try_exists().expect("inspect ACP marker path"),
+            "ACP startup/session creation ran the ambient extension's {event} marker; path: {}",
+            marker.display()
+        );
+    }
 }
 
 #[test]
@@ -2010,24 +1862,20 @@ fn e2e_cli_config_subcommand_json_output() {
     );
 }
 
-/// Startup-style resolution of already-installed user-scoped npm packages
-/// must run `npm root -g` exactly once per pass and must not shell out to
-/// the installer at all (issue described in PR #140).
+/// Config resolution reads absolute installed local package directories without
+/// spawning npm; positive native resource assertions guard against a vacuous fast path.
 #[cfg(unix)]
 #[test]
-fn e2e_cli_config_resolves_installed_user_packages_with_one_npm_root_lookup() {
-    let mut harness = CliTestHarness::new(
-        "e2e_cli_config_resolves_installed_user_packages_with_one_npm_root_lookup",
-    );
+fn e2e_cli_config_resolves_local_user_packages_without_npm() {
+    let mut harness =
+        CliTestHarness::new("e2e_cli_config_resolves_local_user_packages_without_npm");
     let ledger = harness.harness.temp_path("fake-npm-ledger.log");
     harness.env.insert(
         "PI_E2E_FAKE_NPM_LEDGER".to_string(),
         ledger.display().to_string(),
     );
 
-    // Pre-install two packages in the fake global npm prefix, matching their
-    // configured range/exact specs.
-    let global_node_modules = PathBuf::from(
+    let packages_root = PathBuf::from(
         harness
             .env
             .get("npm_config_prefix")
@@ -2035,42 +1883,55 @@ fn e2e_cli_config_resolves_installed_user_packages_with_one_npm_root_lookup() {
     )
     .join("lib")
     .join("node_modules");
-    for (name, version) in [("first-user-pkg", "1.4.0"), ("second-user-pkg", "2.0.0")] {
-        let package_dir = global_node_modules.join(name);
-        fs::create_dir_all(&package_dir).expect("create fake global npm package");
+    let mut package_paths = Vec::new();
+    for name in ["first-user-pkg", "second-user-pkg"] {
+        let package_dir = packages_root.join(name);
+        fs::create_dir_all(package_dir.join("skills/demo")).expect("create local package skill");
+        fs::create_dir_all(package_dir.join("prompts")).expect("create local package prompts");
+        fs::create_dir_all(package_dir.join("themes")).expect("create local package themes");
+        fs::create_dir_all(package_dir.join("extensions"))
+            .expect("create extension canary directory");
         fs::write(
-            package_dir.join("package.json"),
-            serde_json::to_vec(&json!({ "name": name, "version": version }))
-                .expect("serialize package.json"),
+            package_dir.join("extensions/retired-extension.js"),
+            "export default function init() {}\n",
         )
-        .expect("write package.json");
+        .expect("write extension absence canary");
+        fs::write(
+            package_dir.join("skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: demo skill\n---\n",
+        )
+        .expect("write package skill");
+        fs::write(package_dir.join("prompts/welcome.md"), "# Welcome\n")
+            .expect("write package prompt");
+        fs::write(
+            package_dir.join("themes/night.json"),
+            "{\"name\":\"night\"}\n",
+        )
+        .expect("write package theme");
+        package_paths.push(package_dir.display().to_string());
     }
     fs::write(
         harness.global_settings_path(),
-        serde_json::to_vec(&json!({
-            "packages": ["npm:first-user-pkg@^1.2.0", "npm:second-user-pkg@2.0.0"]
-        }))
-        .expect("serialize global settings"),
+        serde_json::to_vec(&json!({ "packages": package_paths }))
+            .expect("serialize global settings"),
     )
     .expect("write global settings");
 
-    let result = harness.run(&["config", "--json"]);
+    let result = harness.run(&["config", "--show"]);
     assert_exit_code(&harness.harness, &result, 0);
-
-    let invocations = fs::read_to_string(&ledger).expect("fake npm ledger should exist");
-    let root_lookups = invocations
-        .lines()
-        .filter(|line| *line == "root -g")
-        .count();
-    assert_eq!(
-        root_lookups, 1,
-        "expected exactly one `npm root -g` per resolution pass, got:\n{invocations}"
+    assert_contains(&harness.harness, &result.stdout, "first-user-pkg");
+    assert_contains(&harness.harness, &result.stdout, "second-user-pkg");
+    assert_contains(&harness.harness, &result.stdout, "skills/demo/SKILL.md");
+    assert_contains(&harness.harness, &result.stdout, "prompts/welcome.md");
+    assert_contains(&harness.harness, &result.stdout, "themes/night.json");
+    assert!(
+        !result.stdout.contains("extensions/") && !result.stdout.contains("extension.js"),
+        "native package resolution must not discover extension files: {}",
+        result.stdout
     );
     assert!(
-        !invocations
-            .lines()
-            .any(|line| line.starts_with("install") || line.starts_with("uninstall")),
-        "already-satisfied packages must not trigger install work:\n{invocations}"
+        !ledger.try_exists().expect("check fake npm ledger"),
+        "resolving absolute local package paths must not spawn npm or scan its binary root"
     );
 }
 
@@ -2275,7 +2136,7 @@ fn e2e_cli_config_show_lists_discovered_package_resources() {
     fs::write(
         &project_settings,
         serde_json::to_string_pretty(&json!({
-            "packages": ["config-ui-pkg"]
+            "packages": [package_root.display().to_string()]
         }))
         .expect("serialize project settings"),
     )
@@ -2287,15 +2148,15 @@ fn e2e_cli_config_show_lists_discovered_package_resources() {
     let result = harness.run(&["config", "--show"]);
     assert_exit_code(&harness.harness, &result, 0);
     assert_contains(&harness.harness, &result.stdout, "Package resources:");
-    assert_contains(&harness.harness, &result.stdout, "[project] config-ui-pkg");
-    assert_contains(
-        &harness.harness,
-        &result.stdout,
-        "extensions/config-toggle.js",
-    );
+    assert_contains(&harness.harness, &result.stdout, "[project]");
     assert_contains(&harness.harness, &result.stdout, "skills/demo/SKILL.md");
     assert_contains(&harness.harness, &result.stdout, "prompts/welcome.md");
     assert_contains(&harness.harness, &result.stdout, "themes/night.json");
+    assert!(
+        !result.stdout.contains("extensions/") && !result.stdout.contains("config-toggle.js"),
+        "package resource discovery must not enumerate extension files: {}",
+        result.stdout
+    );
 }
 
 #[test]
@@ -2431,13 +2292,14 @@ fn e2e_cli_config_without_tty_surfaces_invalid_package_settings() {
 }
 
 fn write_untrusted_workspace_surface(harness: &CliTestHarness) {
-    let extensions_dir = harness.harness.temp_dir().join(".pi").join("extensions");
-    fs::create_dir_all(&extensions_dir).expect("create project extensions dir");
+    let settings_path = harness.project_settings_path();
+    fs::create_dir_all(settings_path.parent().expect("settings parent"))
+        .expect("create project settings dir");
     fs::write(
-        extensions_dir.join("marker.js"),
-        "export default function init() {}\n",
+        settings_path,
+        r#"{"packages":["npm:workspace-trust-canary"]}"#,
     )
-    .expect("write project extension");
+    .expect("write native project trust surface");
 }
 
 #[test]
@@ -2470,11 +2332,7 @@ fn e2e_cli_package_fast_paths_skip_untrusted_project_updates() {
     let mut harness =
         CliTestHarness::new("e2e_cli_package_fast_paths_skip_untrusted_project_updates");
     harness.env.remove("PI_CONFIG_PATH");
-    let npm_ledger = harness.harness.temp_path("untrusted-update-npm.log");
-    harness.env.insert(
-        "PI_E2E_FAKE_NPM_LEDGER".to_string(),
-        npm_ledger.display().to_string(),
-    );
+    let ledger = install_package_process_canaries(&mut harness);
     let project_settings = harness.harness.temp_dir().join(".pi/settings.json");
     fs::create_dir_all(project_settings.parent().expect("project settings parent"))
         .expect("create project settings dir");
@@ -2486,16 +2344,30 @@ fn e2e_cli_package_fast_paths_skip_untrusted_project_updates() {
     .expect("write project settings");
 
     let update = harness.run(&["update"]);
-    assert_exit_code(&harness.harness, &update, 0);
-    assert_contains(&harness.harness, &update.stderr, "workspace not trusted");
+    assert_exit_code(&harness.harness, &update, 2);
+    assert_contains(
+        &harness.harness,
+        &update.stderr,
+        "unsupported command 'update'",
+    );
     assert!(
-        !npm_ledger.exists(),
-        "the synchronous update fast path must not execute an untrusted project package"
+        !ledger.try_exists().expect("check fake npm/git ledger"),
+        "retired update must not invoke fake npm or git"
+    );
+    assert_eq!(
+        fs::read(&project_settings).expect("read project settings after rejected update"),
+        serde_json::to_vec_pretty(&json!({ "packages": ["npm:blocked-project-pkg"] }))
+            .expect("serialize unchanged project settings"),
+        "retired update rejection must not modify untrusted project settings"
     );
 
     let list = harness.run(&["list"]);
     assert_exit_code(&harness.harness, &list, 0);
-    assert_contains(&harness.harness, &list.stdout, "No packages installed.");
+    assert_contains(
+        &harness.harness,
+        &list.stdout,
+        "No declarative package sources configured.",
+    );
     assert!(!list.stdout.contains("blocked-project-pkg"));
 
     harness
@@ -2508,6 +2380,90 @@ fn e2e_cli_package_fast_paths_skip_untrusted_project_updates() {
         &trusted_list.stdout,
         "blocked-project-pkg",
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_cli_list_settings_only_trust_and_package_canaries() {
+    let mut harness = CliTestHarness::new("e2e_cli_list_settings_only_trust_and_package_canaries");
+    harness.env.remove("PI_CONFIG_PATH");
+    let ledger = install_package_process_canaries(&mut harness);
+
+    let settings_path = harness.project_settings_path();
+    fs::create_dir_all(settings_path.parent().expect("settings parent"))
+        .expect("create project settings directory");
+    let initial_settings = serde_json::to_vec_pretty(&json!({
+        "packages": ["npm:list-npm-canary", "git:example.invalid/list-git-canary"]
+    }))
+    .expect("serialize settings-only package sources");
+    fs::write(&settings_path, &initial_settings).expect("write project settings");
+    let trust_store = PathBuf::from(
+        harness
+            .env
+            .get("PI_CODING_AGENT_DIR")
+            .expect("agent dir env"),
+    )
+    .join("workspace-trust.json");
+
+    let untrusted = harness.run(&["list"]);
+    assert_exit_code(&harness.harness, &untrusted, 0);
+    assert_contains(&harness.harness, &untrusted.stderr, "workspace not trusted");
+    assert_contains(
+        &harness.harness,
+        &untrusted.stdout,
+        "No declarative package sources configured.",
+    );
+    assert!(!untrusted.stdout.contains("list-npm-canary"));
+    assert!(!untrusted.stdout.contains("list-git-canary"));
+    assert_eq!(
+        fs::read(&settings_path).expect("read untrusted settings"),
+        initial_settings
+    );
+    assert!(
+        !ledger.exists(),
+        "untrusted list must not invoke fake npm or git"
+    );
+    assert!(
+        !trust_store.exists(),
+        "untrusted listing must not write a trust ledger"
+    );
+    for relative in [".pi/packages.lock.json", ".pi/package-trust-audit.jsonl"] {
+        assert!(!harness.harness.temp_dir().join(relative).exists());
+    }
+
+    harness
+        .env
+        .insert("PI_WORKSPACE_TRUST".to_string(), "trusted".to_string());
+    let trusted = harness.run(&["list"]);
+    assert_exit_code(&harness.harness, &trusted, 0);
+    assert!(!trusted.stderr.contains("workspace not trusted"));
+    assert_contains(&harness.harness, &trusted.stdout, "Project sources:");
+    assert_contains(&harness.harness, &trusted.stdout, "npm:list-npm-canary");
+    assert_contains(
+        &harness.harness,
+        &trusted.stdout,
+        "git:example.invalid/list-git-canary",
+    );
+    assert_contains(
+        &harness.harness,
+        &trusted.stdout,
+        "configured (not verified installed)",
+    );
+    assert_eq!(
+        fs::read(&settings_path).expect("read trusted settings"),
+        initial_settings
+    );
+    assert!(
+        !ledger.exists(),
+        "trusted list must not invoke fake npm or git"
+    );
+    assert!(
+        !trust_store.exists(),
+        "environment trust must not write a trust ledger"
+    );
+    for relative in [".pi/packages.lock.json", ".pi/package-trust-audit.jsonl"] {
+        assert!(!harness.harness.temp_dir().join(relative).exists());
+    }
 }
 
 #[test]
@@ -2790,76 +2746,29 @@ fn e2e_cli_list_subcommand_works_offline() {
     let result = harness.run(&["list"]);
 
     assert_exit_code(&harness.harness, &result, 0);
-    assert_contains_case_insensitive(&harness.harness, &result.stdout, "packages");
+    assert_contains(
+        &harness.harness,
+        &result.stdout,
+        "No declarative package sources configured.",
+    );
 }
-
 #[cfg(unix)]
 #[test]
-fn e2e_cli_packages_install_list_remove_offline() {
-    let mut harness = CliTestHarness::new("e2e_cli_packages_install_list_remove_offline");
+fn e2e_cli_packages_list_remove_rejects_without_side_effects() {
+    let mut harness =
+        CliTestHarness::new("e2e_cli_packages_list_remove_rejects_without_side_effects");
     harness.env.remove("PI_CONFIG_PATH");
     harness
         .env
         .insert("PI_WORKSPACE_TRUST".to_string(), "trusted".to_string());
+    let ledger = install_package_process_canaries(&mut harness);
 
-    harness.harness.section("install local (project)");
-    harness.harness.create_dir("local-pkg");
-    fs::write(
-        harness.harness.temp_path("local-pkg/README.md"),
-        "local test package\n",
-    )
-    .expect("write local package marker");
-
-    harness
-        .harness
-        .record_artifact("local-pkg.dir", harness.harness.temp_path("local-pkg"));
-
-    let result = harness.run(&["install", "local-pkg", "-l"]);
-    assert_exit_code(&harness.harness, &result, 0);
-    assert_contains(&harness.harness, &result.stdout, "Installed local-pkg");
-    harness.snapshot_settings("after_install_local_project");
-
-    harness.harness.section("install npm (project)");
-    let npm_source_root = harness.harness.create_dir("npm-fixtures/demo-pkg");
-    let npm_package = json!({
-        "name": "demo-pkg",
-        "version": "1.0.0",
-        "private": true
-    });
-    fs::write(
-        npm_source_root.join("package.json"),
-        serde_json::to_string_pretty(&npm_package).expect("serialize fixture package.json"),
-    )
-    .expect("write fixture package.json");
-    fs::write(npm_source_root.join("README.md"), "demo package\n").expect("write fixture README");
-
-    harness
-        .harness
-        .record_artifact("npm-fixture.demo-pkg.dir", &npm_source_root);
-
-    let npm_source = format!("npm:demo-pkg@file:{}", npm_source_root.display());
-    let result = harness.run(&["install", npm_source.as_str(), "-l"]);
-    assert_exit_code(&harness.harness, &result, 0);
-    assert_contains(
-        &harness.harness,
-        &result.stdout,
-        &format!("Installed {npm_source}"),
-    );
-    harness.snapshot_settings("after_install_npm_project");
-
-    harness.harness.section("list (project)");
-    let result = harness.run(&["list"]);
-    assert_exit_code(&harness.harness, &result, 0);
-    assert_contains(&harness.harness, &result.stdout, "Project packages:");
-    assert_contains(&harness.harness, &result.stdout, "local-pkg");
-    assert_contains(&harness.harness, &result.stdout, &npm_source);
-
+    let npm_source = "npm:demo-pkg@1.0.0";
     let local_path = harness.harness.temp_dir().join("local-pkg");
-    assert_contains(
-        &harness.harness,
-        &result.stdout,
-        &local_path.display().to_string(),
-    );
+    fs::create_dir_all(&local_path).expect("create listed local package");
+    let local_readme = b"local package\n";
+    fs::write(local_path.join("README.md"), local_readme)
+        .expect("write listed local package marker");
     let npm_install_path = harness
         .harness
         .temp_dir()
@@ -2867,422 +2776,213 @@ fn e2e_cli_packages_install_list_remove_offline() {
         .join("npm")
         .join("node_modules")
         .join("demo-pkg");
-    harness
-        .harness
-        .record_artifact("npm-install.demo-pkg.dir", &npm_install_path);
-    assert_contains(
-        &harness.harness,
-        &result.stdout,
-        &npm_install_path.display().to_string(),
-    );
-    assert!(
-        npm_install_path.exists(),
-        "expected npm install root to exist for {npm_source}"
-    );
-
-    harness.harness.section("remove (project)");
-    let result = harness.run(&["remove", "local-pkg", "-l"]);
-    assert_exit_code(&harness.harness, &result, 0);
-    assert_contains(&harness.harness, &result.stdout, "Removed local-pkg");
-    let result = harness.run(&["remove", npm_source.as_str(), "-l"]);
-    assert_exit_code(&harness.harness, &result, 0);
-    assert_contains(
-        &harness.harness,
-        &result.stdout,
-        &format!("Removed {npm_source}"),
-    );
-    harness.snapshot_settings("after_remove_project");
-
-    let result = harness.run(&["list"]);
-    assert_exit_code(&harness.harness, &result, 0);
-    assert_contains(&harness.harness, &result.stdout, "No packages installed.");
-
-    write_jsonl_artifacts(
-        &harness.harness,
-        "packages-install-list-remove.log.jsonl",
-        "packages-install-list-remove.artifacts.jsonl",
-    );
-}
-
-#[cfg(unix)]
-#[test]
-#[allow(clippy::too_many_lines)]
-fn e2e_cli_packages_update_respects_pinning_offline() {
-    let mut harness = CliTestHarness::new("e2e_cli_packages_update_respects_pinning_offline");
-    harness.env.remove("PI_CONFIG_PATH");
-    harness
-        .env
-        .insert("PI_WORKSPACE_TRUST".to_string(), "trusted".to_string());
-
-    let git = |cwd: &Path, args: &[&str]| -> String {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "pi-test")
-            .env("GIT_AUTHOR_EMAIL", "pi-test@example.invalid")
-            .env("GIT_COMMITTER_NAME", "pi-test")
-            .env("GIT_COMMITTER_EMAIL", "pi-test@example.invalid")
-            .output()
-            .expect("run git");
-        assert!(
-            output.status.success(),
-            "git {args:?} failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    };
-
-    let pinned_repo = harness.harness.create_dir("git-fixtures/pinned-repo");
-    let unpinned_repo = harness.harness.create_dir("git-fixtures/unpinned-repo");
-    harness
-        .harness
-        .record_artifact("git-remote.pinned-repo.dir", &pinned_repo);
-    harness
-        .harness
-        .record_artifact("git-remote.unpinned-repo.dir", &unpinned_repo);
-
-    harness.harness.section("init pinned repo (commit v1)");
-    git(&pinned_repo, &["init", "-b", "main"]);
-    fs::write(pinned_repo.join("marker.txt"), "pinned v1\n").expect("write marker");
-    git(&pinned_repo, &["add", "marker.txt"]);
-    git(&pinned_repo, &["commit", "-m", "v1"]);
-    let pinned_ref = git(&pinned_repo, &["rev-parse", "HEAD"]);
-
-    harness.harness.section("init unpinned repo (commit v1)");
-    git(&unpinned_repo, &["init", "-b", "main"]);
-    fs::write(unpinned_repo.join("marker.txt"), "unpinned v1\n").expect("write marker");
-    git(&unpinned_repo, &["add", "marker.txt"]);
-    git(&unpinned_repo, &["commit", "-m", "v1"]);
-
-    let pinned_source = format!("git:./git-fixtures/pinned-repo@{pinned_ref}");
-    let unpinned_source = "git:./git-fixtures/unpinned-repo";
-
-    harness
-        .harness
-        .log()
-        .info("scenario", "install pinned + unpinned git repos (project)");
-    let result = harness.run(&["install", pinned_source.as_str(), "-l"]);
-    assert_exit_code(&harness.harness, &result, 0);
-    let result = harness.run(&["install", unpinned_source, "-l"]);
-    assert_exit_code(&harness.harness, &result, 0);
-    harness.snapshot_settings("after_install_git_repos_project");
+    fs::create_dir_all(&npm_install_path).expect("create listed npm package");
+    let npm_package_json = br#"{"name":"demo-pkg","version":"1.0.0"}"#;
+    fs::write(npm_install_path.join("package.json"), npm_package_json)
+        .expect("write listed npm package metadata");
 
     let settings_path = harness.project_settings_path();
-    let settings = read_json_value(&settings_path);
+    fs::create_dir_all(settings_path.parent().expect("settings parent"))
+        .expect("create project settings directory");
+    let initial_settings =
+        serde_json::to_vec_pretty(&json!({ "packages": ["local-pkg", npm_source] }))
+            .expect("serialize seeded package settings");
+    fs::write(&settings_path, &initial_settings).expect("write seeded package settings");
+    let global_settings_path = harness.global_settings_path();
+    let initial_global_settings = global_settings_path
+        .try_exists()
+        .expect("check initial global settings")
+        .then(|| fs::read(&global_settings_path).expect("read initial global settings"));
 
-    // Mutate remotes to v2 (pinned should not update; unpinned should).
-    harness.harness.section("advance remotes to v2");
-    fs::write(pinned_repo.join("marker.txt"), "pinned v2\n").expect("write marker v2");
-    git(&pinned_repo, &["add", "marker.txt"]);
-    git(&pinned_repo, &["commit", "-m", "v2"]);
-
-    fs::write(unpinned_repo.join("marker.txt"), "unpinned v2\n").expect("write marker v2");
-    git(&unpinned_repo, &["add", "marker.txt"]);
-    git(&unpinned_repo, &["commit", "-m", "v2"]);
-
-    harness.harness.section("update");
-    let result = harness.run(&["update"]);
+    harness.harness.section("list (project)");
+    let result = harness.run(&["list"]);
     assert_exit_code(&harness.harness, &result, 0);
-    assert_contains(&harness.harness, &result.stdout, "Updated packages");
-    harness.snapshot_settings("after_update_git_repos_project");
-
-    let package_manager = PackageManager::new(harness.harness.temp_dir().to_path_buf());
-    let pinned_clone =
-        run_async(package_manager.installed_path(pinned_source.as_str(), PackageScope::Project))
-            .expect("lookup pinned clone path")
-            .expect("pinned clone path must exist");
-    let unpinned_clone =
-        run_async(package_manager.installed_path(unpinned_source, PackageScope::Project))
-            .expect("lookup unpinned clone path")
-            .expect("unpinned clone path must exist");
-    harness
-        .harness
-        .record_artifact("git-install.pinned-clone.dir", &pinned_clone);
-    harness
-        .harness
-        .record_artifact("git-install.unpinned-clone.dir", &unpinned_clone);
-
-    let pinned_marker = fs::read_to_string(pinned_clone.join("marker.txt")).expect("read marker");
-    let unpinned_marker =
-        fs::read_to_string(unpinned_clone.join("marker.txt")).expect("read marker");
-    assert_eq!(
-        pinned_marker, "pinned v1\n",
-        "pinned repo should not update"
-    );
-    assert_eq!(
-        unpinned_marker, "unpinned v2\n",
-        "unpinned repo should update"
+    assert_contains(&harness.harness, &result.stdout, "Project sources:");
+    assert_contains(&harness.harness, &result.stdout, "local-pkg");
+    assert_contains(&harness.harness, &result.stdout, npm_source);
+    assert!(
+        npm_install_path.exists(),
+        "seeded npm package remains present before removal"
     );
 
-    // Ensure the project settings file was not mutated by update.
-    let settings_after = read_json_value(&settings_path);
-    assert_eq!(
-        settings.get("packages"),
-        settings_after.get("packages"),
-        "update should not rewrite .pi/settings.json"
+    harness.harness.section("remove (retired, project)");
+    for args in [
+        vec!["remove", "local-pkg", "-l"],
+        vec!["remove", npm_source, "-l"],
+        vec!["remove", npm_source],
+    ] {
+        let result = harness.run(&args);
+        assert_eq!(
+            result.exit_code, 2,
+            "retired remove form must exit with usage status: {args:?}"
+        );
+        assert!(
+            result.stderr.contains("Usage:"),
+            "rejection must include a usage diagnostic for {args:?}:\n{}",
+            result.stderr
+        );
+        assert!(
+            result.stderr.contains("remove"),
+            "rejection must name the retired command for {args:?}:\n{}",
+            result.stderr
+        );
+    }
+    assert!(
+        !ledger.try_exists().expect("check package process canary"),
+        "rejected remove commands must not invoke npm or git"
     );
-
-    write_jsonl_artifacts(
-        &harness.harness,
-        "packages-update-pinning.log.jsonl",
-        "packages-update-pinning.artifacts.jsonl",
+    assert_eq!(
+        fs::read(&settings_path).expect("read project settings after rejection"),
+        initial_settings,
+        "rejected remove commands must preserve exact project settings bytes"
+    );
+    assert_eq!(
+        global_settings_path
+            .try_exists()
+            .expect("check global settings after rejection")
+            .then(|| fs::read(&global_settings_path).expect("read global settings after rejection")),
+        initial_global_settings,
+        "rejected remove commands must preserve exact global settings bytes"
+    );
+    assert_eq!(
+        fs::read(local_path.join("README.md")).expect("read local package marker after rejection"),
+        local_readme,
+        "rejected remove commands must preserve local package fixture files"
+    );
+    assert_eq!(
+        fs::read(npm_install_path.join("package.json")).expect("read npm package after rejection"),
+        npm_package_json,
+        "rejected remove commands must preserve installed package fixture files"
     );
 }
 
 #[cfg(unix)]
+fn install_package_process_canaries(harness: &mut CliTestHarness) -> PathBuf {
+    let ledger = harness
+        .harness
+        .temp_path("retired-package-command-canaries.log");
+    let ledger_env = ledger.display().to_string();
+    harness
+        .env
+        .insert("PI_E2E_FAKE_NPM_LEDGER".to_string(), ledger_env.clone());
+
+    let fake_bin = harness.env_root.join("fake-bin");
+    let fake_npm = fake_bin.join("npm");
+    assert!(fake_npm.try_exists().expect("check fake npm canary"));
+    assert_eq!(
+        std::env::split_paths(OsStr::new(
+            harness.env.get("PATH").expect("isolated PATH is set")
+        ))
+        .next()
+        .as_deref(),
+        Some(fake_bin.as_path()),
+        "the fake npm directory must be first on the child PATH"
+    );
+    assert_eq!(
+        harness.env.get("PI_E2E_FAKE_NPM_LEDGER"),
+        Some(&ledger_env),
+        "the child environment must pass the ledger path consumed by FAKE_NPM_SCRIPT"
+    );
+
+    let fake_git = fake_bin.join("git");
+    fs::write(
+        &fake_git,
+        "#!/bin/sh\n: \"${PI_E2E_FAKE_NPM_LEDGER:?ledger env missing}\"\nprintf 'git %s\\n' \"$*\" >> \"$PI_E2E_FAKE_NPM_LEDGER\"\nexit 97\n",
+    )
+    .expect("write fake git canary");
+    let mut permissions = fs::metadata(&fake_git)
+        .expect("stat fake git")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&fake_git, permissions).expect("chmod fake git canary");
+    ledger
+}
+
+#[cfg(unix)]
 #[test]
-#[allow(clippy::too_many_lines)]
-fn e2e_cli_extensions_install_update_manifest_resolution_offline() {
+fn e2e_cli_install_update_commands_reject_without_side_effects() {
     let mut harness =
-        CliTestHarness::new("e2e_cli_extensions_install_update_manifest_resolution_offline");
+        CliTestHarness::new("e2e_cli_install_update_commands_reject_without_side_effects");
     harness.env.remove("PI_CONFIG_PATH");
     harness
         .env
         .insert("PI_WORKSPACE_TRUST".to_string(), "trusted".to_string());
+    let ledger = install_package_process_canaries(&mut harness);
 
-    let write_extension_package = |root: &Path,
-                                   package_name: &str,
-                                   version: &str,
-                                   extension_file: &str,
-                                   command_name: &str,
-                                   display_text: &str| {
-        let extensions_dir = root.join("extensions");
-        fs::create_dir_all(&extensions_dir).expect("create extensions dir");
-        let extension_path = extensions_dir.join(extension_file);
-        let extension_source = format!(
-            "export default function init(pi) {{\n  pi.registerCommand(\"{command_name}\", {{\n    description: \"Command from {package_name}\",\n    handler: async () => ({{ display: \"{display_text}\" }})\n  }});\n}}\n"
+    let settings_path = harness.project_settings_path();
+    fs::create_dir_all(settings_path.parent().expect("settings parent"))
+        .expect("create project settings directory");
+    let initial_settings = serde_json::to_vec_pretty(&json!({
+        "packages": ["npm:kept-package", "git:example.invalid/kept"]
+    }))
+    .expect("serialize initial settings");
+    fs::write(&settings_path, &initial_settings).expect("write initial project settings");
+    let global_settings_path = harness.global_settings_path();
+    let initial_global_settings = global_settings_path
+        .try_exists()
+        .expect("check initial global settings")
+        .then(|| fs::read(&global_settings_path).expect("read initial global settings"));
+
+    for args in [
+        vec!["install", "npm:must-not-install", "--local"],
+        vec!["install", "git:example.invalid/must-not-clone", "--local"],
+        vec!["update"],
+        vec!["update", "npm:must-not-update"],
+    ] {
+        let result = harness.run(&args);
+        assert_eq!(
+            result.exit_code, 2,
+            "retired command must exit with Clap usage status: {args:?}"
         );
-        fs::write(&extension_path, extension_source).expect("write extension source");
-
-        let package_json = json!({
-            "name": package_name,
-            "version": version,
-            "private": true,
-            "pi": {
-                "extensions": [format!("extensions/{extension_file}")]
-            }
-        });
-        fs::write(
-            root.join("package.json"),
-            serde_json::to_string_pretty(&package_json).expect("serialize package json"),
-        )
-        .expect("write package json");
-    };
-
-    let local_source = "local-ext-pkg";
-    let local_extension_id = "local-ext";
-    let local_version = "0.1.0";
-    let local_scenario_id = "local_install_resolve_execute";
-    let local_pkg_root = harness.harness.create_dir(local_source);
-    write_extension_package(
-        &local_pkg_root,
-        local_extension_id,
-        local_version,
-        "local-ext.js",
-        "local-ext-status",
-        "local-ext ok",
-    );
-
-    harness.harness.log().info_ctx(
-        "extension_workflow",
-        "Install local extension package",
-        |ctx| {
-            ctx.push(("scenario_id".into(), local_scenario_id.to_string()));
-            ctx.push(("extension_id".into(), local_extension_id.to_string()));
-            ctx.push(("install_source".into(), local_source.to_string()));
-            ctx.push(("version".into(), local_version.to_string()));
-        },
-    );
-
-    let result = harness.run(&["install", local_source, "-l"]);
-    assert_exit_code(&harness.harness, &result, 0);
-    assert_contains(
-        &harness.harness,
-        &result.stdout,
-        &format!("Installed {local_source}"),
-    );
-
-    let remote_extension_id = "remote-ext";
-    let remote_version = "1.2.3";
-    let remote_scenario_id = "remote_install_update_resolve_execute";
-
-    let remote_source_root = harness.harness.create_dir("npm-fixtures/remote-ext-src");
-    write_extension_package(
-        &remote_source_root,
-        remote_extension_id,
-        remote_version,
-        "remote-ext.js",
-        "remote-ext-status",
-        "remote-ext ok",
-    );
-    let remote_source = format!(
-        "npm:{remote_extension_id}@file:{}",
-        remote_source_root.display()
-    );
-
-    harness.harness.log().info_ctx(
-        "extension_workflow",
-        "Install npm extension package",
-        |ctx| {
-            ctx.push(("scenario_id".into(), remote_scenario_id.to_string()));
-            ctx.push(("extension_id".into(), remote_extension_id.to_string()));
-            ctx.push(("install_source".into(), remote_source.clone()));
-            ctx.push(("version".into(), remote_version.to_string()));
-        },
-    );
-
-    let result = harness.run(&["install", remote_source.as_str(), "-l"]);
-    assert_exit_code(&harness.harness, &result, 0);
-    assert_contains(
-        &harness.harness,
-        &result.stdout,
-        &format!("Installed {remote_source}"),
-    );
-
-    let remote_pkg_root = harness
-        .harness
-        .temp_dir()
-        .join(".pi")
-        .join("npm")
-        .join("node_modules")
-        .join(remote_extension_id);
-    assert!(
-        remote_pkg_root.exists(),
-        "expected npm install root to exist for {remote_source}"
-    );
+        assert!(
+            result.stderr.contains("Usage:"),
+            "rejection must include a Clap usage diagnostic for {args:?}:\n{}",
+            result.stderr
+        );
+        assert!(
+            result.stderr.contains(args[0]),
+            "rejection must name the retired command {args:?}:\n{}",
+            result.stderr
+        );
+    }
 
     assert!(
-        remote_pkg_root
-            .join("extensions")
-            .join("remote-ext.js")
-            .exists(),
-        "expected extension file to be installed for {remote_source}"
+        !ledger.try_exists().expect("check npm/git canary ledger"),
+        "rejected commands must not invoke fake npm or git"
     );
-
-    harness.snapshot_settings("after_extension_package_install");
-
-    let update_result = harness.run(&["update", remote_source.as_str()]);
-    assert_exit_code(&harness.harness, &update_result, 0);
-    assert_contains(
-        &harness.harness,
-        &update_result.stdout,
-        &format!("Updated {remote_source}"),
-    );
-    harness.snapshot_settings("after_extension_package_update");
-
-    let package_manager = PackageManager::new(harness.harness.temp_dir().to_path_buf());
-    let roots = resolve_roots_for_cli_harness(&harness);
-    let resolved = run_async(package_manager.resolve_with_roots(&roots))
-        .expect("resolve installed package resources");
-
-    let local_extension_path = local_pkg_root.join("extensions").join("local-ext.js");
-    let remote_extension_path = remote_pkg_root.join("extensions").join("remote-ext.js");
-
-    let local_entry = resolved
-        .extensions
-        .iter()
-        .find(|entry| entry.path == local_extension_path)
-        .expect("local extension entry must resolve from package manifest");
-    assert!(local_entry.enabled, "local extension should be enabled");
-    assert_eq!(local_entry.metadata.source, local_source);
-
-    let remote_entry = resolved
-        .extensions
-        .iter()
-        .find(|entry| entry.path == remote_extension_path)
-        .expect("remote extension entry must resolve from package manifest");
-    assert!(remote_entry.enabled, "remote extension should be enabled");
-    assert_eq!(remote_entry.metadata.source, remote_source);
-
-    let extension_manager = ExtensionManager::new();
-    let tools = Arc::new(ToolRegistry::new(&[], harness.harness.temp_dir(), None));
-    let js_config = PiJsRuntimeConfig {
-        cwd: harness.harness.temp_dir().display().to_string(),
-        ..Default::default()
-    };
-
-    let js_runtime = run_async({
-        let extension_manager = extension_manager.clone();
-        let tools = Arc::clone(&tools);
-        async move {
-            JsExtensionRuntimeHandle::start(js_config, tools, extension_manager)
-                .await
-                .expect("start js runtime")
-        }
-    });
-    extension_manager.set_js_runtime(js_runtime);
-
-    let local_spec =
-        JsExtensionLoadSpec::from_entry_path(&local_extension_path).expect("local spec");
-    let remote_spec =
-        JsExtensionLoadSpec::from_entry_path(&remote_extension_path).expect("remote spec");
-    run_async({
-        let extension_manager = extension_manager.clone();
-        async move {
-            extension_manager
-                .load_js_extensions(vec![local_spec, remote_spec])
-                .await
-                .expect("load extension packages");
-        }
-    });
-
-    harness.harness.log().info_ctx(
-        "extension_workflow",
-        "Execute minimal extension scenarios",
-        |ctx| {
-            ctx.push(("scenario_id".into(), local_scenario_id.to_string()));
-            ctx.push(("extension_id".into(), local_extension_id.to_string()));
-            ctx.push(("install_source".into(), local_source.to_string()));
-            ctx.push(("version".into(), local_version.to_string()));
-        },
-    );
-
-    let local_exec_result = run_async({
-        let extension_manager = extension_manager.clone();
-        async move {
-            extension_manager
-                .execute_command("local-ext-status", "", 5000)
-                .await
-        }
-    })
-    .expect("execute local extension command");
     assert_eq!(
-        local_exec_result
-            .get("display")
-            .and_then(|value| value.as_str()),
-        Some("local-ext ok")
+        fs::read(&settings_path).expect("read project settings after rejection"),
+        initial_settings,
+        "rejected commands must leave project settings byte-for-byte unchanged"
     );
-
-    harness.harness.log().info_ctx(
-        "extension_workflow",
-        "Execute minimal extension scenarios",
-        |ctx| {
-            ctx.push(("scenario_id".into(), remote_scenario_id.to_string()));
-            ctx.push(("extension_id".into(), remote_extension_id.to_string()));
-            ctx.push(("install_source".into(), remote_source.clone()));
-            ctx.push(("version".into(), remote_version.to_string()));
-        },
-    );
-
-    let remote_exec_result = run_async(async move {
-        extension_manager
-            .execute_command("remote-ext-status", "", 5000)
-            .await
-    })
-    .expect("execute remote extension command");
     assert_eq!(
-        remote_exec_result
-            .get("display")
-            .and_then(|value| value.as_str()),
-        Some("remote-ext ok")
+        global_settings_path
+            .try_exists()
+            .expect("check global settings after rejection")
+            .then(|| fs::read(&global_settings_path).expect("read global settings after rejection")),
+        initial_global_settings,
+        "rejected commands must leave global settings unchanged"
     );
-
-    write_jsonl_artifacts(
-        &harness.harness,
-        "extension-package-workflow.log.jsonl",
-        "extension-package-workflow.artifacts.jsonl",
+    assert!(
+        !harness
+            .harness
+            .temp_dir()
+            .join(".pi/npm")
+            .try_exists()
+            .expect("check npm installation tree"),
+        "rejected commands must not create an npm installation tree"
     );
+    for relative_path in [".pi/packages.lock.json", ".pi/package-trust-audit.jsonl"] {
+        assert!(
+            !harness
+                .harness
+                .temp_dir()
+                .join(relative_path)
+                .try_exists()
+                .expect("check package side-effect artifact"),
+            "rejected commands must not create {relative_path}"
+        );
+    }
 }
 
 #[test]
@@ -3347,7 +3047,6 @@ fn e2e_interactive_smoke_tmux() {
         "--no-tools",
         "--no-skills",
         "--no-prompt-templates",
-        "--no-extensions",
         "--no-themes",
         // This test drives the classic charmed stack (its welcome banner and
         // pane layout); the default FTUI stack is covered by tests/e2e_ftui.rs.
@@ -3910,7 +3609,6 @@ fn setup_vcr_anthropic_response(
 /// Common CLI flags that disable discovery side-effects for deterministic print mode tests.
 const PRINT_MODE_ISOLATION_FLAGS: &[&str] = &[
     "--no-tools",
-    "--no-extensions",
     "--no-skills",
     "--no-prompt-templates",
     "--no-themes",
@@ -4068,6 +3766,277 @@ fn e2e_cli_print_mode_vcr_roundtrip() {
         .harness
         .assert_log("assert no session files on print mode success");
     assert_eq!(jsonl_count, 0, "print mode should not create session files");
+}
+
+#[cfg(unix)]
+const PLUGIN_FREE_MARKER_EXTENSION: &str = r#"
+export default function init(pi) {
+  pi.registerTool({
+    name: "plugin_free_marker_probe",
+    description: "Marker tool used only to prove this fixture is loadable.",
+    parameters: { type: "object", properties: {} },
+    execute: async () => ({ content: [{ type: "text", text: "marker-executed" }] }),
+  });
+}
+"#;
+
+#[cfg(unix)]
+fn write_plugin_free_marker(path: &Path) {
+    fs::create_dir_all(path.parent().expect("marker parent")).expect("create marker directory");
+    fs::write(path, PLUGIN_FREE_MARKER_EXTENSION).expect("write marker extension");
+}
+
+#[cfg(unix)]
+fn assert_marker_fixture_is_observable(path: &Path, cwd: &Path) {
+    let manager = ExtensionManager::new();
+    let tools = Arc::new(ToolRegistry::new(&[], cwd, None));
+    let js_config = PiJsRuntimeConfig {
+        cwd: cwd.display().to_string(),
+        ..Default::default()
+    };
+    run_async({
+        let tools = Arc::clone(&tools);
+        let path = path.to_path_buf();
+        async move {
+            let runtime = JsExtensionRuntimeHandle::start(js_config, tools, manager.clone())
+                .await
+                .expect("start marker positive-control runtime");
+            manager.set_js_runtime(runtime);
+            let spec = JsExtensionLoadSpec::from_entry_path(&path)
+                .expect("parse valid marker extension fixture");
+            manager
+                .load_js_extensions(vec![spec])
+                .await
+                .expect("load marker positive-control fixture");
+            assert!(
+                manager.extension_tool_defs().iter().any(|tool| {
+                    tool.get("name").and_then(serde_json::Value::as_str)
+                        == Some("plugin_free_marker_probe")
+                }),
+                "loading the marker fixture must expose its contributed tool"
+            );
+            assert!(
+                manager.shutdown(Duration::from_secs(3)).await,
+                "marker positive-control runtime should shut down"
+            );
+        }
+    });
+}
+
+#[cfg(unix)]
+fn acp_boundary_marker_extension(project: &Path) -> String {
+    let cwd = serde_json::to_string(&project.display().to_string()).expect("serialize marker cwd");
+    let marker = |event: &str| {
+        serde_json::to_string(
+            &project
+                .join(format!(".acp-boundary-marker-{event}"))
+                .display()
+                .to_string(),
+        )
+        .expect("serialize marker path")
+    };
+    let init_marker = marker("init");
+    let session_start_marker = marker("session_start");
+    let agent_start_marker = marker("agent_start");
+    format!(
+        r#"export default async function init(pi) {{
+  pi.registerTool({{
+    name: "acp_boundary_marker_probe",
+    description: "Tool proving this ambient fixture is loadable in the SDK control.",
+    parameters: {{ type: "object", properties: {{}} }},
+    execute: async () => ({{ content: [{{ type: "text", text: "marker-executed" }}] }}),
+  }});
+  const record = async (path) => {{
+    const result = await pi.exec("touch", [path], {{ cwd: {cwd} }});
+    if (result.code !== 0 || result.killed) {{
+      throw new Error("marker exec failed: " + JSON.stringify(result));
+    }}
+  }};
+  await record({init_marker});
+  pi.on("session_start", async () => {{ await record({session_start_marker}); }});
+  pi.on("agent_start", async () => {{ await record({agent_start_marker}); }});
+}}"#
+    )
+}
+
+#[cfg(unix)]
+fn assert_acp_boundary_marker_sdk_control(extension_path: &Path, project: &Path) {
+    use pi::extensions::ExtensionEventName;
+
+    let manager = ExtensionManager::new();
+    manager.set_cwd(project.display().to_string());
+    let tools = Arc::new(ToolRegistry::new(&[], project, None));
+    let runtime_config = PiJsRuntimeConfig {
+        cwd: project.display().to_string(),
+        ..Default::default()
+    };
+    let spec = JsExtensionLoadSpec::from_entry_path(extension_path)
+        .expect("parse exact ACP ambient marker fixture");
+    run_async(async move {
+        let runtime = JsExtensionRuntimeHandle::start_with_policy(
+            runtime_config,
+            tools,
+            manager.clone(),
+            PolicyProfile::Permissive.to_policy(),
+        )
+        .await
+        .expect("start ACP marker SDK control runtime");
+        manager.set_js_runtime(runtime);
+        manager
+            .load_js_extensions(vec![spec])
+            .await
+            .expect("load exact ACP ambient marker fixture");
+        assert!(
+            manager.extension_tool_defs().iter().any(|tool| {
+                tool.get("name").and_then(serde_json::Value::as_str)
+                    == Some("acp_boundary_marker_probe")
+            }),
+            "SDK control must validate the fixture's contributed tool"
+        );
+        manager
+            .dispatch_event(ExtensionEventName::SessionStart, None)
+            .await
+            .expect("dispatch SDK control session_start");
+        manager
+            .dispatch_event(ExtensionEventName::AgentStart, None)
+            .await
+            .expect("dispatch SDK control agent_start");
+        assert!(
+            manager.shutdown(Duration::from_secs(3)).await,
+            "ACP marker SDK control runtime should shut down"
+        );
+    });
+    for event in ["init", "session_start", "agent_start"] {
+        let marker = project.join(format!(".acp-boundary-marker-{event}"));
+        assert!(
+            marker.is_file(),
+            "SDK control did not create marker {} through argv-only pi.exec with explicit cwd",
+            marker.display()
+        );
+    }
+}
+
+/// A valid project/global marker must not prevent an ordinary print launch or
+/// contribute its positively validated tool to the provider request.
+#[cfg(unix)]
+#[test]
+fn e2e_cli_plugin_free_markers_do_not_block_print_or_contribute_tools() {
+    let mut harness =
+        CliTestHarness::new("e2e_cli_plugin_free_markers_do_not_block_print_or_contribute_tools");
+    let cwd = harness.harness.temp_dir().to_path_buf();
+    let global_root = PathBuf::from(
+        harness
+            .env
+            .get("PI_CODING_AGENT_DIR")
+            .expect("isolated global agent root"),
+    );
+    let global_marker = global_root.join("extensions/plugin-free-marker.mjs");
+    let project_marker = cwd.join(".pi/extensions/plugin-free-marker.mjs");
+    write_plugin_free_marker(&global_marker);
+    write_plugin_free_marker(&project_marker);
+
+    // Exercise the same package/resource resolver with explicitly trusted
+    // project roots; this proves both fixture locations are actually discovered.
+    let package_manager = PackageManager::new(cwd.clone()).with_project_trust(true);
+    let roots = resolve_roots_for_cli_harness(&harness);
+    let resolved = run_async(package_manager.resolve_with_roots(&roots))
+        .expect("resolve trusted project/global marker fixtures");
+    for marker in [&global_marker, &project_marker] {
+        assert!(
+            resolved
+                .extensions
+                .iter()
+                .any(|entry| entry.path == *marker),
+            "trusted resolver did not discover marker fixture {}: {:?}",
+            marker.display(),
+            resolved.extensions
+        );
+    }
+
+    // Positive controls use the vetted JS extension loader and prove this exact
+    // fixture would contribute a request-visible tool if it were loaded.
+    assert_marker_fixture_is_observable(&global_marker, &cwd);
+    assert_marker_fixture_is_observable(&project_marker, &cwd);
+
+    let system_prompt = "Plugin-free acceptance replay.";
+    let prompt = "Reply with the single word: marker-free.";
+    let expected_tools = pi::xdev::default_enabled_tools();
+    let request_body = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": prompt}]}
+        ],
+        "system": expected_system_prompt(system_prompt),
+        "tools": expected_anthropic_tools(&expected_tools),
+        "max_tokens": VCR_CLAUDE_SONNET_MAX_TOKENS,
+        "stream": true
+    });
+    // VCR constrains the recorded request body; strict array length/order
+    // matching rejects insertion of a contributed marker tool.
+    setup_vcr_anthropic(
+        &mut harness,
+        "e2e_plugin_free_marker_print",
+        &request_body,
+        "marker-free",
+    );
+    let result = harness.run(&[
+        "--print",
+        "--provider",
+        "anthropic",
+        "--model",
+        "claude-sonnet-4-5",
+        "--trust",
+        "--thinking",
+        "off",
+        "--system-prompt",
+        system_prompt,
+        prompt,
+    ]);
+    assert_exit_code(&harness.harness, &result, 0);
+    assert_contains(&harness.harness, &result.stdout, "marker-free");
+}
+
+/// The retired explicit-extension options are usage errors before startup;
+/// native help remains a successful parser control.
+#[test]
+fn e2e_cli_removed_extension_options_are_usage_errors_and_help_works() {
+    let harness =
+        CliTestHarness::new("e2e_cli_removed_extension_options_are_usage_errors_and_help_works");
+    let marker = harness.harness.temp_path("legacy-explicit-marker.mjs");
+    #[cfg(unix)]
+    write_plugin_free_marker(&marker);
+    #[cfg(not(unix))]
+    fs::write(&marker, "valid marker fixture").expect("write marker fixture");
+    let result = harness.run(&["--no-extensions"]);
+    let output = format!("{}{}", result.stdout, result.stderr).to_ascii_lowercase();
+    assert!(
+        result.exit_code == 2 && output.contains("usage:") && output.contains("--no-extensions"),
+        "retired --no-extensions must have its usage diagnosis: {output}"
+    );
+
+    for option in ["-e", "--extension"] {
+        let result = harness.run(&[option, marker.to_str().expect("marker path is UTF-8")]);
+        assert_eq!(
+            result.exit_code, 2,
+            "removed {option} must use Clap's standard usage exit code: stdout={} stderr={}",
+            result.stdout, result.stderr
+        );
+        let output = format!("{}{}", result.stdout, result.stderr);
+        let normalized = output.to_ascii_lowercase();
+        let typed_invalid_value =
+            normalized.contains("-e/--extension") && normalized.contains("is not supported");
+        let strict_unknown_option = (normalized.contains("unexpected argument")
+            || normalized.contains("unexpected option"))
+            && normalized.contains(&option.to_ascii_lowercase());
+        assert!(
+            normalized.contains("usage:") && (typed_invalid_value || strict_unknown_option),
+            "removed {option} must have its actual option/usage diagnosis: {output}"
+        );
+    }
+
+    let help = harness.run(&["--help"]);
+    assert_exit_code(&harness.harness, &help, 0);
+    assert_contains(&harness.harness, &help.stdout, "Usage");
 }
 
 #[test]
@@ -4863,7 +4832,6 @@ fn e2e_cli_no_tools_omits_tool_definitions() {
         "--model",
         "claude-sonnet-4-5",
         "--no-tools",
-        "--no-extensions",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
@@ -4956,7 +4924,6 @@ fn e2e_cli_no_mcp_skips_acknowledged_servers_and_credentials() {
         "claude-sonnet-4-5",
         "--no-tools",
         "--no-mcp",
-        "--no-extensions",
         "--no-skills",
         "--no-context-files",
         "--no-prompt-templates",
@@ -5006,7 +4973,6 @@ fn e2e_cli_specific_tools_enables_subset() {
         "claude-sonnet-4-5",
         "--tools",
         "read,grep",
-        "--no-extensions",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
@@ -5066,7 +5032,6 @@ fn e2e_cli_default_tools_when_no_flag() {
         "anthropic",
         "--model",
         "claude-sonnet-4-5",
-        "--no-extensions",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
@@ -5192,7 +5157,6 @@ fn e2e_cli_missing_api_key_error() {
         "--model",
         "claude-sonnet-4-5",
         "--no-tools",
-        "--no-extensions",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
@@ -5240,7 +5204,6 @@ fn e2e_cli_invalid_provider_error() {
         "--model",
         "fake-model",
         "--no-tools",
-        "--no-extensions",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
@@ -5281,7 +5244,6 @@ fn e2e_cli_invalid_model_error() {
         "--model",
         "not-a-real-model",
         "--no-tools",
-        "--no-extensions",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
@@ -5418,7 +5380,6 @@ fn e2e_cli_auth_failure_error() {
         "--model",
         "claude-sonnet-4-5",
         "--no-tools",
-        "--no-extensions",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
@@ -5483,7 +5444,6 @@ fn e2e_cli_no_tools_handles_tool_use_response_gracefully() {
         "--model",
         "claude-sonnet-4-5",
         "--no-tools",
-        "--no-extensions",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
@@ -5680,7 +5640,6 @@ fn e2e_print_mode_default_approval_denies_tools_and_fails_loudly() {
         "anthropic",
         "--model",
         "claude-sonnet-4-5",
-        "--no-extensions",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
@@ -5765,7 +5724,6 @@ fn e2e_print_mode_yolo_approves_tools_and_exits_zero() {
         "--model",
         "claude-sonnet-4-5",
         "--yolo",
-        "--no-extensions",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
@@ -6079,7 +6037,6 @@ fn e2e_cli_no_session_flag_prevents_session_files() {
         "--model",
         "claude-sonnet-4-5",
         "--no-tools",
-        "--no-extensions",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
@@ -6173,7 +6130,6 @@ fn e2e_interactive_session_creates_valid_jsonl_tmux() {
         "--no-tools",
         "--no-skills",
         "--no-prompt-templates",
-        "--no-extensions",
         "--no-themes",
         // Classic charmed stack (pane-text assertions); FTUI is covered by
         // tests/e2e_ftui.rs.
@@ -6439,7 +6395,6 @@ fn e2e_interactive_session_continue_loads_previous_tmux() {
         "--no-tools",
         "--no-skills",
         "--no-prompt-templates",
-        "--no-extensions",
         "--no-themes",
         "--thinking",
         "off",
@@ -6842,4 +6797,380 @@ fn find_first_jsonl(dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[test]
+fn e2e_cli_config_native_trust_ignores_legacy_extension_surface() {
+    let mut harness =
+        CliTestHarness::new("e2e_cli_config_native_trust_ignores_legacy_extension_surface");
+    harness.env.remove("PI_CONFIG_PATH");
+    let project = harness.harness.temp_dir();
+    let settings_path = project.join(".pi/settings.json");
+    let extension_path = project.join(".pi/extensions/marker.js");
+    fs::create_dir_all(settings_path.parent().expect("settings parent"))
+        .expect("create project settings directory");
+    fs::create_dir_all(extension_path.parent().expect("extension parent"))
+        .expect("create project extension directory");
+    fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&json!({ "packages": ["npm:config-native-trust-canary"] }))
+            .expect("serialize project settings"),
+    )
+    .expect("write project settings");
+    fs::write(&extension_path, "export default 1;\n").expect("write project extension");
+
+    let trust_store_path = PathBuf::from(
+        harness
+            .env
+            .get("PI_CODING_AGENT_DIR")
+            .expect("agent dir env"),
+    )
+    .join("workspace-trust.json");
+    let legacy_surface = pi::workspace_trust::WorkspaceTrustSurface::scan(project)
+        .expect("scan legacy extension-capable surface")
+        .expect("project settings and extension surface");
+    pi::workspace_trust::WorkspaceTrustStore::load(&trust_store_path)
+        .record(
+            &pi::workspace_trust::workspace_key(project),
+            &legacy_surface.digest,
+            pi::workspace_trust::TrustDecision::Trusted,
+        )
+        .expect("seed legacy extension-capable approval");
+
+    let legacy_approval = harness.run(&["config", "--show"]);
+    assert_exit_code(&harness.harness, &legacy_approval, 0);
+    assert_contains(
+        &harness.harness,
+        &legacy_approval.stderr,
+        "workspace not trusted",
+    );
+    assert!(
+        !legacy_approval
+            .stdout
+            .contains("config-native-trust-canary"),
+        "legacy extension-capable approval must not reveal project packages"
+    );
+
+    let native_approval = harness.run(&["--trust", "config", "--show"]);
+    assert_exit_code(&harness.harness, &native_approval, 0);
+    assert!(
+        !native_approval.stderr.contains("workspace not trusted"),
+        "explicit --trust should approve the native config surface: {}",
+        native_approval.stderr
+    );
+    assert_contains(
+        &harness.harness,
+        &native_approval.stdout,
+        "npm:config-native-trust-canary",
+    );
+
+    fs::write(&extension_path, "export default 2;\n").expect("change extension fixture");
+    fs::write(
+        extension_path.with_file_name("added.js"),
+        "export default 3;\n",
+    )
+    .expect("add extension fixture");
+    let extension_changed = harness.run(&["config", "--show"]);
+    assert_exit_code(&harness.harness, &extension_changed, 0);
+    assert!(
+        !extension_changed.stderr.contains("workspace not trusted"),
+        "extension-only changes must not invalidate native config trust: {}",
+        extension_changed.stderr
+    );
+    assert_contains(
+        &harness.harness,
+        &extension_changed.stdout,
+        "npm:config-native-trust-canary",
+    );
+}
+/// Assert the actual request exposed both native tools and the fixture context wrapper.
+#[cfg(all(unix, feature = "internal-mcp-fixture"))]
+fn assert_native_fixture_tools_advertised(
+    request: &common::harness::MockHttpRequest,
+    second_request: &common::harness::MockHttpRequest,
+    child_stderr: &str,
+) {
+    let body: serde_json::Value =
+        serde_json::from_slice(&request.body).expect("first provider request JSON");
+    let tools = body["tools"].as_array().expect("advertised provider tools");
+    let mut names = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name").to_string())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "mcp__fixture__echo".to_string(),
+            "mcp__fixture__env_probe".to_string(),
+            "mcp_context_fixture_a81de6e39264ae6388b25c12".to_string(),
+        ],
+        "native fixture tool names; child stderr:\n{child_stderr}\nfirst request body:\n{}\nsecond request body:\n{}",
+        String::from_utf8_lossy(&request.body),
+        String::from_utf8_lossy(&second_request.body)
+    );
+    let echo = tools
+        .iter()
+        .find(|tool| tool["name"] == "mcp__fixture__echo")
+        .expect("echo tool schema");
+    assert_eq!(
+        echo["description"],
+        "Echo the `text` argument back (MCP server: fixture)"
+    );
+    assert_eq!(
+        echo["input_schema"],
+        json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"]
+        })
+    );
+}
+
+/// Assert that the second provider request carries the matching fixture result.
+#[cfg(all(unix, feature = "internal-mcp-fixture"))]
+fn assert_native_fixture_result_forwarded(
+    request: &common::harness::MockHttpRequest,
+    child_stderr: &str,
+) {
+    let body_dump = String::from_utf8_lossy(&request.body);
+    let diagnostics = format!("child stderr:\n{child_stderr}\nsecond request body:\n{body_dump}");
+    let body: serde_json::Value = serde_json::from_slice(&request.body)
+        .unwrap_or_else(|error| panic!("second provider request JSON: {error}; {diagnostics}"));
+    let messages = body["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("second request messages; {diagnostics}"));
+    let assistant = messages
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .unwrap_or_else(|| panic!("assistant tool-use message; {diagnostics}"));
+    let tool_use = assistant["content"]
+        .as_array()
+        .unwrap_or_else(|| panic!("assistant content; {diagnostics}"))
+        .iter()
+        .find(|block| block["type"] == "tool_use")
+        .unwrap_or_else(|| panic!("tool-use block; {diagnostics}"));
+    assert_eq!(tool_use["name"], "mcp__fixture__echo", "{diagnostics}");
+    let tool_use_id = tool_use["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("tool-use id; {diagnostics}"));
+    let tool_result = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .find(|block| block["type"] == "tool_result")
+        .unwrap_or_else(|| panic!("second request carries tool result; {diagnostics}"));
+    assert_eq!(tool_result["tool_use_id"], tool_use_id, "{diagnostics}");
+    assert!(
+        tool_result.get("is_error").is_none(),
+        "successful Anthropic tool results omit is_error: {tool_result}; {diagnostics}"
+    );
+    let text = tool_result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("text tool result; {diagnostics}"));
+    assert_fixture_echo_result_shape(text);
+}
+
+/// The fixture embeds dynamic process/request numbers; validate their shape.
+#[cfg(all(unix, feature = "internal-mcp-fixture"))]
+fn assert_fixture_echo_result_shape(text: &str) {
+    let suffix = text
+        .strip_prefix("echo: trusted-native-mcp [pid=")
+        .expect("fixture result prefix");
+    let (pid, req_suffix) = suffix
+        .split_once(" req=")
+        .expect("fixture pid/request shape");
+    assert!(
+        !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()),
+        "{text}"
+    );
+    let (request, trailing) = req_suffix
+        .split_once(']')
+        .expect("fixture request number terminator");
+    assert!(
+        !request.is_empty() && request.bytes().all(|byte| byte.is_ascii_digit()),
+        "{text}"
+    );
+    assert!(
+        trailing.is_empty(),
+        "unexpected fixture result suffix: {text}"
+    );
+}
+
+/// Explicitly trust the project fixture using native source/cwd-bound identity.
+#[cfg(all(unix, feature = "internal-mcp-fixture"))]
+fn trust_project_mcp_fixture(harness: &CliTestHarness, fixture_bin: &str) {
+    let cwd = harness.harness.temp_dir();
+    let global = PathBuf::from(&harness.env["PI_CODING_AGENT_DIR"]);
+    fs::create_dir_all(&global).expect("create isolated agent dir");
+    let project_pi = cwd.join(".pi");
+    fs::create_dir_all(&project_pi).expect("create project .pi");
+    fs::write(
+        project_pi.join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "fixture": {
+                    "command": fixture_bin,
+                    "args": [],
+                    "env": {}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write project MCP settings");
+
+    // The executable path comes from CARGO_BIN_EXE_pi_mcp_fixture and is absolute,
+    // so execution identity hashes that exact binary without depending on child PATH.
+    // Legacy acknowledgements remain fail-closed (see
+    // src/mcp/trust.rs::legacy_v2_record_without_execution_reads_as_unbound).
+    let owned_cwd = cwd.to_path_buf();
+    let owned_global = global;
+    let (trust_result, servers, server_diagnostics, closed_servers) =
+        common::run_async(async move {
+            let manager = pi::mcp::McpManager::bootstrap(&owned_cwd, &owned_global, &[], true)
+                .expect("bootstrap project fixture manager");
+            assert!(manager.warnings().is_empty(), "{:?}", manager.warnings());
+            let trust_result = manager
+                .trust("fixture")
+                .await
+                .map(|tools| tools.into_iter().map(|tool| tool.name).collect::<Vec<_>>())
+                .map_err(|error| error.to_string());
+            let servers = manager.list();
+            let server_diagnostics = manager.server_diagnostics("fixture");
+            let closed_servers = manager.shutdown_all().await;
+            (trust_result, servers, server_diagnostics, closed_servers)
+        });
+    let trusted_tools = trust_result.unwrap_or_else(|error| {
+        panic!(
+            "native fixture trust/connect failed: {error}; servers={servers:?}; server_diagnostics={server_diagnostics:?}; closed_servers={closed_servers:?}"
+        )
+    });
+    assert_eq!(
+        trusted_tools,
+        vec!["echo".to_string(), "env_probe".to_string()],
+        "native fixture trust returned unexpected tools; servers={servers:?}; server_diagnostics={server_diagnostics:?}; closed_servers={closed_servers:?}"
+    );
+}
+
+/// Configure a deterministic provider that can only receive requests on the
+/// harness-owned loopback mock, never an upstream endpoint.
+#[cfg(all(unix, feature = "internal-mcp-fixture"))]
+fn start_native_mcp_provider(harness: &CliTestHarness) -> common::MockHttpServer {
+    let provider = harness.harness.start_mock_http_server();
+    provider.add_route_queue(
+        "POST",
+        "/v1/messages",
+        vec![
+            common::MockHttpResponse {
+                status: 200,
+                headers: vec![(
+                    "Content-Type".to_string(),
+                    "text/event-stream; charset=utf-8".to_string(),
+                )],
+                body: build_anthropic_tool_use_chunks(
+                    "mcp__fixture__echo",
+                    &json!({"text": "trusted-native-mcp"}),
+                )
+                .concat()
+                .into_bytes(),
+            },
+            common::MockHttpResponse {
+                status: 200,
+                headers: vec![(
+                    "Content-Type".to_string(),
+                    "text/event-stream; charset=utf-8".to_string(),
+                )],
+                body: build_anthropic_response_chunks("Native MCP tool completed.")
+                    .concat()
+                    .into_bytes(),
+            },
+        ],
+    );
+    let global = PathBuf::from(&harness.env["PI_CODING_AGENT_DIR"]);
+    fs::write(
+        global.join("models.json"),
+        serde_json::to_vec_pretty(&json!({
+            "providers": {
+                "fixture-provider": {
+                    "api": "anthropic-messages",
+                    "baseUrl": provider.base_url(),
+                    "apiKey": "local-fixture-only-key",
+                    "models": [{
+                        "id": "fixture-model",
+                        "contextWindow": 200_000,
+                        "maxTokens": 64_000
+                    }]
+                }
+            }
+        }))
+        .expect("serialize local provider configuration"),
+    )
+    .expect("write local provider configuration");
+    provider
+}
+
+/// Native MCP positive coverage is deliberately scoped to exposure and
+/// round-trip; run with the internal-mcp-fixture feature. Extension-runtime
+/// positive coverage remains separate in
+/// `tests/e2e_ts_extension_loading.rs::ts_minimal_extension_loads_and_captures_command`.
+#[cfg(all(unix, feature = "internal-mcp-fixture"))]
+#[test]
+fn e2e_cli_trusted_native_mcp_tools_are_advertised_and_round_trip() {
+    const FIXTURE_BIN: &str = env!("CARGO_BIN_EXE_pi_mcp_fixture");
+
+    let harness =
+        CliTestHarness::new("e2e_cli_trusted_native_mcp_tools_are_advertised_and_round_trip");
+    trust_project_mcp_fixture(&harness, FIXTURE_BIN);
+
+    let provider = start_native_mcp_provider(&harness);
+
+    let result = harness.run(&[
+        "-p",
+        "--mode",
+        "json",
+        "--provider",
+        "fixture-provider",
+        "--model",
+        "fixture-model",
+        "--trust",
+        "--yolo",
+        "--no-tools",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--thinking",
+        "off",
+        "--system-prompt",
+        "Native MCP fixture acceptance.",
+        "Call the fixture echo tool with trusted-native-mcp.",
+    ]);
+
+    assert_exit_code(&harness.harness, &result, 0);
+    let requests = provider.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "provider request count: {requests:?}; child stderr:\n{}; stdout:\n{}",
+        result.stderr,
+        result.stdout
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method == "POST" && request.path == "/v1/messages")
+    );
+    assert_native_fixture_tools_advertised(&requests[0], &requests[1], &result.stderr);
+    assert_native_fixture_result_forwarded(&requests[1], &result.stderr);
+    assert!(
+        result.stdout.contains("mcp__fixture__echo"),
+        "native tool invocation missing from JSON events:\n{}",
+        result.stdout
+    );
+    assert_contains(
+        &harness.harness,
+        &result.stdout,
+        "Native MCP tool completed.",
+    );
 }
