@@ -52,13 +52,20 @@ Raw output and reviewed source oracle are retained at
 reporter's outer exit 1 was a regex false negative and remains recorded; successful
 provider bodies were asserted in memory, not captured to disk.
 
-A default-feature local `--release` build produced `target/release/pi` (arm64,
-74,164,848 bytes; SHA-256
+The initial default-feature local `--release` build retained symbols after a
+pinned LLVM strip-tool RPATH failure (74,164,848 bytes, SHA-256
 `ffe1a6e34ee6c3b4caaebb18528adc5d109fbdd17e2ddcab0477424ba0c00d92`).
-Build provenance: `/tmp/pi-release-artifact-task_7e38aa3c963d/build-record.json`.
-The pinned strip tool could not load its LLVM dylib; the artifact retains symbols,
-has no recorded LLVM runtime dependency, and was not executed. `bd-q2o1e` tracks
-the packaging defect; do not call this a fully stripped or shipping-size result.
+It is preserved in `/tmp/pi-release-rebuild-task_c8a4c60f0ad8/`.
+A controlled rebuild of the same source, features, and release profile used only
+a child-process LLVM loader path; no shared toolchain files changed.
+Current `target/release/pi` is arm64, 43,623,488 bytes, SHA-256
+`1d400573e8e5d5f0adf54f97d75f33aef907ffed0491da49596ee16d6991c2a6`.
+Static inspection confirms zero local symbols, with 290 symbol-table entries
+remaining. Two build-script strip warnings remain; their cached/live origin is
+unproven. `bd-q2o1e` stays open for the packaging defect. Neither binary was run.
+Provenance and the exact build-only workaround:
+`/tmp/pi-release-rebuild-task_c8a4c60f0ad8/report.md`.
+This is build maintenance, not a relative size/performance win or shipping-budget result.
 
 None of these receipts is release publication, live replay qualification,
 verified benchmark isolation, or relative-performance evidence. Pi 1.8.0 remains

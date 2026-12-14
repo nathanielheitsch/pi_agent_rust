@@ -1,15 +1,61 @@
-# IMPLEMENTATION PLAN — superseded scope header, then the historical port-all-15 plan
+# IMPLEMENTATION PLAN — current native milestone, then historical notes
 
-> **Scope reset (2026-11-28; updated 2026-12-05).** The owner's direction of record is in
-> `docs/fork/README.md` "Fork scope of record" and is the specification: a compiled Rust Pi
-> that is measurably faster and lighter than the owner's TypeScript setup on daily workflows,
-> with only selected plugin-inspired behaviors as native features - no generic third-party
-> plugin system. The current runtime still supports plugins; nothing below reports a
-> completed performance, removal, or validation result unless a measurement, landed commit,
-> or gate run is named inline. The port-all-15 mandate below is historical reconnaissance and
-> is NOT a work order. Read the reset first; where it conflicts with anything below, it wins.
+> **Scope reset (2026-11-28; updated 2026-12-14).** The owner's direction of record is in
+> `docs/fork/README.md`: a compiled Rust Pi that is measurably faster and lighter than
+> the owner's TypeScript setup on equivalent daily workflows, with selected behaviors
+> implemented natively and no generic third-party Pi plugin host in the executable.
+> Independent library/SDK extension hosts are outside that executable milestone.
+> The port-all-15 material below is historical reconnaissance, not a work order.
+> Every completion claim requires its named source and evidence; a build is not a speedup.
 
-## Integration status — 2026-12-12
+## Current checkpoint and next steps — 2026-12-14
+
+| Lane | Accepted evidence | Remaining work |
+| --- | --- | --- |
+| Native executable boundary and fresh anchors | Landed `7ce2a6b69`; seven-lane local gate passed, 45,282 tests passed, zero failed. Separate trusted native MCP probe passed 1/1. `bd-t0nur`, `bd-t2xdz`, and `bd-s9d4g` are closed. | No more plugin-host compatibility work or duplicate imports from old worktrees. |
+| Native lossless folds | v4 implementation and functional follow-ups passed the same full gate. | Keep `bd-wbg2d` open for `bd-wiw80`; functional acceptance is not archive-memoization or performance completion. |
+| Compiled artifact | Same-source default-feature release rebuild: arm64, 43,623,488 bytes, local symbols stripped with a build-only LLVM loader setting. | Packaging issue `bd-q2o1e` remains open; two build-script warnings remain. The app has not been run. |
+| Daily comparison | Approved fixture, committed runner/validator, synthetic checks only. | `bd-oz1sb` isolation proof blocks real clients; `bd-99sqz` has no live equivalence or timing evidence. |
+
+Evidence paths and exact artifact hashes are in the fork README and the two OpenSpec
+changes linked below. Later documentation commits do not change the validated runtime source.
+
+### Ordered execution
+
+1. **Finish operational closeout.** All 13 child worktrees' source and diagnostics are
+   preserved with verified manifests under
+   `/Users/nathanielheitsch/orca/archives/pi_agent_rust/cleanup-20261214T153927Z/`.
+   The stale dispatch was stopped and retained worker sessions released; the run has no
+   active workers. Physical directory removal still requires exact-command confirmation.
+   Three worktrees contain private `target/` directories, including a 52 GiB legacy cache;
+   those caches were excluded from archives and remain untouched pending separate review.
+   Preserve Main's working files, anomalous staging index, shared target, and evidence.
+   Back up and reconcile that index separately before returning to ordinary staging.
+2. **Prove isolation (`bd-oz1sb`).** Select an explicitly approved, supported isolated
+   macOS environment. Do not keep guessing sandbox grants or launch either real client
+   without proof. Verify allowed fixture access and denied outside-file/other-port access
+   with synthetic positive and negative canaries and an allowlisted environment.
+3. **Qualify untimed replay (`bd-99sqz`).** Explicitly select the approved installed
+   TypeScript Pi 1.8.0 payload with usual plugins, not the current 1.10.0 launcher.
+   Compare it with the source-matched default-feature Rust release artifact in disposable
+   profiles/workspaces. Use actual advertised schemas and returned anchors for both edits;
+   prove exact final bytes and matching calls/results after resume before any timing.
+4. **Measure and independently review.** Run both clients in the same paired invocation
+   on the same quiet approved host. Retain time-to-editable-prompt, five-second idle RSS,
+   sampled aggregate peak RSS, and launch/resume CPU with honest descendant-accounting
+   limits. Publish wins, losses, and unknowns—not an inferred overall speedup.
+5. **Then choose the next native lever.** Specify bounded decoded-archive memoization
+   (`bd-wiw80`) against immutable entry identity, invalidation, corruption detection,
+   privacy, and memory limits before coding. Re-run the authoritative local gate after
+   substantive changes. Keep isolated microbench maintenance distinct from a TypeScript win.
+6. **Owner beta/distribution decision.** Address the pinned-tool packaging defect without
+   unilateral shared-toolchain edits. Homebrew distribution is maintained outside this
+   repository; no installer, release pipeline, tags, signing, or publication is authorized.
+
+## Historical integration status — 2026-12-12
+
+> The following candidate states and failures are retained history, superseded by the
+> current checkpoint above. They do not reopen already accepted executable or anchor work.
 
 Scope is in [the fork README](README.md#fork-scope-of-record); acceptance is in
 [plugin-free runtime](../../openspec/changes/plugin-free-runtime/) and
@@ -45,11 +91,22 @@ retake passed all 210 CLI E2E cases, including trusted ACP startup/session creat
 three tmux cases (`/tmp/pi-acp-tui-diagnostic.PxN7p7/native-cli.log`). No new full pass is
 claimed. The next targeted run (`/tmp/pi-cutover-blocker-retest.vLb0qB/`) passed 87 CLI unit,
 three resolver, five FTUI dispatcher, CLI conformance, and failover tests. Its feature-enabled
-native MCP test failed because the provider URL duplicated `/v1`; correction is assigned.
+native MCP test first failed on a duplicated `/v1` provider URL. After that correction, only
+the trusted context wrapper was advertised, not the fixture tools; `bd-s9d4g` tracks the
+unresolved catalog blocker. The next retake preserves stderr and both provider bodies and
+still requires the exact native tools, schema, and successful real echo result.
 The first clean hashline control (`/tmp/pi-hashline-clean-control.qgiCgH/`) was interrupted.
 The retry (`/tmp/pi-hashline-control-retry.bOpg49/`) exited 1: its test lane could not compile
 `pi_debug` because the linked CLI type lacked fields present in the committed control source.
-This inconsistency is under investigation and supplies no runtime baseline verdict.
+The verbose repeat (`/tmp/pi-baseline-extern-probe.Yhkck1/`) recorded the exact cached
+candidate library linked into the clean control. Advancing only the control source mtime
+(checksum unchanged, no cache deletion) forces a local-crate rebuild. The unchanged full gate
+is running at `/tmp/pi-hashline-rebuilt-control.XzxDLq/`; no runtime baseline verdict yet.
+The native in-process RPC folding suite passed 134 tests (`/tmp/pi-native-fold-rpc-proof.cfHyrN/`).
+An executable-level fold/reopen/unfold control is being prepared; ACP has no fold API and is
+not being expanded for parity. Fixture-only Git signing isolation also passed maintained
+semantic graph (49) and readiness (84) tests (`/tmp/pi-fixture-signing-proof.03B5R8/`), not a full
+gate under load; `bd-b4f3z` remains open.
 The runner and validator are together in the `paired-replay-adapter` worktree. Their synthetic
 interop check accepts both producer outputs structurally and rejects them in captured-evidence
 mode (`/tmp/pi-synthetic-interop-proof.JPuUJb/`). Neither real benchmark client has run.
@@ -65,7 +122,7 @@ Integrate only reviewed patches, one Cargo validation at a time. After a patch p
 release settled Orca agents, and remove clean worktrees without forcing. Keep active and
 unmerged worktrees until their contents are integrated or explicitly archived.
 
-### Browser-fix handoff only — `bd-l4mjt` (2026-12-04; not the fork roadmap)
+### Historical browser-fix handoff — `bd-l4mjt` (2026-12-04; not current staging status)
 
 A completed, byte-count-verified empty browser download currently fails publication.
 A proposed fix is **staged but not committed** on `main` in
@@ -118,36 +175,38 @@ and other agents' changes untouched.
    extension discovery in `src/resources.rs`/`src/package_manager.rs`, and the marketplace
    subcommands in `src/cli.rs` (bd-t0nur, open). `src/mcp*`, skill/prompt/theme roots, and
    `src/eval` are explicitly **not** part of this lane.
-6. **Decide embedded jq/SQLite reads** (see below) before touching `tools_conformance` again.
+6. **Retire embedded jq/SQLite reads** per owner decision bd-9hsvm; preserve their sources and
+   fixtures as historical records. Completion still requires the main-checkout gate and landing.
 7. **Record accepted losses** one line each, so "not implemented" is a decision rather than an
    unnoticed gap (bd-irs7t, open).
 
-### Embedded jq/SQLite reads — owner decision, three options
+### Embedded jq/SQLite reads — owner-approved retirement, landing pending
 
 Lineage: authored upstream by another author (`8d385764c` bounded native jq queries, `184b01548`
-SQLite snapshots), no feature bead, no user-facing docs, unrelated to hashline-edit/fold/ast-grep/
-MCP/subagents. It self-execs `pi --internal-json-query`/`--internal-sqlite-query`
-(`src/tools.rs:45-57`, `src/tools/structured_json.rs:181-182`) and applies `RLIMIT_AS` inside the
-already-large worker (`src/tools/structured_json.rs:459-497`), which fails closed on Darwin 27.
+SQLite snapshots), unrelated to hashline-edit/fold/ast-grep/MCP/subagents. The owner approved
+retirement, not a weaker sandbox or a new launcher. The integrated source removes query
+execution, automatic SQLite query rendering, and the hidden internal JSON/SQLite worker
+dispatch. Explicit former query/selector inputs are rejected rather than silently returning
+a successful ordinary read.
 
-- **(a) Retire the capability (recommended).** Remove the query paths, the self-exec worker, its
-  limits, and its dedicated tests together. `jaq-*` stays only if something else uses it; `fsqlite`
-  stays because session SQLite uses it (`src/session_sqlite.rs`, `src/error_hints.rs`). Plain reads
-  remain intact. Do not chase `tools_conformance` worker failures afterwards.
-- **(b) Keep it, execute in-process** against the existing `MAX_INPUT_BYTES`/`MAX_*` caps and
-  remove the self-exec + `set_worker_limits` surface. This trades the hard address-space ceiling
-  for input/output caps — a real weakening of the isolation guarantee, so it needs measurement
-  before adoption, not after.
-- **(c) Keep it with a pre-exec launcher.** Requires a second shipped binary plus an external
-  Homebrew formula change. Withdrawn as machinery for an unrequested feature.
+`src/tools/structured_json.rs`, `src/tools/structured_sqlite.rs`, and their old query-engine
+fixtures remain on disk as historical material; no file deletion was authorized. The modules
+are no longer declared or dispatched. Direct `jaq-*` dependencies and orphan-only lock entries
+are removed. `fsqlite` remains for SQLite sessions and other native consumers; the reviewed
+0.6.0 candidate pin is preserved, with resource/build-size impact still unmeasured.
 
-**Never** relax `set_worker_limits` or its fail-closed behavior to make tests pass while the
-capability remains executable.
+Plain files, JSON/JSONL as text, hash-anchored reads/edits and SSH reads remain supported.
+This is a source integration checkpoint, not a merged retirement, a full-gate pass or a
+performance result. The former query-platform issues remain open until cited landing evidence.
+
+**Do not** relax the former `RLIMIT_AS` guard or build a replacement launcher to resurrect
+this retired capability.
 
 ### Deferred from this plan (no work order)
 
-`bd-50f9n` (worker discovery) is fixed and landed; `bd-ryy6r` (macOS `RLIMIT_AS`) is blocked on the
-jq/SQLite decision above and must not be worked independently. `bd-p52gx` (`e2e_cli` harness leaks
+The prior checkpoint recorded `bd-50f9n` (worker discovery) as fixed and landed. Query-platform
+follow-ups, including `bd-ryy6r` (macOS `RLIMIT_AS`), now belong to the approved retirement and
+must not drive independent query-worker fixes. `bd-p52gx` (`e2e_cli` harness leaks
 inherited `PI_*`) and `bd-c1d37` (VCR mismatch diagnostics cannot show an asymmetric-redaction
 diff) stay open as real, scoped defects.
 
