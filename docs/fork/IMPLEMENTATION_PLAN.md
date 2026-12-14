@@ -39,9 +39,27 @@ Orca; independent Git and Orca inventories show Main only. Branch, evidence, sha
 cache, release artifact, and Main's five pre-existing working changes were preserved.
 No new runtime code, live replay, isolation, or performance acceptance is claimed.
 
-Isolation still needs an approved local macOS environment; VM preparation approval
-is pending. Fold memoization remains specification-only: complete mutable-entry
-identity and enforceable decoded-allocation accounting need decisions before coding.
+The owner prefers a native macOS sandbox; a VM is **not** a prerequisite. One
+unchanged-policy `/usr/bin/true` diagnostic on 2026-12-14 again returned SIGABRT
+before child entry was demonstrated. Immediate PID/time-scoped diagnostics were
+empty; no cause or isolation success is established. Do not guess broader grants.
+
+Expanded auth review confirmed incomplete fixture request draining, unobserved
+server-thread outcomes, unbounded accept, and disabled test HTTP deadlines; none
+is proven to cause the full-suite stall. Next useful work is bounded, test-specific
+stage/worker observability, retaining both oversized-body and privacy assertions.
+No runtime fix, test weakening, or full-gate retry was authorized by that review.
+
+The completed source audit (`bd-ll9he`) found `fuzz/` is about 300 KiB and feeds
+maintained regression tests. `legacy_pi_mono_code/` is about 11 MiB and its
+`models.generated.ts` is a live `build.rs` input. Neither folder is removable
+wholesale as-is; the legacy snapshot is not the installed TypeScript 1.8.0 payload.
+No source directory was deleted. Reports and raw evidence:
+`/Users/nathanielheitsch/orca/archives/pi_agent_rust/native-sandbox-reviews-20261214T190000Z/`.
+
+All review workers are released; this follow-up created no child checkouts.
+Fold memoization remains specification-only: complete mutable-entry identity
+and enforceable decoded-allocation accounting need decisions before coding.
 
 ### Ordered execution
 
