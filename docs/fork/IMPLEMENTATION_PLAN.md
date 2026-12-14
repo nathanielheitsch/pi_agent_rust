@@ -15,10 +15,33 @@
 | Native executable boundary and fresh anchors | Landed `7ce2a6b69`; seven-lane local gate passed, 45,282 tests passed, zero failed. Separate trusted native MCP probe passed 1/1. `bd-t0nur`, `bd-t2xdz`, and `bd-s9d4g` are closed. | No more plugin-host compatibility work or duplicate imports from old worktrees. |
 | Native lossless folds | v4 implementation and functional follow-ups passed the same full gate. | Keep `bd-wbg2d` open for `bd-wiw80`; functional acceptance is not archive-memoization or performance completion. |
 | Compiled artifact | Same-source default-feature release rebuild: arm64, 43,623,488 bytes, local symbols stripped with a build-only LLVM loader setting. | Packaging issue `bd-q2o1e` remains open; two build-script warnings remain. The app has not been run. |
-| Daily comparison | Approved fixture, committed runner/validator, synthetic checks only. | `bd-oz1sb` isolation proof blocks real clients; `bd-99sqz` has no live equivalence or timing evidence. |
+| Daily comparison | Approved fixture, committed runner/validator, synthetic checks only. | `bd-oz1sb` isolation proof blocks real clients; `bd-99sqz` has no live equivalence or timing evidence. An unmerged schema correction is held on `bd-h5dcd` full-gate completion. |
 
 Evidence paths and exact artifact hashes are in the fork README and the two OpenSpec
 changes linked below. Later documentation commits do not change the validated runtime source.
+
+### Successor review hold — 2026-12-14
+
+Run `run_0f8bfc59fdea` found and corrected a replay schema admission defect in an
+isolated draft. Exact-hash independent review and synthetic diagnostics passed,
+but the authoritative gate was cancelled/incomplete (exit 143) after the unit test
+`auth::tests::test_self_contained_refresh_rejects_oversized_response` stopped progressing.
+A separately bounded same-binary diagnostic passed 1/1; that is not full-suite
+acceptance or cause attribution. `bd-h5dcd` records the hold and blocks `bd-99sqz`.
+Do not weaken the test or blindly retry the full gate.
+
+The draft is **not on Main**: local archival commit `ac66f9c7a36655926cac7d69adb21a4e47153ed9`
+on `nathanielheitsch/replay-schema-bound`, also retained as a bundle, full source,
+patch, and hash-verified evidence under
+`/Users/nathanielheitsch/orca/archives/pi_agent_rust/successor-20261214T180600Z/`.
+All successor workers are released and its one finished child was removed through
+Orca; independent Git and Orca inventories show Main only. Branch, evidence, shared
+cache, release artifact, and Main's five pre-existing working changes were preserved.
+No new runtime code, live replay, isolation, or performance acceptance is claimed.
+
+Isolation still needs an approved local macOS environment; VM preparation approval
+is pending. Fold memoization remains specification-only: complete mutable-entry
+identity and enforceable decoded-allocation accounting need decisions before coding.
 
 ### Ordered execution
 
