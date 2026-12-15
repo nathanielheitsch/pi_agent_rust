@@ -53,12 +53,28 @@ working directory and five-key child environment still returned SIGABRT (-6;
 supervised status 134), with empty streams and no timeout or signals sent.
 Process groups drained and the shared lease was released. A same-shape exact-PID/
 time log query returned only its header. Terminal lineage is not proof of the OS
-responsible-audit/security context; neither root cause nor child entry is established.
+responsible-audit/security context; neither root cause nor normal child main entry
+is established.
 Independent raw-evidence review confirms this failed launch, not isolation or
 performance acceptance. No further probe, grants change or real-client launch is
 authorized by that one approval. The finished probe window was closed safely;
 all workers are released and no child worktree was created. Evidence and review:
 `/Users/nathanielheitsch/orca/archives/pi_agent_rust/native-terminal-probe-20261215T011148Z/`.
+
+Read-only investigation subsequently recovered the exact-PID two-object crash
+report and matched its arm64e dyld UUID to the installed image. Bounded static
+disassembly shows `open("/", 0x20100000)` taking the failure path immediately
+before the libignition halt. Independent review confirms the installed SDK flags
+are `O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY`, **not** `O_SEARCH`. Actual errno,
+the controlling SBPL operation, the minimum permission and underlying cause
+remain unknown; termination reason code 2 is not evidence of errno 2. The visible
+shared-cache path is already lexically covered by `/System` grants. A further
+authorized exact-PID/time kernel/sandboxd/subsystem log query exited 0 with no
+qualifying records; that does not rule out a denial. No new launch or grant was
+made, and literal-root data access is not an accepted fix. `bd-oz1sb` remains open
+pending an explicit environment/diagnostic decision and full confinement canaries.
+All investigation workers are released; Git and Orca show Main only. Evidence:
+`/Users/nathanielheitsch/orca/archives/pi_agent_rust/sandbox-investigation-20261215T013921Z/REPORT.md`.
 
 Expanded auth review confirmed incomplete fixture request draining, unobserved
 server-thread outcomes, unbounded accept, and disabled test HTTP deadlines; none
