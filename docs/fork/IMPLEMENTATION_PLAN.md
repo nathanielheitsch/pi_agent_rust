@@ -76,6 +76,22 @@ pending an explicit environment/diagnostic decision and full confinement canarie
 All investigation workers are released; Git and Orca show Main only. Evidence:
 `/Users/nathanielheitsch/orca/archives/pi_agent_rust/sandbox-investigation-20261215T013921Z/REPORT.md`.
 
+The owner then authorized one literal-root data-read diagnostic contrast. At
+2026-12-15 03:47:35–37 UTC, the unchanged baseline `/usr/bin/true` returned native
+-6/SIGABRT (separate wrapper status 134); the candidate returned native 0. Candidate
+policy `22a75f14…` differs only by `(allow file-read-data (literal "/"))`; the
+profile pathname differs, while helper, CWD, five-key environment and other argv
+match. Both groups/captures drained without timeout, signals or errors; the sole
+canonical lease was held through drain and released. Independent raw-outcome
+review approved this exact factual record, not confinement, causality or a win.
+An earlier controller KeyError stopped before every marker or submission; it
+was preserved and schema-repaired/reviewed before the one actual launch request.
+No started attempt was retried. The owned window was closed and the pre-existing
+window preserved. No benchmark client or further probe ran. `bd-oz1sb` stays open
+for reviewed positive/negative file, port and environment canaries; the finite
+next proposal requires separate authorization. Raw evidence and reviews:
+`/Users/nathanielheitsch/orca/archives/pi_agent_rust/root-read-contrast-20261215T022349Z/REPORT.md`.
+
 Expanded auth review confirmed incomplete fixture request draining, unobserved
 server-thread outcomes, unbounded accept, and disabled test HTTP deadlines; none
 was proven to cause the full-suite stall. A separately reviewed test-only trace
