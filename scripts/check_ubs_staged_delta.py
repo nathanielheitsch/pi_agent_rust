@@ -37,6 +37,19 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+PARTIAL_SUMMARY_RE = re.compile(r"^\s*Partial:\s*(?:\[[A-Z][A-Z0-9_]*\]\s*)?.*$", re.I)
+INCOMPLETE_STATUS_RE = re.compile(
+    r"^\s*(?:Status|Scan status|Result)\s*:\s*"
+    r"(?:partial|incomplete|error|failed|no[- ]supported[- ]languages|no[- ]scan)\b",
+    re.I,
+)
+INCOMPLETE_SUMMARY_RE = re.compile(
+    r"^\s*(?:SCAN INCOMPLETE|Environment Error\b|Fatal(?: error)?\b|"
+    r"ANALYZER_ERROR\b|No supported languages\b|Nothing was scanned\b)",
+    re.I,
+)
+
 
 @dataclass(frozen=True)
 class Finding:
@@ -682,6 +695,19 @@ def parse_ubs_output(root: Path, output: str) -> tuple[list[Finding], dict[str, 
     return findings, totals
 
 
+def incomplete_scan_reason(output: str, returncode: int) -> str | None:
+    """Reject UBS outcomes that do not prove a completed requested scan."""
+    if returncode not in (0, 1):
+        return f"unexpected/incomplete UBS exit status {returncode}"
+    for raw_line in output.splitlines():
+        line = ANSI_ESCAPE_RE.sub("", raw_line)
+        if PARTIAL_SUMMARY_RE.match(line):
+            return "UBS reported a partial scan"
+        if INCOMPLETE_STATUS_RE.match(line) or INCOMPLETE_SUMMARY_RE.match(line):
+            return f"UBS reported an incomplete scan state: {line.strip()}"
+    return None
+
+
 def print_runtime_noise_baseline_note(root: Path, staged_files: list[str]) -> None:
     noisy_files = sorted(set(staged_files).intersection(EXT_RUNTIME_NOISY_FILES))
     if not noisy_files:
@@ -953,6 +979,137 @@ def run_precommit_hook_self_test() -> int:
     return 0
 
 
+def process_ubs_result(
+    root: Path,
+    files: list[str],
+    changed: set[tuple[str, int]],
+    proc: subprocess.CompletedProcess[str],
+    args: argparse.Namespace,
+) -> int:
+    """Apply staged-delta policy only after confirming scan completeness."""
+    incomplete = incomplete_scan_reason(proc.stdout, proc.returncode)
+    if incomplete is not None:
+        print(f"UBS staged delta rejected: {incomplete}.", file=sys.stderr)
+        print(proc.stdout[-4000:], file=sys.stderr)
+        return proc.returncode if proc.returncode > 0 else 1
+
+    findings, totals = parse_ubs_output(root, proc.stdout)
+    if proc.returncode != 0 and not findings and not totals:
+        print(f"UBS command failed with exit {proc.returncode}.", file=sys.stderr)
+        print(proc.stdout[-4000:], file=sys.stderr)
+        return proc.returncode
+    changed_findings = [
+        finding for finding in findings if (finding.path, finding.line) in changed
+    ]
+    fail_severities = {"critical", "warning"}
+    if args.fail_on_info:
+        fail_severities.add("info")
+    failures = [finding for finding in changed_findings if finding.severity in fail_severities]
+    failures, waived = apply_verified_waivers(root, failures)
+    waived_findings = {finding for finding, _ in waived}
+    changed_findings = [
+        finding for finding in changed_findings if finding not in waived_findings
+    ]
+
+    print(
+        "UBS staged delta: "
+        f"{len(files)} staged Rust file(s), "
+        f"{len(changed)} changed line(s), "
+        f"{len(findings)} parsed UBS location(s), "
+        f"{len(changed_findings)} finding location(s) on changed lines."
+    )
+    if totals:
+        print(
+            "UBS staged totals: "
+            f"critical={totals.get('critical', 0)} "
+            f"warning={totals.get('warning', 0)} "
+            f"info={totals.get('info', 0)}"
+        )
+
+    if waived:
+        print("UBS staged delta auto-waived verified false positives (bd-gel2u):")
+        for finding, reason in waived:
+            print(f" - {finding.severity}: {finding.path}:{finding.line} - {reason}")
+
+    if failures:
+        print("UBS staged delta failed on changed-line findings:", file=sys.stderr)
+        for finding in failures:
+            detail = f" - {finding.severity}: {finding.path}:{finding.line}"
+            if finding.message:
+                detail += f" - {finding.message}"
+            print(detail, file=sys.stderr)
+        if args.print_ubs_output:
+            print(proc.stdout)
+        return 1
+
+    if changed_findings:
+        print("UBS staged delta info-only findings on changed lines:")
+        for finding in changed_findings:
+            detail = f" - {finding.severity}: {finding.path}:{finding.line}"
+            if finding.message:
+                detail += f" - {finding.message}"
+            print(detail)
+
+    if proc.returncode != 0:
+        print(
+            "UBS command returned nonzero for whole-file findings; "
+            "continuing because no warning/critical finding lands on a staged changed line."
+        )
+
+    print_runtime_noise_baseline_note(root, files)
+    print("UBS staged delta passed: no warning/critical findings on staged changed lines.")
+    if args.print_ubs_output:
+        print(proc.stdout)
+    return 0
+
+
+def run_scan_result_self_test() -> None:
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+    from unittest.mock import patch
+
+    root = Path("/repo")
+    args = argparse.Namespace(fail_on_info=False, print_ubs_output=False)
+    changed = {("src/auth.rs", 10)}
+    partial_with_totals = (
+        "⚠ Warning (1 found)\n  /repo/src/auth.rs:2\nCritical: 1\n"
+        "Warning: 1\nInfo: 0\nPartial: [ANALYZER_ERROR] analysis incomplete\n"
+    )
+    cases = [
+        ("partial totals and baseline finding", partial_with_totals, 2, 2),
+        ("partial despite exit zero", partial_with_totals, 0, 1),
+        ("no-scan exit three", "No supported languages detected\n", 3, 3),
+        ("unexpected positive exit", "Critical: 0\n", 5, 5),
+        ("negative signal exit", "Critical: 0\n", -9, 1),
+        ("status summary despite exit zero", "Status: partial\nCritical: 0\n", 0, 1),
+        ("fatal/no-scan summary", "No supported languages detected\nCritical: 0\n", 0, 1),
+        ("complete clean", "Critical: 0\nWarning: 0\nInfo: 0\n", 0, 0),
+        (
+            "complete finding-only exit one, baseline only",
+            "⚠ Warning (1 found)\n  /repo/src/auth.rs:2\nCritical: 0\nWarning: 1\nInfo: 0\n",
+            1,
+            0,
+        ),
+        (
+            "changed-line warning rejected",
+            "⚠ Warning (1 found)\n  /repo/src/auth.rs:10\nCritical: 0\nWarning: 1\nInfo: 0\n",
+            1,
+            1,
+        ),
+    ]
+    for label, output, returncode, expected in cases:
+        proc = subprocess.CompletedProcess(["ubs"], returncode, output, "")
+        with patch(
+            __name__ + ".apply_verified_waivers",
+            side_effect=lambda _root, failures: (failures, []),
+        ), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            actual = process_ubs_result(root, ["src/auth.rs"], changed, proc, args)
+        assert actual == expected, f"{label}: expected {expected}, got {actual}"
+    quoted = 'source fixture: "Partial: [ANALYZER_ERROR] quoted text"\n'
+    assert incomplete_scan_reason(quoted, 0) is None, "quoted fixture text is not a summary"
+    print("SCAN RESULT SELF-TEST PASS")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run UBS on staged Rust files and fail on changed-line warnings/critical findings.",
@@ -988,6 +1145,7 @@ def main() -> int:
     if args.self_test:
         run_waiver_self_test()
         run_parse_self_test()
+        run_scan_result_self_test()
         return run_precommit_hook_self_test()
 
     if args.check_pre_commit_hook:
@@ -1025,78 +1183,7 @@ def main() -> int:
         errors="replace",
         env=env,
     )
-    findings, totals = parse_ubs_output(root, proc.stdout)
-
-    changed_findings = [
-        finding
-        for finding in findings
-        if (finding.path, finding.line) in changed
-    ]
-    fail_severities = {"critical", "warning"}
-    if args.fail_on_info:
-        fail_severities.add("info")
-    failures = [finding for finding in changed_findings if finding.severity in fail_severities]
-    failures, waived = apply_verified_waivers(root, failures)
-    waived_findings = {finding for finding, _ in waived}
-    changed_findings = [
-        finding for finding in changed_findings if finding not in waived_findings
-    ]
-
-    print(
-        "UBS staged delta: "
-        f"{len(files)} staged Rust file(s), "
-        f"{len(changed)} changed line(s), "
-        f"{len(findings)} parsed UBS location(s), "
-        f"{len(changed_findings)} finding location(s) on changed lines."
-    )
-    if totals:
-        print(
-            "UBS staged totals: "
-            f"critical={totals.get('critical', 0)} "
-            f"warning={totals.get('warning', 0)} "
-            f"info={totals.get('info', 0)}"
-        )
-
-    if proc.returncode != 0 and not findings and not totals:
-        print(f"UBS command failed with exit {proc.returncode}.", file=sys.stderr)
-        print(proc.stdout[-4000:], file=sys.stderr)
-        return proc.returncode
-
-    if waived:
-        print("UBS staged delta auto-waived verified false positives (bd-gel2u):")
-        for finding, reason in waived:
-            print(f" - {finding.severity}: {finding.path}:{finding.line} - {reason}")
-
-    if failures:
-        print("UBS staged delta failed on changed-line findings:", file=sys.stderr)
-        for finding in failures:
-            detail = f" - {finding.severity}: {finding.path}:{finding.line}"
-            if finding.message:
-                detail += f" - {finding.message}"
-            print(detail, file=sys.stderr)
-        if args.print_ubs_output:
-            print(proc.stdout)
-        return 1
-
-    if changed_findings:
-        print("UBS staged delta info-only findings on changed lines:")
-        for finding in changed_findings:
-            detail = f" - {finding.severity}: {finding.path}:{finding.line}"
-            if finding.message:
-                detail += f" - {finding.message}"
-            print(detail)
-
-    if proc.returncode != 0:
-        print(
-            "UBS command returned nonzero for whole-file findings; "
-            "continuing because no warning/critical finding lands on a staged changed line."
-        )
-
-    print_runtime_noise_baseline_note(root, files)
-    print("UBS staged delta passed: no warning/critical findings on staged changed lines.")
-    if args.print_ubs_output:
-        print(proc.stdout)
-    return 0
+    return process_ubs_result(root, files, changed, proc, args)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # IMPLEMENTATION PLAN — current native milestone, then historical notes
 
-> **Scope reset (2026-11-28; updated 2026-12-14).** The owner's direction of record is in
+> **Scope reset (2026-11-28; updated 2026-12-15).** The owner's direction of record is in
 > `docs/fork/README.md`: a compiled Rust Pi that is measurably faster and lighter than
 > the owner's TypeScript setup on equivalent daily workflows, with selected behaviors
 > implemented natively and no generic third-party Pi plugin host in the executable.
@@ -8,7 +8,7 @@
 > The port-all-15 material below is historical reconnaissance, not a work order.
 > Every completion claim requires its named source and evidence; a build is not a speedup.
 
-## Current checkpoint and next steps — 2026-12-14
+## Current checkpoint and next steps — 2026-12-15
 
 | Lane | Accepted evidence | Remaining work |
 | --- | --- | --- |
@@ -41,14 +41,16 @@ No new runtime code, live replay, isolation, or performance acceptance is claime
 
 The owner prefers a native macOS sandbox; a VM is **not** a prerequisite. One
 unchanged-policy `/usr/bin/true` diagnostic on 2026-12-14 again returned SIGABRT
-before child entry was demonstrated. Immediate PID/time-scoped diagnostics were
-empty; no cause or isolation success is established. Do not guess broader grants.
+before child entry was demonstrated. Immediate and delayed PID/time-scoped
+info/debug log queries exposed no attributable record; no cause or isolation
+success is established. No supported profile reporting modifier was found.
+Do not guess broader grants or widen diagnostics without authorization.
 
 Expanded auth review confirmed incomplete fixture request draining, unobserved
 server-thread outcomes, unbounded accept, and disabled test HTTP deadlines; none
-is proven to cause the full-suite stall. Next useful work is bounded, test-specific
-stage/worker observability, retaining both oversized-body and privacy assertions.
-No runtime fix, test weakening, or full-gate retry was authorized by that review.
+was proven to cause the full-suite stall. A separately reviewed test-only trace
+then compiled successfully and passed one bounded named calibration. Its exact
+source/artifact and raw results are retained below; this is not full-gate acceptance.
 
 The completed source audit (`bd-ll9he`) found `fuzz/` is about 300 KiB and feeds
 maintained regression tests. `legacy_pi_mono_code/` is about 11 MiB and its
@@ -57,9 +59,61 @@ wholesale as-is; the legacy snapshot is not the installed TypeScript 1.8.0 paylo
 No source directory was deleted. Reports and raw evidence:
 `/Users/nathanielheitsch/orca/archives/pi_agent_rust/native-sandbox-reviews-20261214T190000Z/`.
 
-All review workers are released; this follow-up created no child checkouts.
-Fold memoization remains specification-only: complete mutable-entry identity
-and enforceable decoded-allocation accounting need decisions before coding.
+Those review workers are released. Fold memoization remains specification-only:
+complete mutable-entry identity and enforceable decoded-allocation accounting
+need decisions before coding.
+
+### Auth calibration and bounded correction — 2026-12-14
+
+The trace consumed **132 header bytes but none of the 93-byte request body**
+(225 bytes total), then observed response flush, HTTP 200, a generic body-read
+error and fixture completion. Independent source/trace review also found that
+the old invalid-JSON oversized payload and generic error assertion admit unrelated
+read/parse failures. `bd-a2kvg` tracks a bounded fixture/size-oracle correction and
+blocks `bd-h5dcd`; neither finding proves the historical stall's cause.
+
+The diagnostic checkout is fully preserved under
+`/Users/nathanielheitsch/orca/archives/pi_agent_rust/auth-trace-20261214T211354Z/`:
+30,601 source entries, patch, staged metadata and raw evidence. All its sessions
+were released and normal Orca removal succeeded; independent Git and Orca
+inventories confirm its absence. No force, branch/cache deletion or Main source
+integration occurred. A staged UBS scan stopped with exit 2 on an incomplete
+`open_redirect` analyzer; no partial-scan bypass or archival commit was used.
+
+The bounded Auth/HTTP correction passed all seven authoritative local-gate lanes
+on base `7a51d8cb727eca481d61d3299582876c74513ce9`, frozen patch
+`533bf18a7ff5584c2cb93d84df39eea65f2970114df29a46678dcfe87d9b44ad`.
+The 3,116-second retake had no timeout or TERM, stable source and drained process
+groups; all five Auth and four HTTP cases passed in the maintained all-target log.
+The earlier red gate remains recorded: its eight new Auth Clippy findings were
+corrected without suppressions. Independent raw-evidence review approved the retake.
+
+**Rust remains unmerged.** Real UBS scans of the baseline and diagnostic candidate
+exit 2 with incomplete analysis; `bd-t5r9y` tracks the maintainer-update hold.
+One read-only tracer localized the installed parser failure to baseline
+`auth.rs:1799`, a `match` inside a chained `if let`.
+The mistaken if-body-opening explanation is source-grounded inference; the minimal
+maintainer repro is explicitly unexecuted. No shared-tool repair or partial-scan
+bypass occurred, and the historical full-suite stall cause remains unknown.
+
+The independent Python guard fix (`bd-sx117`) rejects incomplete scans before
+findings filtering or waivers; it does not repair UBS. Its exact checker hash is
+`c1d4c271b49f62b2711eabfdeaac5719e0d51a61f6a19992afb8d921b7abd0ae`.
+Main component self-tests and eleven synthetic old/new main-entry controls passed:
+seven newly rejected incomplete/fatal outcomes, zero new admissions; completed
+scan behavior is preserved. Fatal summaries with parseable totals at exit 0/1
+are now explicitly tested before waiver filtering. These are synthetic controls,
+not real scanner passes or a full-gate claim about Main's mixed working tree.
+
+The full unmerged checkout, source/patch/index snapshots, green and red gate logs,
+control results and independent reviews are preserved under
+`/Users/nathanielheitsch/orca/archives/pi_agent_rust/auth-fixture-gated-20261215T002612Z/`.
+All 35,028 source entries (283,202,072 regular-file bytes) were reverified after a
+non-overwriting same-filesystem move. Normal Orca removal succeeded; both Git and
+Orca now show Main only for this repository, with zero active workers. The branch,
+shared target/release artifact, test evidence and five unrelated Main edits remain.
+`CLEANUP_COMPLETE.md` and its receipts record authorization, commands and inventory.
+The replay-schema draft stays archived and the accepted runtime remains unchanged.
 
 ### Ordered execution
 
