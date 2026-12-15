@@ -46,6 +46,20 @@ info/debug log queries exposed no attributable record; no cause or isolation
 success is established. No supported profile reporting modifier was found.
 Do not guess broader grants or widen diagnostics without authorization.
 
+The owner approved one unchanged synthetic probe from native Terminal. On
+2026-12-15 at 01:20:41 UTC, the helper's observed ancestry was Python → login →
+Terminal → launchd, with no Orca ancestor in that chain. The same policy, argv,
+working directory and five-key child environment still returned SIGABRT (-6;
+supervised status 134), with empty streams and no timeout or signals sent.
+Process groups drained and the shared lease was released. A same-shape exact-PID/
+time log query returned only its header. Terminal lineage is not proof of the OS
+responsible-audit/security context; neither root cause nor child entry is established.
+Independent raw-evidence review confirms this failed launch, not isolation or
+performance acceptance. No further probe, grants change or real-client launch is
+authorized by that one approval. The finished probe window was closed safely;
+all workers are released and no child worktree was created. Evidence and review:
+`/Users/nathanielheitsch/orca/archives/pi_agent_rust/native-terminal-probe-20261215T011148Z/`.
+
 Expanded auth review confirmed incomplete fixture request draining, unobserved
 server-thread outcomes, unbounded accept, and disabled test HTTP deadlines; none
 was proven to cause the full-suite stall. A separately reviewed test-only trace
