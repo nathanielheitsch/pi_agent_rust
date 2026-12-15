@@ -15,7 +15,7 @@
 | Native executable boundary and fresh anchors | Landed `7ce2a6b69`; seven-lane local gate passed, 45,282 tests passed, zero failed. Separate trusted native MCP probe passed 1/1. `bd-t0nur`, `bd-t2xdz`, and `bd-s9d4g` are closed. | No more plugin-host compatibility work or duplicate imports from old worktrees. |
 | Native lossless folds | v4 implementation and functional follow-ups passed the same full gate. | Keep `bd-wbg2d` open for `bd-wiw80`; functional acceptance is not archive-memoization or performance completion. |
 | Compiled artifact | Same-source default-feature release rebuild: arm64, 43,623,488 bytes, local symbols stripped with a build-only LLVM loader setting. | Packaging issue `bd-q2o1e` remains open; two build-script warnings remain. The app has not been run. |
-| Daily comparison | Approved fixture, committed runner/validator, synthetic checks only. | `bd-oz1sb` isolation proof blocks real clients; `bd-99sqz` has no live equivalence or timing evidence. An unmerged schema correction is held on `bd-h5dcd` full-gate completion. |
+| Daily comparison | Approved fixture, committed runner/validator, synthetic checks only. The finite confinement attempt stopped at its first Python-launcher startup failure. | `bd-oz1sb` still blocks real clients; `bd-99sqz` has no live equivalence or timing evidence. Replay-schema and Auth/HTTP Rust corrections remain archived/unmerged. |
 
 Evidence paths and exact artifact hashes are in the fork README and the two OpenSpec
 changes linked below. Later documentation commits do not change the validated runtime source.
@@ -160,6 +160,43 @@ Orca now show Main only for this repository, with zero active workers. The branc
 shared target/release artifact, test evidence and five unrelated Main edits remain.
 `CLEANUP_COMPLETE.md` and its receipts record authorization, commands and inventory.
 The replay-schema draft stays archived and the accepted runtime remains unchanged.
+
+### Finite confinement attempt — 2026-12-15
+
+The owner-authorized package was submitted once at 15:52:44–46 UTC, against
+Main `265e59444caccb8156529cf11355df7c3fae386c`, frozen manifest
+`26a082af91f16345a48c7533b1fce3a8aaa72f5a2df94d8f503f9079133d545d`
+and unchanged candidate policy `22a75f14…`. Only target 01 spawned: native exit 1,
+empty stdout, and `xcode-select` reporting EPERM reading
+`/var/select/developer_dir`. Python emitted no JSON or requested-operation record;
+this is launcher failure, not allowed-read or confinement evidence. Eight targets
+were skipped and no listeners started. Controller exit 0 is reporting only.
+
+Independent raw review confirms **HOLD**. Both streams had separate EOF and
+pipe/sink closure proof, the owned group drained, and the canonical lease exited.
+Source/index identities matched before/after. The owned idle Terminal window was
+closed with identity/history/process guards; all workers are released and both
+Git and Orca show Main only. Fixtures, captures and caches remain preserved.
+
+Evidence and source-matched reviews are retained under
+`/Users/nathanielheitsch/orca/archives/pi_agent_rust/confinement-canaries-20261215T133324Z/`:
+`native-outcome-review/report.md`, `launcher-readonly-diagnosis/report.md`, and
+`capture-fd-acceptance/native-evidence-inventory.json`. The helper's EOF-versus-FD
+closure correction passed 13 mock checks and independent source review; those
+are not full-matrix or native fault-injection proof.
+
+The one-shot authorization is consumed. A direct invocation of the already-pinned
+Xcode Python 3.9 executable, without changing policy or the five-key environment,
+remains untested and requires fresh owner authorization and frozen-source review.
+No retry, runtime substitution, extra grant, real client or timing is authorized.
+`bd-oz1sb` remains open; daily-workflow equivalence and performance remain blocked.
+
+Read-only packaging review also matched both existing `rust-objcopy` SIGABRT
+warnings to `@rpath/libLLVM.dylib` loader failures in build-script diagnostics.
+Whether those warnings were live or replayed from Cargo cache remains unknown.
+`toolchain-packaging-readonly/report.md` in the same archive retains exact log
+hashes and limits. No shared toolchain repair or new build was performed;
+`bd-q2o1e` stays open. Documentation/tracking is not a runtime or speedup claim.
 
 ### Ordered execution
 
