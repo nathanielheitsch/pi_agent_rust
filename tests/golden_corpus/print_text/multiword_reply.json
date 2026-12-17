@@ -45,7 +45,7 @@
                 "content": [{ "type": "text", "text": "What is 2+2? Reply in one sentence." }]
               }
             ],
-            "system": "You are a helpful assistant.\nCurrent date and time: <TIMESTAMP>\nCurrent working directory: <CWD>",
+            "system": "You are a helpful assistant.\n\n<cwd>\n<CWD>\n</cwd>",
             "max_tokens": 64000,
             "stream": true
           }

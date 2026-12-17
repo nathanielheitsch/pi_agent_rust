@@ -42,7 +42,7 @@
             "messages": [
               { "role": "user", "content": [{ "type": "text", "text": "JSON stdin body" }] }
             ],
-            "system": "JSON stdin test.\nCurrent date and time: <TIMESTAMP>\nCurrent working directory: <CWD>",
+            "system": "JSON stdin test.\n\n<cwd>\n<CWD>\n</cwd>",
             "max_tokens": 64000,
             "stream": true
           }

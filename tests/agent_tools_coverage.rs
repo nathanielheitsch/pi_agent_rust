@@ -223,8 +223,6 @@ fn make_agent(provider: Arc<dyn Provider>, cwd: &std::path::Path, max_iters: usi
         keyword_settings: None,
         max_time: None,
         turn_recovery: TurnRecoveryMode::default(),
-        approval_state: None,
-        bash_settings: None,
         secrets: None,
     };
     Agent::new(provider, tools, config)
@@ -1202,8 +1200,6 @@ fn agent_tool_execution_error_wraps_in_output() {
             keyword_settings: None,
             max_time: None,
             turn_recovery: TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
         };
 
@@ -1280,8 +1276,6 @@ fn agent_queue_follow_up_only_at_idle() {
             keyword_settings: None,
             max_time: None,
             turn_recovery: TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
         };
         let mut agent = Agent::new(provider, tools, config);

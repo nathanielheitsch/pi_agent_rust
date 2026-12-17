@@ -45,7 +45,7 @@
                 "content": [{ "type": "text", "text": "Reply with the single word: pong." }]
               }
             ],
-            "system": "You are a test harness model.\nCurrent date and time: <TIMESTAMP>\nCurrent working directory: <CWD>",
+            "system": "You are a test harness model.\n\n<cwd>\n<CWD>\n</cwd>",
             "max_tokens": 64000,
             "stream": true
           }

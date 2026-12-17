@@ -1,5 +1,5 @@
 //! OMP workspace commands on the default stack: `/rules`, `/omfg`,
-//! `/commit`, `/review`, `/handoff`, `/approval`, `/advisor`, `/memory`,
+//! `/commit`, `/review`, `/handoff`, `/advisor`, `/memory`,
 //! `/hub` (alias `/agents`), `/security`, and `/goal`. The work is
 //! shared with the classic stack (`interactive::workspace_reports`); this
 //! module routes them through the driver and renders the result.
@@ -22,7 +22,6 @@ pub enum WorkspaceCommand {
     Commit,
     Review,
     Handoff,
-    Approval,
     Advisor,
     Memory,
     Hub,
@@ -39,7 +38,6 @@ impl WorkspaceCommand {
             "/commit" => Self::Commit,
             "/review" => Self::Review,
             "/handoff" => Self::Handoff,
-            "/approval" => Self::Approval,
             "/advisor" => Self::Advisor,
             "/memory" => Self::Memory,
             "/hub" | "/agents" => Self::Hub,
@@ -96,7 +94,6 @@ pub async fn run(
                 Err(err) => PiMsg::AgentError(format!("handoff: {err}")),
             }
         }
-        WorkspaceCommand::Approval => run_approval(handle, args).await,
         WorkspaceCommand::Goal => {
             // Bind only this invocation's control before native dispatch.
             // Observed receiver loss or abandoned observation seals further
@@ -131,22 +128,6 @@ pub(super) async fn run_review(
         Err(error) => PiMsg::AgentError(format!("Review failed: {error}")),
     };
     let _ = agent_tx.send(msg);
-}
-
-async fn run_approval(handle: &mut AgentSessionHandle, args: &str) -> PiMsg {
-    let Some(state) = handle.session().agent.approval_state() else {
-        return PiMsg::System(String::from("Tool approval state not configured"));
-    };
-    let (report, changed) = workspace_reports::approval(&state, args);
-    if let Some(mode) = changed
-        && let Err(err) = handle.record_approval_mode(mode).await
-    {
-        return PiMsg::AgentError(format!(
-            "{} (not recorded in the session: {err})",
-            report.status
-        ));
-    }
-    render(report)
 }
 
 #[cfg(test)]
@@ -365,7 +346,6 @@ mod tests {
             ("/commit", WorkspaceCommand::Commit),
             ("/review", WorkspaceCommand::Review),
             ("/handoff", WorkspaceCommand::Handoff),
-            ("/approval", WorkspaceCommand::Approval),
             ("/ADVISOR", WorkspaceCommand::Advisor),
             ("/memory", WorkspaceCommand::Memory),
             ("/hub", WorkspaceCommand::Hub),

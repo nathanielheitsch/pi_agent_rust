@@ -282,6 +282,7 @@ fn fold_config(policy: Option<ReductionPolicy>) -> Config {
             reserve_tokens: None,
             keep_recent_tokens: None,
             mode: None,
+            ..Default::default()
         }),
         ..Config::default()
     }

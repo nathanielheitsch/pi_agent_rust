@@ -461,7 +461,7 @@ fn launch_prompt_and_no_tools_controls_reach_the_actual_provider_request() {
         "EXCLUDED-ACP-PROJECT-CONTEXT",
         "EXCLUDED-ACP-FOREIGN-CONTEXT",
         "EXCLUDED-ACP-SKILLS",
-        "Current working directory:",
+        "<cwd>",
         root.path().to_str().unwrap(),
     ] {
         assert!(

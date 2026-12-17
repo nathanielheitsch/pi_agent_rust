@@ -335,13 +335,6 @@ fn command_can_queue_while_rpc_agent_streams(command_type: &str) -> bool {
     matches!(command_type, "prompt" | "steer" | "follow_up")
 }
 
-/// RPC's entry to the shared reader. This copy used to fall back silently; the
-/// shared one warns, which is worth having wherever a model reports no window
-/// (bd-u2qv4).
-fn context_window_tokens_for_entry(entry: &ModelEntry) -> u32 {
-    crate::agent::context_window_tokens_for_entry(entry)
-}
-
 fn command_resumes_rpc_agent(
     command_type: &str,
     parsed: &Value,
@@ -3172,7 +3165,7 @@ pub async fn run(
                         stream_options.max_tokens = Some(entry.model.max_tokens);
                         stream_options.thinking_level = Some(clamped_level);
                     }
-                    guard.set_compaction_context_window(context_window_tokens_for_entry(&entry));
+                    guard.set_compaction_model(&entry);
                     guard.refresh_extension_completion_host_state();
                     if let Some(region) = &guard.extensions {
                         region.manager().set_current_model(
@@ -3991,12 +3984,13 @@ pub async fn run(
                     let stream_options = guard.agent.stream_options().clone();
                     let provider = guard.agent.provider();
 
+                    let (reserve, keep) = options
+                        .config
+                        .compaction_tokens_for(provider.name(), provider.model_id());
                     let settings = ResolvedCompactionSettings {
                         enabled: options.config.compaction_enabled(),
-                        reserve_tokens: reserve_tokens_override
-                            .unwrap_or_else(|| options.config.compaction_reserve_tokens()),
-                        keep_recent_tokens: keep_recent_tokens_override
-                            .unwrap_or_else(|| options.config.compaction_keep_recent_tokens()),
+                        reserve_tokens: reserve_tokens_override.unwrap_or(reserve),
+                        keep_recent_tokens: keep_recent_tokens_override.unwrap_or(keep),
                         ..Default::default()
                     };
 
@@ -4756,9 +4750,7 @@ pub async fn run(
                                 stream_options.max_tokens = Some(entry.model.max_tokens);
                                 stream_options.thinking_level = Some(thinking);
                             }
-                            guard.set_compaction_context_window(
-                                context_window_tokens_for_entry(&entry),
-                            );
+                            guard.set_compaction_model(&entry);
                             guard.refresh_extension_completion_host_state();
                             if let Some(region) = &guard.extensions {
                                 region.manager().set_current_model(
@@ -5021,7 +5013,7 @@ pub async fn run(
                             stream_options.max_tokens = Some(entry.model.max_tokens);
                             stream_options.thinking_level = Some(thinking);
                         }
-                        guard.set_compaction_context_window(context_window_tokens_for_entry(&entry));
+                        guard.set_compaction_model(&entry);
                         guard.refresh_extension_completion_host_state();
                         if let Some(region) = &guard.extensions {
                             region.manager().set_current_model(
@@ -14359,7 +14351,7 @@ async fn maybe_auto_compact(
         if guard.ensure_provider_reentry_allowed().is_err() {
             return;
         }
-        let (origin_session_id, path_entries, context_window) = {
+        let (origin_session_id, path_entries, context_window, tokens) = {
             let runtime_provider = guard.agent.provider().name().to_string();
             let runtime_model_id = guard.agent.provider().model_id().to_string();
             let Ok(mut inner_session) = guard.session.lock(cx.cx()).await else {
@@ -14380,10 +14372,18 @@ async fn maybe_auto_compact(
                 .into_iter()
                 .cloned()
                 .collect::<Vec<_>>();
-            (origin_session_id, path_entries, entry.model.context_window)
+            let tokens = options
+                .config
+                .compaction_tokens_for(&entry.model.provider, &entry.model.id);
+            (
+                origin_session_id,
+                path_entries,
+                entry.model.context_window,
+                tokens,
+            )
         };
 
-        let reserve_tokens = options.config.compaction_reserve_tokens();
+        let (reserve_tokens, keep_recent_tokens) = tokens;
         // Carry the configured mode (shake-first/aggressive) and the real
         // model window: `prepare_compaction` re-checks the threshold against
         // `context_window_tokens`, so the 128k default would silently disable
@@ -14391,7 +14391,7 @@ async fn maybe_auto_compact(
         let settings = ResolvedCompactionSettings {
             enabled: true,
             reserve_tokens,
-            keep_recent_tokens: options.config.compaction_keep_recent_tokens(),
+            keep_recent_tokens,
             context_window_tokens: if context_window == 0 {
                 ResolvedCompactionSettings::default().context_window_tokens
             } else {
@@ -16146,7 +16146,7 @@ async fn cycle_model_for_rpc(
         stream_options.max_tokens = Some(next_entry.model.max_tokens);
         stream_options.thinking_level = Some(next_thinking);
     }
-    guard.set_compaction_context_window(context_window_tokens_for_entry(&next_entry));
+    guard.set_compaction_model(&next_entry);
     guard.refresh_extension_completion_host_state();
     if let Some(region) = &guard.extensions {
         region.manager().set_current_model(
@@ -16542,6 +16542,7 @@ mod tests {
             keep_recent_tokens: Some(1),
             mode: None,
             policy: None,
+            ..Default::default()
         });
         let auth_dir = tempfile::tempdir().expect("tempdir");
         let auth = AuthStorage::load(auth_dir.path().join("auth.json")).expect("auth load");
@@ -20683,6 +20684,7 @@ export default function init(pi) {
                     keep_recent_tokens: Some(1),
                     mode: None,
                     policy: None,
+                    ..Default::default()
                 });
                 let cx = AgentCx::for_request();
                 let admission = session // ubs:ignore[rust.ownership.unwrap-expect] -- Match production RPC admission ownership.
@@ -24499,6 +24501,7 @@ export default function init(pi) {
                 keep_recent_tokens: Some(1),
                 mode: None,
                 policy: None,
+                ..Default::default()
             });
 
             let auth_dir = tempfile::tempdir().expect("tempdir");
@@ -24788,6 +24791,7 @@ export default function init(pi) {
                 keep_recent_tokens: Some(1),
                 mode: None,
                 policy: None,
+                ..Default::default()
             });
 
             let (in_tx, in_rx) = asupersync::channel::mpsc::channel::<String>(16);
@@ -24982,6 +24986,7 @@ export default function init(pi) {
                     keep_recent_tokens: Some(1),
                     mode: None,
                     policy: None,
+                    ..Default::default()
                 });
 
                 let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(16);

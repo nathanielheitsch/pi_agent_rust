@@ -47,7 +47,7 @@
                 "content": [{ "type": "text", "text": "Reply with: session ids should match" }]
               }
             ],
-            "system": "Session ID consistency test.\nCurrent date and time: <TIMESTAMP>\nCurrent working directory: <CWD>",
+            "system": "Session ID consistency test.\n\n<cwd>\n<CWD>\n</cwd>",
             "max_tokens": 64000,
             "stream": true
           }

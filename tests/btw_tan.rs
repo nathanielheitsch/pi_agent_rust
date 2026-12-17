@@ -182,7 +182,7 @@ fn e2e_tan_runs_in_background_and_delivers_at_next_turn_boundary() {
     let settings_path = env_root.join("settings.json");
     std::fs::write(
         &settings_path,
-        r#"{"modelRoles":{"task":"tan-role/task-model"},"checkForUpdates":false,"approval":{"mode":"yolo"}}"#,
+        r#"{"modelRoles":{"task":"tan-role/task-model"},"checkForUpdates":false}"#,
     )
     .expect("write settings");
 

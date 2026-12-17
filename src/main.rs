@@ -87,35 +87,6 @@ const EXIT_CODE_USAGE: i32 = 2;
 /// reader's anyway. What matters is that the run STOPS here rather than
 /// panicking on every subsequent write (bd-print-json-panics-on-closed-stdout).
 const EXIT_CODE_STDOUT_CLOSED: i32 = 0;
-/// A non-interactive run in which every gated tool call was denied for lack of
-/// an approval surface (gh #224). Distinct from a provider or usage failure so
-/// a script can tell "the model could not use tools" from "the request broke".
-const EXIT_CODE_APPROVAL_UNAVAILABLE: i32 = 3;
-
-/// Raised at the end of a print-mode run that needed approval it could never
-/// obtain (gh #224).
-///
-/// The approval default is `always-ask` on every surface, deliberately: the
-/// absence of a TTY is not consent. But a `-p` run has no way to prompt, so
-/// each gated call is denied, the model gives up, and the process used to exit
-/// zero with a normal stop reason — a silent, total loss of tool use for any
-/// script that did not pass `--approval-mode yolo`. Failing here turns that
-/// into a signal a caller can actually see.
-#[derive(Debug)]
-struct ApprovalSurfaceUnavailable;
-
-impl std::fmt::Display for ApprovalSurfaceUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "tool calls were denied because this session has no approval surface. \
-             Print mode cannot prompt, and the approval mode is `always-ask`. \
-             Re-run with --approval-mode yolo to auto-approve tool calls, \
-             set approval.mode in settings.json, or use an interactive session.",
-        )
-    }
-}
-
-impl std::error::Error for ApprovalSurfaceUnavailable {}
 
 /// Startup failure due to configured skills/prompts/themes/extensions being
 /// unreadable, invalid, or referencing unreachable packages (gh #223).
@@ -188,6 +159,7 @@ fn write_resource_diagnostics_since(
     output: &mut impl Write,
     resources: &ResourceLoader,
     cursor: ResourceDiagnosticCursor,
+    quiet_theme_dir: Option<(&Path, &str)>,
 ) -> io::Result<usize> {
     let groups = [
         ("skill", resources.skill_diagnostics(), cursor.skills),
@@ -201,6 +173,19 @@ fn write_resource_diagnostics_since(
     let mut written = 0usize;
     for (label, diagnostics, start) in groups {
         for diagnostic in diagnostics.iter().skip(start.min(diagnostics.len())) {
+            if label == "theme"
+                && let Some((dir, selected)) = quiet_theme_dir
+                && diagnostic.path.parent() == Some(dir)
+                && !pi::theme::looks_like_theme_path(selected)
+                && !diagnostic
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(selected))
+                && diagnostic.collision.is_none()
+            {
+                continue;
+            }
             writeln!(
                 output,
                 "Warning: {label} resource diagnostic for '{}': {}",
@@ -322,12 +307,6 @@ fn fatal_error_code(err: &anyhow::Error) -> &'static str {
             StartupError::MissingApiKey { .. } => "auth.missing_api_key",
             StartupError::NoModelsAvailable { .. } => "auth.no_models_available",
         };
-    }
-    if err
-        .chain()
-        .any(|cause| cause.downcast_ref::<ApprovalSurfaceUnavailable>().is_some())
-    {
-        return "approval.surface_unavailable";
     }
     if err
         .chain()
@@ -674,19 +653,20 @@ fn context_window_tokens_for_entry(entry: &ModelEntry) -> u32 {
 /// messages share, and leaves every module exactly as quiet as it was.
 ///
 /// Setting `RUST_LOG` still replaces this wholesale, including to silence it.
-fn default_log_filter() -> EnvFilter {
-    default_log_filter_for(std::env::var("RUST_LOG").ok().as_deref())
+fn default_log_filter(verbose: bool) -> EnvFilter {
+    default_log_filter_for(std::env::var("RUST_LOG").ok().as_deref(), verbose)
 }
 
 /// [`default_log_filter`] with `RUST_LOG` supplied, so it can be tested without
 /// mutating the environment of a parallel test binary. `None` means unset;
 /// `Some("")` is `RUST_LOG=`, which has always meant "no directives".
-fn default_log_filter_for(rust_log: Option<&str>) -> EnvFilter {
+fn default_log_filter_for(rust_log: Option<&str>, verbose: bool) -> EnvFilter {
     let filter = EnvFilter::new(rust_log.unwrap_or_default());
     if rust_log.is_some() {
         return filter;
     }
-    match format!("{}=warn", pi::config::USER_DIAGNOSTIC_TARGET).parse() {
+    let level = if verbose { "info" } else { "warn" };
+    match format!("{}={level}", pi::config::USER_DIAGNOSTIC_TARGET).parse() {
         Ok(directive) => filter.add_directive(directive),
         // A module path and a level always parse. If that ever stops being
         // true, losing the settings warnings beats refusing to start.
@@ -1035,7 +1015,7 @@ fn main_impl() -> Result<()> {
     // terminal, so tracing output (e.g. RUST_LOG=info) can never be painted
     // into the alt-screen transcript (bd-trkef).
     tracing_subscriber::fmt()
-        .with_env_filter(default_log_filter())
+        .with_env_filter(default_log_filter(cli.verbose))
         .with_target(false)
         .with_writer(|| pi::tui::TuiAwareLogWriter)
         .init();
@@ -1084,12 +1064,6 @@ fn format_error_with_hints(err: &anyhow::Error) -> String {
 }
 
 fn exit_code_for_error(err: &anyhow::Error) -> i32 {
-    if err
-        .chain()
-        .any(|cause| cause.downcast_ref::<ApprovalSurfaceUnavailable>().is_some())
-    {
-        return EXIT_CODE_APPROVAL_UNAVAILABLE;
-    }
     if err.chain().any(|cause| {
         cause
             .downcast_ref::<ConfiguredResourceLoadFailed>()
@@ -1560,10 +1534,13 @@ async fn run(
             )));
         }
     };
+    let global_themes = Config::global_dir().join("themes");
     let _ = write_resource_diagnostics_since(
         &mut io::stderr().lock(),
         &resources,
         ResourceDiagnosticCursor::default(),
+        (!cli.verbose && resource_cli.theme_paths.is_empty())
+            .then_some((&global_themes, config.theme.as_deref().unwrap_or("").trim())),
     );
 
     let is_interactive = !cli.print && cli.mode.is_none() && cli.export.is_none();
@@ -1684,6 +1661,11 @@ async fn run(
     let package_dir = invocation_path(&Config::package_dir(), &cwd);
     let models_path = default_models_path(&global_dir);
     let mut model_registry = ModelRegistry::load(&auth, Some(models_path.clone()));
+    if cli.verbose {
+        for note in model_registry.store_notes() {
+            eprintln!("Note: {note}");
+        }
+    }
     if let Some(error) = model_registry.error() {
         eprintln!("Warning: models.json error: {error}");
     }
@@ -1771,26 +1753,6 @@ async fn run(
         config.enabled_models.clone().unwrap_or_default()
     };
     let disabled_providers = config.disabled_providers.clone().unwrap_or_default();
-    // This pre-registration view feeds the initial picker.
-    // resolve_selection_with_auth validates the final scope on every pass.
-    let scoped_models = if scoped_patterns.is_empty() {
-        Vec::new()
-    } else {
-        pi::app::resolve_model_scope(
-            &scoped_patterns,
-            &model_registry,
-            has_cli_api_key_override(cli.api_key.as_deref()),
-        )
-        .into_iter()
-        .filter(|scoped| {
-            !pi::failover::provider_is_disabled(
-                &disabled_providers,
-                scope_override,
-                &scoped.model.model.provider,
-            )
-        })
-        .collect()
-    };
     validate_startup_api_key_scope(&cli, &scoped_patterns)?;
 
     let allow_setup_prompt =
@@ -1852,20 +1814,6 @@ async fn run(
     } else {
         pi::agent::resolved_max_tool_iterations_default()
     };
-    // Approval mode (bd-cv653.3.19): CLI flags override config.
-    let approval_mode = if cli.yolo {
-        pi::approval::ApprovalMode::Yolo
-    } else if let Some(ref m) = cli.approval_mode {
-        pi::approval::ApprovalMode::from_setting(Some(m))
-    } else {
-        config.approval_mode()
-    };
-    let dual_confirm_classes = config.approval_dual_confirm_classes();
-    let approval_state = pi::approval::ApprovalState::new(
-        approval_mode,
-        cli.plan_yolo || config.plan_auto_approve(),
-        dual_confirm_classes,
-    );
 
     // The default FrankenTUI stack runs one SDK session that builds its own
     // provider, tools, system prompt and extension runtime (bd-2crrf). Launch
@@ -1931,11 +1879,6 @@ async fn run(
                 config_paths: cli.mcp_config.clone(),
                 global_dir: Some(pi::config::Config::global_dir()),
             }),
-            // Approval gating (issue #196): the ftui stack previously
-            // dropped the approval mode entirely; thread the same state
-            // the classic stack uses so `ask`/`write` modes gate here
-            // too, prompting through the ask-card bridge.
-            approval_state: Some(approval_state.clone()),
             // The advisor was built only on the classic stack; the role
             // the user configured never reviewed a turn on this one.
             advisor: advisor_options(&cli, &config, &model_registry, &auth),
@@ -2069,7 +2012,8 @@ async fn run(
                 }),
                 // ctrl+p cycles the same resolved scope the classic stack
                 // cycles; empty falls back to every available model.
-                cycle_models: scoped_models
+                cycle_models: selection
+                    .scoped_models
                     .iter()
                     .map(|scoped| {
                         format!("{}/{}", scoped.model.model.provider, scoped.model.model.id)
@@ -2145,8 +2089,6 @@ async fn run(
         keyword_settings: config.keywords.clone(),
         max_time: cli.max_time.map(std::time::Duration::from_secs),
         turn_recovery: config.turn_recovery_mode(),
-        approval_state: Some(approval_state.clone()),
-        bash_settings: config.bash.clone(),
         secrets: config.secrets.clone(),
     };
 
@@ -2167,6 +2109,7 @@ async fn run(
         !cli.no_session,
         compaction_settings,
     )
+    .with_compaction_overrides(&config, &selection.model_entry)
     .with_runtime_handle(runtime_handle.clone());
     agent_session.set_api_key_override(cli.api_key.clone());
     if foreign_rules.scoped_rules().next().is_some() {
@@ -2195,7 +2138,7 @@ async fn run(
     // registered when built-ins are enabled, and self-errors outside plan mode.
     {
         let plan_state = agent_session.agent.plan_state();
-        let auto_approve = cli.plan_yolo || config.plan_auto_approve();
+        let auto_approve = config.plan_auto_approve();
         if !cli.no_tools {
             agent_session
                 .agent
@@ -2224,9 +2167,7 @@ async fn run(
                 .runtime()
                 .with_secrets_settings(config.secrets.as_ref())
         });
-    // Host authorization must not depend on granting the model the ask tool.
-    // The registry picker is always handed to interactive/RPC hosts; only this
-    // conditional extend adds ask to the provider-visible schema.
+    // Interactive tools can share the host picker even if the model cannot call ask.
     let ask_tool = Some(shared_tools.snapshot().host_ask_tool());
     if enabled_tools.contains(&"ask")
         && let Some(ask) = &ask_tool
@@ -2234,20 +2175,6 @@ async fn run(
         agent_session
             .agent
             .extend_tools(vec![Box::new(ask.clone()) as Box<dyn pi::tools::Tool>]);
-    }
-    // Approval prompts (issue #196): route calls the approval mode gates
-    // through the ask surface the interactive/RPC hosts install, instead of
-    // silently denying because no `tool_approval` handler existed. Surfaces
-    // that never install an ask UI (print/JSON mode) still fail closed, and
-    // record that on the shared approval state so the print driver can end the
-    // run with a real error instead of exit 0 (gh #224).
-    if let Some(ask) = &ask_tool {
-        agent_session
-            .agent
-            .set_tool_approval(Some(pi::ask::approval_handler_via_ask(
-                ask.clone(),
-                approval_state.clone(),
-            )));
     }
 
     // The /btw side-question client (bd-cv653.3.16): bound to the smol
@@ -2475,7 +2402,6 @@ async fn run(
             &resources,
             runtime_handle.clone(),
             &config,
-            &approval_state,
             Some(FailoverResolution {
                 available_models: &model_registry.get_available(),
                 auth: &auth,
@@ -6646,6 +6572,7 @@ fn list_models_cache_path(models_path: &Path) -> Option<PathBuf> {
     if !append_file_fingerprint(&mut hasher, &Config::auth_path())
         || !append_file_fingerprint(&mut hasher, models_path)
         || !append_file_fingerprint(&mut hasher, &fetched_models_path(models_path))
+        || !append_file_fingerprint(&mut hasher, &pi::models::models_store_path(models_path))
     {
         return None;
     }
@@ -7943,7 +7870,6 @@ async fn run_print_mode(
     resources: &ResourceLoader,
     runtime_handle: RuntimeHandle,
     config: &Config,
-    approval_state: &pi::approval::ApprovalState,
     failover_ctx: Option<FailoverResolution<'_>>,
 ) -> Result<()> {
     if mode.ne("text") && mode.ne("json") {
@@ -8142,14 +8068,6 @@ async fn run_print_mode(
     }
 
     flush_stdout()?;
-    // gh #224: the turn may have "completed" having had every tool call denied
-    // for want of a surface that could approve it. Flush the stream first so a
-    // JSON host still receives the whole transcript, then fail: the caller gets
-    // a distinct exit code, a stderr explanation, and the machine-readable
-    // error record, instead of an exit-0 run that quietly did nothing.
-    if approval_state.surface_was_unavailable() {
-        return Err(anyhow::Error::new(ApprovalSurfaceUnavailable));
-    }
     Ok(())
 }
 
@@ -9591,7 +9509,7 @@ mod tests {
         // output is deliberate — the first attempt at this filter named the
         // target `pi_agent_rust::config`, which is not a target that exists,
         // and a directive matching nothing is not an error.
-        let seen = logged_under(default_log_filter_for(None), || {
+        let seen = logged_under(default_log_filter_for(None, false), || {
             tracing::warn!(target: pi::config::USER_DIAGNOSTIC_TARGET, "misspelled key");
             tracing::info!(target: pi::config::USER_DIAGNOSTIC_TARGET, "routine chatter");
             tracing::warn!(target: "pi::agent", "somebody else's warning");
@@ -9614,11 +9532,17 @@ mod tests {
             seen.contains("somebody else's error"),
             "errors elsewhere went quiet, which is a regression: {seen:?}"
         );
+        let verbose = logged_under(default_log_filter_for(None, true), || {
+            tracing::info!(target: pi::config::USER_DIAGNOSTIC_TARGET, "shared Pi setting");
+            tracing::info!(target: "pi::agent", "unrelated");
+        });
+        assert!(verbose.contains("shared Pi setting"));
+        assert!(!verbose.contains("unrelated"));
     }
 
     #[test]
     fn rust_log_replaces_the_default_filter_wholesale() {
-        let silenced = logged_under(default_log_filter_for(Some("off")), || {
+        let silenced = logged_under(default_log_filter_for(Some("off"), true), || {
             tracing::warn!(target: pi::config::USER_DIAGNOSTIC_TARGET, "misspelled key");
         });
         assert!(
@@ -9626,9 +9550,12 @@ mod tests {
             "RUST_LOG=off did not silence settings warnings: {silenced:?}"
         );
 
-        let asked_for = logged_under(default_log_filter_for(Some("pi::agent=info")), || {
-            tracing::info!(target: "pi::agent", "what the user asked for");
-        });
+        let asked_for = logged_under(
+            default_log_filter_for(Some("pi::agent=info"), false),
+            || {
+                tracing::info!(target: "pi::agent", "what the user asked for");
+            },
+        );
         assert!(
             asked_for.contains("what the user asked for"),
             "RUST_LOG was not honored: {asked_for:?}"
@@ -9724,6 +9651,7 @@ mod tests {
                 &mut initial_output,
                 &resources,
                 ResourceDiagnosticCursor::default(),
+                None,
             )
             .expect("render initial resource diagnostics"),
             1
@@ -9744,7 +9672,7 @@ mod tests {
             .expect("extension-discovered prompt failures remain non-fatal");
         let mut extension_output = Vec::new();
         assert_eq!(
-            write_resource_diagnostics_since(&mut extension_output, &resources, cursor)
+            write_resource_diagnostics_since(&mut extension_output, &resources, cursor, None)
                 .expect("render extension resource diagnostics"),
             1
         );
@@ -9753,29 +9681,8 @@ mod tests {
         assert!(!extension_output.contains(&first.display().to_string()));
     }
 
-    /// gh #224: the approval-surface failure carries its own exit code, so a
-    /// caller can distinguish "the model could not use tools" from an ordinary
-    /// failure (1) or a usage error (2). Collapsing it back into
-    /// `EXIT_CODE_FAILURE` must fail this.
     #[test]
-    fn approval_surface_unavailable_has_its_own_exit_code() {
-        let approval = anyhow::Error::new(ApprovalSurfaceUnavailable);
-        assert_eq!(
-            exit_code_for_error(&approval),
-            EXIT_CODE_APPROVAL_UNAVAILABLE
-        );
-        assert_ne!(EXIT_CODE_APPROVAL_UNAVAILABLE, EXIT_CODE_FAILURE);
-        assert_ne!(EXIT_CODE_APPROVAL_UNAVAILABLE, EXIT_CODE_USAGE);
-
-        // Still classified through a context chain, which is how it reaches
-        // `report_fatal_error_and_exit` from `run_print_mode`.
-        let wrapped = anyhow::Error::new(ApprovalSurfaceUnavailable).context("print mode");
-        assert_eq!(
-            exit_code_for_error(&wrapped),
-            EXIT_CODE_APPROVAL_UNAVAILABLE
-        );
-
-        // An unrelated failure is unaffected.
+    fn provider_stream_failure_has_general_exit_code() {
         let other = anyhow::anyhow!("provider stream closed");
         assert_eq!(exit_code_for_error(&other), EXIT_CODE_FAILURE);
     }
@@ -9790,10 +9697,6 @@ mod tests {
         assert_eq!(exit_code_for_error(&err), EXIT_CODE_RESOURCE_LOAD_FAILED);
         assert_ne!(EXIT_CODE_RESOURCE_LOAD_FAILED, EXIT_CODE_FAILURE);
         assert_ne!(EXIT_CODE_RESOURCE_LOAD_FAILED, EXIT_CODE_USAGE);
-        assert_ne!(
-            EXIT_CODE_RESOURCE_LOAD_FAILED,
-            EXIT_CODE_APPROVAL_UNAVAILABLE
-        );
 
         let wrapped = anyhow::Error::new(ConfiguredResourceLoadFailed(
             "failed to resolve package".into(),
@@ -9837,11 +9740,6 @@ mod tests {
             fatal_error_code(&startup_no_models),
             "auth.no_models_available"
         );
-        // gh #224: a run whose tool calls were all denied for want of an
-        // approval surface gets its own code, so a JSON host can tell it from
-        // a provider failure without parsing prose.
-        let approval = anyhow::Error::new(ApprovalSurfaceUnavailable).context("print mode");
-        assert_eq!(fatal_error_code(&approval), "approval.surface_unavailable");
         // gh #223: configured resource load failure classified distinctly.
         let resource_err =
             anyhow::Error::new(ConfiguredResourceLoadFailed("broken package".into()));
@@ -10289,14 +10187,13 @@ mod tests {
 
     /// Native role and workspace options continue to parse through Clap.
     #[test]
-    fn parse_cli_args_binds_plan_mode_role_and_yolo_alias() {
+    fn parse_cli_args_binds_plan_mode_and_role() {
         let parsed = parse_cli_args(vec![
             "pi".into(),
             "hello".into(),
             "--plan".into(),
             "openai/plan".into(),
             "--plan-mode".into(),
-            "--auto-approve".into(),
             "--mcp-config".into(),
             "project.mcp.json".into(),
             "--max-time".into(),
@@ -10307,7 +10204,6 @@ mod tests {
 
         assert_eq!(parsed.plan.as_deref(), Some("openai/plan"));
         assert!(parsed.plan_mode);
-        assert!(parsed.yolo);
         assert_eq!(
             parsed.mcp_config,
             vec![std::path::PathBuf::from("project.mcp.json")]

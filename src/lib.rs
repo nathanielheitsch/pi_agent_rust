@@ -96,7 +96,6 @@ pub mod agent_cx;
 pub mod agent_hub;
 #[doc(hidden)]
 pub mod app;
-pub mod approval;
 pub(crate) mod archive_read;
 #[doc(hidden)]
 pub(crate) mod artifact_output;

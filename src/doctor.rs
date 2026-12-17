@@ -11246,8 +11246,9 @@ mod tests {
         // A sample of the 41, named so the regression reads as what it was
         // rather than as a count. Aliases are included because doctor sees
         // whichever spelling the user wrote.
+        assert!(!is_known_config_key("approval"), "removed tool policy");
         for key in [
-            "approval",
+            "compaction",
             "askPolicy",
             "ask_policy",
             "bash",

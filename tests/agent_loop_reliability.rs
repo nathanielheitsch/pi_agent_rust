@@ -240,8 +240,6 @@ fn make_agent(provider: Arc<dyn Provider>, cwd: &std::path::Path, max_iters: usi
         keyword_settings: None,
         max_time: None,
         turn_recovery: pi::turn_recovery::TurnRecoveryMode::default(),
-        approval_state: None,
-        bash_settings: None,
         secrets: None,
         model_accepts_images: true,
     };
@@ -1421,8 +1419,6 @@ fn repeated_interruption_cycles_no_corruption() {
                 keyword_settings: None,
                 max_time: None,
                 turn_recovery: pi::turn_recovery::TurnRecoveryMode::default(),
-                approval_state: None,
-                bash_settings: None,
                 secrets: None,
                 model_accepts_images: true,
             };
@@ -1551,8 +1547,6 @@ fn session_resume_after_interruption() {
             keyword_settings: None,
             max_time: None,
             turn_recovery: pi::turn_recovery::TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
             model_accepts_images: true,
         };
@@ -1994,8 +1988,6 @@ fn partial_write_tool_failure_recovers_without_state_corruption() {
                 keyword_settings: None,
                 max_time: None,
                 turn_recovery: pi::turn_recovery::TurnRecoveryMode::default(),
-                approval_state: None,
-                bash_settings: None,
                 secrets: None,
                 model_accepts_images: true,
             },

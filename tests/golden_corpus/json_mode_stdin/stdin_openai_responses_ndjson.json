@@ -45,7 +45,7 @@
                 "content": [{ "type": "input_text", "text": "JSON stdin body" }]
               }
             ],
-            "instructions": "JSON stdin test.\nCurrent date and time: <TIMESTAMP>\nCurrent working directory: <CWD>",
+            "instructions": "JSON stdin test.\n\n<cwd>\n<CWD>\n</cwd>",
             "stream": true,
             "store": false
           }

@@ -1031,8 +1031,10 @@ impl PiApp {
         };
 
         let compaction_enabled = self.config.compaction_enabled();
-        let reserve_tokens = self.config.compaction_reserve_tokens();
-        let keep_recent = self.config.compaction_keep_recent_tokens();
+        let model = &self.model_entry.model;
+        let (reserve_tokens, keep_recent) = self
+            .config
+            .compaction_tokens_for(&model.provider, &model.id);
         let steering = self.config.steering_queue_mode();
         let follow_up = self.config.follow_up_queue_mode();
         let default_permissive = self.effective_default_permissive();
@@ -3120,6 +3122,7 @@ impl PiApp {
                 render_mode: config.compaction_render_mode(),
             },
         )
+        .with_compaction_overrides(&config, &model_entry)
         .with_runtime_handle(runtime_handle.clone());
         agent_session.extensions = extensions.map(crate::extensions::ExtensionRegion::new);
         Self::from_agent_session(

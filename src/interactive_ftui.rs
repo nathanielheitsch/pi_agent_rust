@@ -141,6 +141,20 @@ const AGENT_EVENT_POLL: Duration = Duration::from_millis(50);
 /// Spinner animation cadence while the agent works.
 const SPINNER_INTERVAL: Duration = Duration::from_millis(120);
 
+/// OSC 9;4: indeterminate progress and clear.
+const TERMINAL_PROGRESS_BUSY: &str = "\x1b]9;4;3\x07";
+const TERMINAL_PROGRESS_CLEAR: &str = "\x1b]9;4;0\x07";
+
+#[derive(Debug)]
+struct TerminalProgress;
+
+impl Drop for TerminalProgress {
+    fn drop(&mut self) {
+        // Covers both normal completion and leaving the UI mid-turn.
+        PiFtuiModel::write_terminal_progress(TERMINAL_PROGRESS_CLEAR);
+    }
+}
+
 /// Key hint shown in the footer while a picker overlay is open.
 const PICKER_HINT: &str = "type to filter · ↑/↓ navigate · Enter apply · Esc close";
 
@@ -1574,7 +1588,7 @@ pub enum UiCommand {
     /// summarized report.
     Rewind { name: String },
     /// An OMP workspace command (`/rules`, `/omfg`, `/commit`, `/review`,
-    /// `/handoff`, `/approval`, `/advisor`) with its arguments.
+    /// `/handoff`, `/advisor`) with its arguments.
     Workspace {
         command: workspace_commands::WorkspaceCommand,
         args: String,
@@ -1967,6 +1981,11 @@ pub struct PiFtuiModel {
     /// reply clears it (the driver is sequential, so the next non-tick
     /// message belongs to the in-flight operation).
     busy: Option<BusyOp>,
+    terminal_progress: Option<TerminalProgress>,
+    /// `terminal.showTerminalProgress`: emit OSC 9;4 busy/clear around
+    /// interactive turns. Default off; only the default interactive
+    /// stack sets it from config, never print/rpc modes or tests.
+    terminal_progress_enabled: bool,
     /// Transcript markdown spacing policy (issue #202), resolved from
     /// `markdown.spacing` in settings at launch.
     markdown_spacing: crate::config::MarkdownSpacing,
@@ -2211,6 +2230,8 @@ impl PiFtuiModel {
             render_cache_width: std::cell::Cell::new(0),
             render_stats: std::cell::Cell::new((0, 0)),
             busy: None,
+            terminal_progress: None,
+            terminal_progress_enabled: false,
             markdown_spacing: crate::config::MarkdownSpacing::Comfortable,
             #[cfg(test)]
             suspend_task_override: None,
@@ -2304,6 +2325,15 @@ impl PiFtuiModel {
     #[must_use]
     pub const fn with_markdown_spacing(mut self, spacing: crate::config::MarkdownSpacing) -> Self {
         self.markdown_spacing = spacing;
+        self
+    }
+
+    /// Emit the OSC 9;4 terminal progress indicator around interactive turns
+    /// (`terminal.showTerminalProgress`). The launch path sets it from the
+    /// session config; it stays off for every other surface.
+    #[must_use]
+    pub const fn with_terminal_progress(mut self, enabled: bool) -> Self {
+        self.terminal_progress_enabled = enabled;
         self
     }
 
@@ -2768,6 +2798,37 @@ impl PiFtuiModel {
         self.transcript_revision = revision;
     }
 
+    /// Write one OSC 9;4 payload to the terminal. Same UI-thread write
+    /// discipline as [`Self::write_terminal_title`]: the sequence cannot
+    /// interleave with a rendered frame.
+    fn write_terminal_progress(sequence: &str) {
+        use std::io::{IsTerminal as _, Write as _};
+
+        if cfg!(test) || !std::io::stdout().is_terminal() {
+            return;
+        }
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(sequence.as_bytes());
+        let _ = out.flush();
+    }
+
+    /// Arm the native busy indicator for the turn that is starting.
+    /// No-op unless `terminal.showTerminalProgress` is on.
+    fn begin_terminal_progress(&mut self) {
+        if !self.terminal_progress_enabled || self.terminal_progress.is_some() {
+            return;
+        }
+        Self::write_terminal_progress(TERMINAL_PROGRESS_BUSY);
+        self.terminal_progress = Some(TerminalProgress);
+    }
+
+    /// Clear the native busy indicator once the turn ends — success,
+    /// error, interruption, or shutdown. Fires exactly once per armed
+    /// turn so overlapping turn-end paths cannot double-write.
+    fn end_terminal_progress(&mut self) {
+        self.terminal_progress = None;
+    }
+
     fn finish_tool_card(
         &mut self,
         sanitized_pair_id: &str,
@@ -2897,6 +2958,9 @@ impl PiFtuiModel {
                 }) {
                     self.picker = None;
                 }
+                // Arm the native busy indicator before the spinner tick
+                // chain starts (terminal.showTerminalProgress, default off).
+                self.begin_terminal_progress();
                 // Start the spinner tick chain; it dies naturally once the
                 // agent goes idle (Tick reschedules only while Working —
                 // same self-limiting pattern as the bubbletea spinner gate).
@@ -2988,6 +3052,7 @@ impl PiFtuiModel {
                 self.thinking.clear();
                 self.drain_deferred_notes();
                 self.settle_pending_cards();
+                self.end_terminal_progress();
             }
             PiMsg::AgentError(err) => {
                 self.dismiss_pending_interactions();
@@ -3004,6 +3069,7 @@ impl PiFtuiModel {
                 // completed background answer to an unrelated failure.
                 self.drain_deferred_notes();
                 self.settle_pending_cards();
+                self.end_terminal_progress();
             }
             PiMsg::System(text) | PiMsg::SystemNote(text) => {
                 let text = sanitize(&text).into_owned();
@@ -3144,7 +3210,12 @@ impl PiFtuiModel {
                     self.ext_queue.push_back(request);
                 }
             }
-            PiMsg::UiShutdown => return Cmd::quit(),
+            PiMsg::UiShutdown => {
+                // The terminal must not keep a busy indicator after we are
+                // gone; the driver also sends this on its error teardown.
+                self.end_terminal_progress();
+                return Cmd::quit();
+            }
             PiMsg::AutocompleteCatalog(catalog) => {
                 // Issue #208: extension commands join the popup's command
                 // list once the driver's session (and its extension
@@ -6796,7 +6867,7 @@ fn ftui_help_text(has_active_fold: bool) -> String {
         "/login [provider], /logout [provider], /fork [n|id|list], /reload, ",
         "/rename <name>, /plan-review, /btw <question>, /tools, /extensions, ",
         "/skills, /dirs, /history, /fresh, /retry, /shake, /checkpoint [name], /rewind [name], /rules, /omfg <complaint>, ",
-        "/commit [--dry-run], /review [target], /handoff, /approval [mode], ",
+        "/commit [--dry-run], /review [target], /handoff, ",
         "/advisor [on|off|status], /memory [view|list|search|forget], /hub [id], ",
         "/security [paths], /open, ",
         "/scoped-models [patterns|clear], /template [name args], /templates, /ssh, ",
@@ -7961,14 +8032,14 @@ fn run_skillful_command(
     block: Option<&str>,
     request: ToggleRequest,
 ) -> PiMsg {
-    let Some(block) = block.filter(|block| !block.trim().is_empty()) else {
+    let Some(block) = crate::app::skills_prompt_section(block) else {
         return PiMsg::System(String::from(
             "No skills are loaded, so there is nothing to list.",
         ));
     };
     let agent = &mut handle.session_mut().agent;
     let prompt = agent.system_prompt().unwrap_or_default().to_string();
-    let listed = prompt.contains(block);
+    let listed = prompt.contains(&block);
     let want = match request {
         ToggleRequest::Toggle => !listed,
         ToggleRequest::On => true,
@@ -7981,9 +8052,12 @@ fn run_skillful_command(
         }
     };
     if want && !listed {
-        agent.set_system_prompt(Some(format!("{prompt}{block}")));
+        let mut restored = prompt;
+        let position = restored.rfind("\n\n<cwd>\n").unwrap_or(restored.len());
+        restored.insert_str(position, &block);
+        agent.set_system_prompt(Some(restored));
     } else if !want && listed {
-        agent.set_system_prompt(Some(prompt.replacen(block, "", 1)));
+        agent.set_system_prompt(Some(prompt.replacen(&block, "", 1)));
     }
     PiMsg::System(format!(
         "Skill listing {} for this session.",
@@ -9298,6 +9372,7 @@ pub fn run(
     settings_config.markdown.get_or_insert_default().spacing = Some(markdown_spacing);
     settings_config.autocomplete_max_visible =
         u32::try_from(autocomplete.max_visible.clamp(1, 20)).ok();
+    let terminal_progress = settings_config.terminal_progress_enabled();
     settings_config.double_escape_action = Some(
         match double_escape_action {
             DoubleEscapeAction::Rewind => "rewind",
@@ -10057,7 +10132,8 @@ pub fn run(
         .with_thinking_visible(!hide_thinking_block)
         .with_double_escape_action(double_escape_action)
         .with_autocomplete(autocomplete)
-        .with_ext_reply_channel(ext_reply_tx);
+        .with_ext_reply_channel(ext_reply_tx)
+        .with_terminal_progress(terminal_progress);
     if let Some(workspace) = workspace {
         model.autocomplete.provider.set_workspace(workspace);
     }
@@ -13200,6 +13276,63 @@ mod tests {
     }
 
     #[test]
+    fn terminal_progress_tracks_turn_transitions_when_enabled() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model.with_terminal_progress(true));
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        assert!(sim.model().terminal_progress.is_some());
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentDone {
+            usage: None,
+            stop_reason: StopReason::Stop,
+            error_message: None,
+        }));
+        assert!(sim.model().terminal_progress.is_none());
+        // A second clear after the turn ended must not re-arm or write.
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentDone {
+            usage: None,
+            stop_reason: StopReason::Stop,
+            error_message: None,
+        }));
+        assert!(sim.model().terminal_progress.is_none());
+    }
+
+    #[test]
+    fn terminal_progress_clears_on_error_and_shutdown() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model.with_terminal_progress(true));
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        assert!(sim.model().terminal_progress.is_some());
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentError(String::from("boom"))));
+        assert!(sim.model().terminal_progress.is_none());
+
+        // Shutdown after a fresh turn also clears; the quit command
+        // still reaches the command log.
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.send(PiFtuiMsg::Agent(PiMsg::UiShutdown));
+        assert!(sim.model().terminal_progress.is_none());
+        assert!(matches!(sim.command_log().last(), Some(CmdRecord::Quit)));
+    }
+
+    #[test]
+    fn terminal_progress_stays_off_by_default_and_when_disabled() {
+        // Default-off: the standard model never arms the indicator.
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        assert!(sim.model().terminal_progress.is_none());
+
+        // Explicitly disabled behaves the same.
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model.with_terminal_progress(false));
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        assert!(sim.model().terminal_progress.is_none());
+    }
+
+    #[test]
     fn thinking_status_then_responding_then_usage_footer() {
         let (_tx, model) = new_model();
         let mut sim = ProgramSimulator::new(model);
@@ -14772,10 +14905,7 @@ mod tests {
             assert!(listed(&handle));
             // Off then on keeps everything else in the prompt.
             let after = handle.session().agent.system_prompt().map(str::to_string);
-            assert_eq!(
-                before.map(|p| p.replacen(block, "", 1)),
-                after.map(|p| p.replacen(block, "", 1))
-            );
+            assert_eq!(before, after);
             // No skills loaded: says so and changes nothing.
             assert!(
                 text(run_skillful_command(&mut handle, None, ToggleRequest::Off))

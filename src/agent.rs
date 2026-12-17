@@ -751,12 +751,6 @@ pub struct AgentConfig {
     /// Auto-continue policy for unexpected mid-task stops (bd-cv653.3.15).
     pub turn_recovery: crate::turn_recovery::TurnRecoveryMode,
 
-    /// Graduated tool approval mode state (bd-cv653.3.19).
-    pub approval_state: Option<crate::approval::ApprovalState>,
-
-    /// Bash mediation settings for hard policy gating (bd-cv653.1.7).
-    pub bash_settings: Option<crate::config::BashSettings>,
-
     /// Secrets vault settings (bd-cv653.7.9): mode + user patterns.
     pub secrets: Option<crate::secrets::SecretsSettings>,
 }
@@ -774,8 +768,6 @@ impl fmt::Debug for AgentConfig {
             .field("keyword_settings", &self.keyword_settings)
             .field("max_time", &self.max_time)
             .field("turn_recovery", &self.turn_recovery)
-            .field("approval_state", &self.approval_state)
-            .field("bash_settings", &self.bash_settings)
             .field("secrets", &self.secrets)
             .finish()
     }
@@ -821,8 +813,6 @@ impl Default for AgentConfig {
             keyword_settings: None,
             max_time: None,
             turn_recovery: crate::turn_recovery::TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
         }
     }
@@ -2256,12 +2246,6 @@ impl Agent {
         self.prewalk = None;
     }
 
-    /// The shared tool approval state (bd-cv653.3.19).
-    #[must_use]
-    pub fn approval_state(&self) -> Option<crate::approval::ApprovalState> {
-        self.config.approval_state.clone()
-    }
-
     /// Credential rules shared with project-memory command projections.
     #[must_use]
     pub(crate) const fn secrets_settings(&self) -> Option<&crate::secrets::SecretsSettings> {
@@ -2565,17 +2549,6 @@ impl Agent {
         // tools on their next lookup as well.
         self.tools.update(|registry| registry.extend(tools));
         self.cached_tool_defs = None; // Invalidate cache when tools change
-    }
-
-    /// Install (or clear) the tool-approval prompt handler after
-    /// construction.
-    ///
-    /// Hosts wire their prompt surface later than `AgentConfig` is built —
-    /// the ask tool that backs the interactive approval card (issue #196) is
-    /// only created once the registry exists — so this mirrors
-    /// [`Self::extend_tools`]' post-construction shape.
-    pub fn set_tool_approval(&mut self, handler: Option<ToolApprovalHandler>) {
-        self.config.tool_approval = handler;
     }
 
     /// Whether a tool implementation is enabled for this agent session.
@@ -6182,94 +6155,6 @@ impl Agent {
         tool_call: &ToolCall,
         on_event: AgentEventHandler,
     ) -> Option<ToolOutput> {
-        // 1. If approval_state is configured, evaluate graduated gating first (bd-cv653.3.19)
-        if let Some(approval_state) = &self.config.approval_state {
-            let effects = self.effects_for_call(tool_call);
-            let evaluation = approval_state.evaluate(
-                &tool_call.name,
-                &tool_call.arguments,
-                effects,
-                Some(&self.plan_state),
-                self.config.bash_settings.as_ref(),
-            );
-
-            match evaluation {
-                crate::approval::ApprovalEvaluation::HardBlocked { reason } => {
-                    return Some(Self::tool_approval_denied_output(&format!(
-                        "Refused by policy gate: {reason}"
-                    )));
-                }
-                crate::approval::ApprovalEvaluation::AutoApproved { mode, reason } => {
-                    let audit_details = crate::approval::ApprovalState::audit_payload(
-                        &tool_call.id,
-                        &tool_call.name,
-                        &crate::approval::ApprovalEvaluation::AutoApproved { mode, reason },
-                    );
-                    on_event(AgentEvent::ToolExecutionUpdate {
-                        tool_call_id: tool_call.id.clone(),
-                        tool_name: tool_call.name.clone(),
-                        args: tool_call.arguments.clone(),
-                        partial_result: ToolOutput {
-                            content: Vec::new(),
-                            details: Some(audit_details),
-                            is_error: false,
-                        },
-                    });
-                    return None;
-                }
-                crate::approval::ApprovalEvaluation::RequiresApproval {
-                    mode,
-                    reason,
-                    is_dual_confirm,
-                    danger_classes: _,
-                } => {
-                    if let Some(approval) = &self.config.tool_approval {
-                        let request = ToolApprovalRequest {
-                            tool_call_id: tool_call.id.clone(),
-                            tool_name: tool_call.name.clone(),
-                            arguments: tool_call.arguments.clone(),
-                        };
-                        match approval(request).await {
-                            ToolApprovalDecision::Allow => {
-                                if is_dual_confirm {
-                                    let cmd = tool_call
-                                        .arguments
-                                        .get("command")
-                                        .or_else(|| tool_call.arguments.get("cmd"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
-                                    let token = format!("{}:{cmd}", tool_call.name);
-                                    approval_state.record_confirmation(&token);
-                                }
-                                on_event(AgentEvent::ToolExecutionUpdate {
-                                    tool_call_id: tool_call.id.clone(),
-                                    tool_name: tool_call.name.clone(),
-                                    args: tool_call.arguments.clone(),
-                                    partial_result: ToolOutput {
-                                        content: Vec::new(),
-                                        details: Some(json!({
-                                            "schema": TOOL_APPROVAL_STATUS_SCHEMA_V1,
-                                            "status": "approved",
-                                            "mode": mode.as_str(),
-                                        })),
-                                        is_error: false,
-                                    },
-                                });
-                                return None;
-                            }
-                            ToolApprovalDecision::Deny { reason } => {
-                                return Some(Self::tool_approval_denied_output(&reason));
-                            }
-                        }
-                    }
-                    return Some(Self::tool_approval_denied_output(&format!(
-                        "Approval required in {mode} mode: {reason}"
-                    )));
-                }
-            }
-        }
-
-        // 2. Legacy / default path when approval_state is not configured
         let Some(approval) = &self.config.tool_approval else {
             return None;
         };
@@ -6988,6 +6873,8 @@ pub struct AgentSession {
     extension_injected_queue: Option<Arc<StdMutex<ExtensionInjectedQueue>>>,
     extension_ai_completion: Arc<StdMutex<ExtensionAiCompletionHostState>>,
     compaction_settings: ResolvedCompactionSettings,
+    // Retain the original defaults: switching away must undo the last override.
+    compaction_overrides: Option<crate::config::CompactionSettings>,
     compaction_runtime: Option<Runtime>,
     /// The advisor runtime (bd-cv653.3.3): Some only when the advisor role
     /// resolved a model. None = zero-overhead path (no digest is built).
@@ -12824,11 +12711,8 @@ mod extensions_integration_tests {
         });
     }
 
-    /// Issue #196: with graduated gating configured (`approval_state`
-    /// present, the shipped CLI shape), calls the mode gates must consult
-    /// the installed `tool_approval` prompt handler rather than denying.
     #[test]
-    fn ask_mode_with_gating_state_consults_tool_approval_handler() {
+    fn default_agent_executes_tools_without_an_approval_handler() {
         let runtime = RuntimeBuilder::current_thread()
             .build()
             .expect("runtime build");
@@ -12839,25 +12723,7 @@ mod extensions_integration_tests {
             let tools = ToolRegistry::from_tools(vec![Box::new(CountingTool {
                 calls: Arc::clone(&calls),
             })]);
-            let approval_calls = Arc::new(AtomicUsize::new(0));
-            let approval_counter = Arc::clone(&approval_calls);
-            let agent = Agent::new(
-                provider,
-                tools,
-                AgentConfig {
-                    approval_state: Some(crate::approval::ApprovalState::new(
-                        crate::approval::ApprovalMode::AlwaysAsk,
-                        false,
-                        Vec::new(),
-                    )),
-                    tool_approval: Some(Arc::new(move |request| {
-                        assert_eq!(request.tool_name, "count_tool");
-                        approval_counter.fetch_add(1, Ordering::SeqCst);
-                        Box::pin(async { ToolApprovalDecision::Allow })
-                    })),
-                    ..AgentConfig::default()
-                },
-            );
+            let agent = Agent::new(provider, tools, AgentConfig::default());
             let session = Arc::new(Mutex::new(Session::in_memory()));
             let agent_session =
                 AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
@@ -12875,67 +12741,9 @@ mod extensions_integration_tests {
                 .execute_tool(tool_call, on_event, test_turn_latency())
                 .await;
 
-            assert!(!is_error, "an approved gated call must execute");
+            assert!(!is_error);
             assert!(!output.is_error);
-            assert_eq!(approval_calls.load(Ordering::SeqCst), 1);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
-        });
-    }
-
-    /// Issue #196 regression pin: gating with NO prompt handler still fails
-    /// closed, and the denial carries an explicit reason (the historical bug
-    /// was that every interactive surface ran in this shape, so users saw
-    /// silent denials with no prompt).
-    #[test]
-    fn ask_mode_without_handler_denies_with_explicit_reason() {
-        let runtime = RuntimeBuilder::current_thread()
-            .build()
-            .expect("runtime build");
-
-        runtime.block_on(async {
-            let provider = Arc::new(NoopProvider);
-            let calls = Arc::new(AtomicUsize::new(0));
-            let tools = ToolRegistry::from_tools(vec![Box::new(CountingTool {
-                calls: Arc::clone(&calls),
-            })]);
-            let agent = Agent::new(
-                provider,
-                tools,
-                AgentConfig {
-                    approval_state: Some(crate::approval::ApprovalState::new(
-                        crate::approval::ApprovalMode::AlwaysAsk,
-                        false,
-                        Vec::new(),
-                    )),
-                    tool_approval: None,
-                    ..AgentConfig::default()
-                },
-            );
-            let session = Arc::new(Mutex::new(Session::in_memory()));
-            let agent_session =
-                AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
-
-            let tool_call = ToolCall {
-                id: "call-1".to_string(),
-                name: "count_tool".to_string(),
-                arguments: json!({}),
-                thought_signature: None,
-            };
-
-            let on_event: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(|_| {});
-            let (output, is_error) = agent_session
-                .agent
-                .execute_tool(tool_call, on_event, test_turn_latency())
-                .await;
-
-            assert!(is_error);
-            assert!(output.is_error);
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
-            assert!(
-                matches!(output.content.as_slice(), [ContentBlock::Text(text)] if text
-                    .text
-                    .contains("Approval required"))
-            );
         });
     }
 
@@ -15703,6 +15511,7 @@ impl AgentSession {
             extension_injected_queue: None,
             extension_ai_completion,
             compaction_settings,
+            compaction_overrides: None,
             compaction_runtime: None,
             advisor: None,
             runtime_handle: None,
@@ -15934,11 +15743,38 @@ impl AgentSession {
         }
     }
 
+    /// Install settings-file overrides only for config-driven sessions. Explicit
+    /// SDK settings remain authoritative, including after a model switch.
+    #[must_use]
+    pub fn with_compaction_overrides(
+        mut self,
+        config: &crate::config::Config,
+        entry: &ModelEntry,
+    ) -> Self {
+        if let Some(settings) = &config.compaction
+            && !settings.model_overrides.is_empty()
+        {
+            self.compaction_overrides = Some(settings.clone());
+            self.set_compaction_model(entry);
+        }
+        self
+    }
+
+    pub(crate) fn set_compaction_model(&mut self, entry: &ModelEntry) {
+        self.set_compaction_context_window(context_window_tokens_for_entry(entry));
+        if let Some(settings) = &self.compaction_overrides {
+            (
+                self.compaction_settings.reserve_tokens,
+                self.compaction_settings.keep_recent_tokens,
+            ) = settings.tokens_for(&entry.model.provider, &entry.model.id);
+        }
+    }
+
     pub const fn set_compaction_context_window(&mut self, context_window_tokens: u32) {
         self.compaction_settings.context_window_tokens = context_window_tokens;
     }
 
-    /// The resolved compaction settings this session was constructed with.
+    /// The active model’s resolved compaction settings.
     pub const fn compaction_settings(&self) -> &ResolvedCompactionSettings {
         &self.compaction_settings
     }
@@ -16084,11 +15920,7 @@ impl AgentSession {
                 stream_options.max_tokens = Some(entry.model.max_tokens);
                 stream_options.thinking_level = Some(thinking_level);
             }
-            self.set_compaction_context_window(if entry.model.context_window == 0 {
-                ResolvedCompactionSettings::default().context_window_tokens
-            } else {
-                entry.model.context_window
-            });
+            self.set_compaction_model(&entry);
         } else {
             self.agent.stream_options_mut().thinking_level = Some(thinking_level);
         }
@@ -17013,7 +16845,7 @@ impl AgentSession {
             stream_options.max_tokens = Some(entry.model.max_tokens);
             stream_options.thinking_level = Some(target_thinking);
         }
-        self.set_compaction_context_window(context_window_tokens_for_entry(entry));
+        self.set_compaction_model(entry);
         self.refresh_extension_completion_host_state();
         if let Some(region) = &self.extensions {
             region.manager().set_current_model(
@@ -17338,7 +17170,7 @@ impl AgentSession {
             stream_options.max_tokens = Some(entry.model.max_tokens);
             stream_options.thinking_level = Some(target_thinking);
         }
-        self.set_compaction_context_window(context_window_tokens_for_entry(entry));
+        self.set_compaction_model(entry);
         self.refresh_extension_completion_host_state();
         if let Some(region) = &self.extensions {
             region
@@ -21103,6 +20935,7 @@ mod fold_gate_tests {
                     reserve_tokens: None,
                     keep_recent_tokens: None,
                     mode: None,
+                    ..Default::default()
                 }),
                 ..crate::config::Config::default()
             },
@@ -21262,6 +21095,7 @@ mod fold_gate_tests {
                     reserve_tokens: None,
                     keep_recent_tokens: None,
                     mode: None,
+                    ..Default::default()
                 }),
                 ..crate::config::Config::default()
             },

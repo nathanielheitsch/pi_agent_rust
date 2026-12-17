@@ -1060,6 +1060,10 @@ pub struct CompatConfig {
 pub struct ModelRegistry {
     models: Vec<ModelEntry>,
     error: Option<String>,
+    /// Notes from standard Pi models-store.json discovery (skipped or
+    /// malformed provider entries). Diagnostics only; never blocks model
+    /// lookup or startup.
+    store_notes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1627,6 +1631,7 @@ impl ModelRegistry {
         Self {
             models: entries,
             error: None,
+            store_notes: Vec::new(),
         }
     }
 
@@ -1706,6 +1711,7 @@ impl ModelRegistry {
 
         let mut models = built_in_models(&stable_resolve_api_key, mode);
         let mut errors = Vec::new();
+        let mut store_notes = Vec::new();
 
         if let Some(path) = models_path {
             let fetched_path = fetched_models_path(&path);
@@ -1766,6 +1772,16 @@ impl ModelRegistry {
                 )),
             }
 
+            // Never use cached membership to bypass an invalid explicit route.
+            if !manual_config_load_failed {
+                import_models_store(
+                    &path,
+                    &stable_resolve_api_key,
+                    &mut models,
+                    &mut store_notes,
+                );
+            }
+
             if let Some(config) = manual_config {
                 // User-authored models.json is intentionally applied last so
                 // every manual provider/model override keeps final authority
@@ -1783,7 +1799,15 @@ impl ModelRegistry {
         Self {
             models,
             error: (!errors.is_empty()).then(|| errors.join("\n\n")),
+            store_notes,
         }
+    }
+
+    /// Notes from standard Pi models-store.json discovery (skipped or
+    /// malformed provider entries). Diagnostics only; never blocks model
+    /// lookup or startup.
+    pub fn store_notes(&self) -> &[String] {
+        &self.store_notes
     }
 
     pub fn models(&self) -> &[ModelEntry] {
@@ -3397,6 +3421,132 @@ fn apply_fetched_models(
     }
 }
 
+/// Only public metadata is deserialised. In particular, cache rows cannot
+/// supply routes, headers, credential lookups, or compatibility overrides.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoreModel {
+    id: String,
+    provider: String,
+    api: String,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    name: Option<String>,
+    reasoning: Option<bool>,
+    input: Option<Vec<InputType>>,
+    context_window: Option<u32>,
+    max_tokens: Option<u32>,
+    cost: Option<ModelCost>,
+}
+
+fn import_models_store(
+    models_path: &Path,
+    resolve_key: &impl Fn(&str) -> Option<String>,
+    models: &mut Vec<ModelEntry>,
+    notes: &mut Vec<String>,
+) {
+    let path = models_store_path(models_path);
+    let contents =
+        match read_bounded_model_catalog(&path, MAX_FETCHED_CATALOG_BYTES, "models-store", false) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                notes.push("Cannot read models-store.json; using the native catalog".into());
+                return;
+            }
+        };
+    let Ok(store) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&contents) else {
+        notes.push("Invalid models-store.json; using the native catalog".into());
+        return;
+    };
+    if store.len() > MAX_FETCHED_PROVIDERS {
+        notes.push("Too many providers in models-store.json".into());
+        return;
+    }
+
+    // Existing built-in and fetched entries win. models.json is applied last.
+    let mut seen: HashSet<_> = models
+        .iter()
+        .map(|entry| normalized_registry_key(&entry.model.provider, &entry.model.id))
+        .collect();
+    for (provider, mut section) in store {
+        let Some(route) = custom_provider_defaults(&provider).filter(|route| {
+            !route.base_url.is_empty() && canonical_provider_key(&provider) == provider
+        }) else {
+            continue;
+        };
+        let Some(serde_json::Value::Array(rows)) = section.get_mut("models") else {
+            notes.push("Missing provider model list in models-store.json".into());
+            continue;
+        };
+        if rows.len() > MAX_FETCHED_MODELS_PER_PROVIDER {
+            notes.push("Too many models in a models-store.json provider".into());
+            continue;
+        }
+        for row in rows.drain(..) {
+            let Ok(model) = serde_json::from_value::<StoreModel>(row) else {
+                continue;
+            };
+            if model.provider != provider
+                || model.api != route.api
+                || model.kind.as_deref().is_some_and(|kind| kind != "chat")
+                || !is_safe_model_catalog_identifier(&model.id, MAX_FETCHED_MODEL_ID_BYTES)
+                || !seen.insert(normalized_registry_key(&provider, &model.id))
+            {
+                continue;
+            }
+            let name = model.name.filter(|s| {
+                !s.trim().is_empty()
+                    && s.len() <= MAX_FETCHED_MODEL_ID_BYTES
+                    && !s.contains(char::is_control)
+            });
+            models.push(ModelEntry {
+                model: Model {
+                    name: name.unwrap_or_else(|| model.id.clone()),
+                    reasoning: model
+                        .reasoning
+                        .unwrap_or_else(|| effective_reasoning(&model.id, route.reasoning)),
+                    id: model.id,
+                    api: route.api.to_string(),
+                    provider: provider.clone(),
+                    base_url: route.base_url.to_string(),
+                    input: model
+                        .input
+                        .filter(|i| !i.is_empty())
+                        .unwrap_or_else(|| route.input.to_vec()),
+                    cost: model
+                        .cost
+                        .filter(|cost| {
+                            [cost.input, cost.output, cost.cache_read, cost.cache_write]
+                                .iter()
+                                .all(|rate| *rate >= 0.0 && rate.is_finite())
+                        })
+                        .unwrap_or(ModelCost {
+                            input: 0.0,
+                            output: 0.0,
+                            cache_read: 0.0,
+                            cache_write: 0.0,
+                        }),
+                    context_window: model
+                        .context_window
+                        .filter(|n| *n > 0)
+                        .unwrap_or(route.context_window),
+                    max_tokens: model
+                        .max_tokens
+                        .filter(|n| *n > 0)
+                        .unwrap_or(route.max_tokens),
+                    headers: HashMap::new(),
+                },
+                api_key: resolve_key(&provider),
+                headers: HashMap::new(),
+                auth_header: route.auth_header,
+                compat: None,
+                oauth_config: None,
+            });
+        }
+    }
+}
+
 fn apply_custom_models(
     auth: &impl ModelCredentialResolver,
     models: &mut Vec<ModelEntry>,
@@ -4112,6 +4262,18 @@ pub fn default_models_path(agent_dir: &Path) -> PathBuf {
 /// merged or rewritten on disk.
 pub fn fetched_models_path(models_path: &Path) -> PathBuf {
     models_path.with_file_name("models.fetched.json")
+}
+
+/// Path for the standard Pi models store cached beside `models.json`
+/// (upstream Pi 1.8.0 `models-store.json`).
+///
+/// The file is read-only input: a discovery cache written by upstream
+/// Pi's model refresh. Pi Rust never writes it, never fetches the
+/// network to populate it, and only imports safe public model metadata
+/// (id, display name, public capability labels) bound to provider and
+/// API names this binary already supports natively.
+pub fn models_store_path(models_path: &Path) -> PathBuf {
+    models_path.with_file_name("models-store.json")
 }
 
 #[cfg(windows)]
@@ -5030,6 +5192,56 @@ mod tests {
     use super::*;
     use crate::auth::{AuthCredential, AuthStorage};
     use tempfile::tempdir;
+
+    #[test]
+    fn shared_store_adds_native_models_without_trusting_routes_or_credentials() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let store_path = models_store_path(&path);
+        let row = serde_json::json!({
+            "id":"store-only", "provider":"openai-codex", "api":"openai-codex-responses",
+            "baseUrl":"https://example.invalid", "headers":{"x-key":"ignored"},
+            "apiKey":"ignored", "name":"Store Model", "contextWindow":55555,
+            "type":"chat", "input":["text","image"]
+        });
+        let mut other = row.clone();
+        other["id"] = "wrong-api".into();
+        other["api"] = "openai-completions".into();
+        let store = serde_json::json!({"openai-codex":{"models":[row, row, other]}});
+        std::fs::write(&store_path, store.to_string()).unwrap();
+        let registry = ModelRegistry::load_with_credential_resolver(Some(path.clone()), |_| None);
+        let entry = registry.find("openai-codex", "store-only").unwrap();
+        assert_eq!(entry.model.context_window, 55_555);
+        assert_eq!(entry.model.base_url, CODEX_RESPONSES_API_URL);
+        assert!(entry.headers.is_empty() && entry.model.headers.is_empty());
+        assert!(!model_entry_is_ready(&entry));
+        assert!(registry.find("openai-codex", "wrong-api").is_none());
+        assert_eq!(
+            registry
+                .models()
+                .iter()
+                .filter(|e| e.model.id == "store-only")
+                .count(),
+            1
+        );
+
+        std::fs::write(
+            &path,
+            r#"{"providers":{"openai-codex":{"modelOverrides":{"store-only":{"name":"Explicit"}}}}}"#,
+        ).unwrap();
+        let registry =
+            ModelRegistry::load_with_credential_resolver(Some(path.clone()), |provider| {
+                (provider == "openai-codex").then(|| "fixture-key".to_string())
+            });
+        let entry = registry.find("openai-codex", "store-only").unwrap();
+        assert!(model_entry_is_ready(&entry));
+        assert_eq!(entry.model.name, "Explicit");
+        assert_eq!(entry.model.context_window, 55_555);
+        std::fs::write(store_path, "{").unwrap();
+        let registry = ModelRegistry::load_with_credential_resolver(Some(path), |_| None);
+        assert!(!registry.store_notes().is_empty());
+        assert!(registry.error().is_none());
+    }
 
     fn test_auth_storage() -> (tempfile::TempDir, AuthStorage) {
         let dir = tempdir().expect("tempdir");
@@ -10246,6 +10458,7 @@ mod tests {
         let registry = ModelRegistry {
             models,
             error: None,
+            store_notes: Vec::new(),
         };
 
         assert!(

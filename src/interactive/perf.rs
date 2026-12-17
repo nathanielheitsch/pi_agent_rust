@@ -1245,9 +1245,9 @@ impl PiApp {
             return None;
         };
         let privacy = agent_guard.compaction_privacy();
+        let keep_recent_tokens = agent_guard.handle.compaction_settings().keep_recent_tokens;
         drop(agent_guard);
 
-        let keep_recent_tokens = self.config.compaction_keep_recent_tokens();
         let session = Arc::clone(&self.session);
         let agent = Arc::clone(&self.agent);
         let event_tx = self.event_tx.clone();
@@ -1497,13 +1497,14 @@ impl PiApp {
         let extensions = self.extensions.clone();
         let runtime_handle = self.runtime_handle.clone();
         let completion_runtime_handle = runtime_handle.clone();
-        let reserve_tokens = self.config.compaction_reserve_tokens();
+        let model = &self.model_entry.model;
+        let (reserve_tokens, mut keep_recent_tokens) = self
+            .config
+            .compaction_tokens_for(&model.provider, &model.id);
         let save_enabled = self.save_enabled;
-        let keep_recent_tokens = if aggressive_mode {
-            self.config.compaction_keep_recent_tokens() / 2
-        } else {
-            self.config.compaction_keep_recent_tokens()
-        };
+        if aggressive_mode {
+            keep_recent_tokens /= 2;
+        }
         let custom_instructions = if rest.is_empty() {
             None
         } else {
@@ -2209,6 +2210,7 @@ mod tests {
                 reserve_tokens: None,
                 keep_recent_tokens: Some(120),
                 mode: None,
+                ..Default::default()
             }),
             ..crate::config::Config::default()
         }

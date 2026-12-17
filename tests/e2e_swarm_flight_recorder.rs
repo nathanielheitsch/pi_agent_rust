@@ -543,8 +543,6 @@ async fn run_flight_session(
         keyword_settings: None,
         max_time: None,
         turn_recovery: pi::turn_recovery::TurnRecoveryMode::default(),
-        approval_state: None,
-        bash_settings: None,
         secrets: None,
     };
     let agent = Agent::new(provider, tools, config);
@@ -683,8 +681,6 @@ async fn run_cancelled_pressure_session(
         keyword_settings: None,
         max_time: None,
         turn_recovery: pi::turn_recovery::TurnRecoveryMode::default(),
-        approval_state: None,
-        bash_settings: None,
         secrets: None,
     };
     let agent = Agent::new(provider, tools, config);

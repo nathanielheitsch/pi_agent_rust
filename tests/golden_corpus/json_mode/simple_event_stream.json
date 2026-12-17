@@ -47,7 +47,7 @@
                 "content": [{ "type": "text", "text": "Reply with JSON mode pong." }]
               }
             ],
-            "system": "JSON mode event stream test.\nCurrent date and time: <TIMESTAMP>\nCurrent working directory: <CWD>",
+            "system": "JSON mode event stream test.\n\n<cwd>\n<CWD>\n</cwd>",
             "max_tokens": 64000,
             "stream": true
           }

@@ -1,9 +1,8 @@
 //! Contract tests through actual SDK sessions, native provider construction,
-//! SubmitPlanTool, approval policy and temporary on-disk sessions. Control
-//! operations must not start a provider turn; the adapter is never mocked.
+//! SubmitPlanTool and temporary on-disk sessions. Control operations must not
+//! start a provider turn; the adapter is never mocked.
 
 use super::*;
-use crate::approval::{ApprovalMode, ApprovalState};
 use crate::tools::{Tool, ToolEffects};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,13 +22,11 @@ fn fixture(stored: Session, save: bool) -> (AgentSessionHandle, Arc<AtomicUsize>
         crate::providers::openai::OpenAIProvider::new("plan-control-fixture")
             .with_base_url("http://127.0.0.1:1/v1"),
     );
-    let policy = ApprovalState::new(ApprovalMode::AlwaysAsk, true, Vec::new());
     let agent = crate::agent::Agent::new(
         provider,
         crate::tools::ToolRegistry::new(&[], std::path::Path::new("."), None),
         crate::agent::AgentConfig {
             system_prompt: Some("original instructions".to_string()),
-            approval_state: Some(policy),
             ..crate::agent::AgentConfig::default()
         },
     );
@@ -88,7 +85,7 @@ fn pending() -> (AgentSessionHandle, AgentCx, SessionPlanReview) {
 }
 
 #[test]
-fn sdk_workflow_pins_the_reviewed_scope_and_preserves_independent_tool_policy() {
+fn sdk_workflow_pins_the_reviewed_plan_and_enforces_plan_mode() {
     let (mut handle, events) = fixture(Session::in_memory(), false);
     let owner = AgentCx::for_request();
     let state = handle.session().agent.plan_state();
@@ -113,18 +110,6 @@ fn sdk_workflow_pins_the_reviewed_scope_and_preserves_independent_tool_policy() 
             .contains(review.text())
     );
     assert!(state.allows_effects(ToolEffects::write()));
-    let policy = handle.session().agent.approval_state().unwrap();
-    assert_eq!(policy.mode(), ApprovalMode::AlwaysAsk);
-    for (path, allowed) in [("src/hello world.rs", true), ("src/hello", false)] {
-        let verdict = policy.evaluate(
-            "write",
-            &json!({"path": path}),
-            ToolEffects::write(),
-            Some(&state),
-            None,
-        );
-        assert_eq!(verdict.is_auto_approved(), allowed);
-    }
     let change = run(handle.exit_plan_mode(&owner)).unwrap();
     assert_eq!(change.mode, PlanMode::Off);
     assert_eq!(
@@ -717,11 +702,6 @@ mod wire {
                 crate::agent::AgentConfig {
                     max_tool_iterations: 8,
                     system_prompt: Some("base instructions".to_string()),
-                    approval_state: Some(ApprovalState::new(
-                        ApprovalMode::AlwaysAsk,
-                        true,
-                        Vec::new(),
-                    )),
                     stream_options: crate::provider::StreamOptions {
                         api_key: Some("local-fixture-key".to_string()),
                         max_tokens: Some(256),

@@ -3727,8 +3727,6 @@ mod tests {
                 keyword_settings: None,
                 max_time: None,
                 turn_recovery: crate::turn_recovery::TurnRecoveryMode::default(),
-                approval_state: None,
-                bash_settings: None,
                 secrets: None,
             },
         );
@@ -3767,8 +3765,6 @@ mod tests {
                 keyword_settings: None,
                 max_time: None,
                 turn_recovery: crate::turn_recovery::TurnRecoveryMode::default(),
-                approval_state: None,
-                bash_settings: None,
                 secrets: None,
             },
         );
@@ -4220,8 +4216,6 @@ mod tests {
                 keyword_settings: None,
                 max_time: None,
                 turn_recovery: crate::turn_recovery::TurnRecoveryMode::default(),
-                approval_state: None,
-                bash_settings: None,
                 secrets: None,
             },
         );

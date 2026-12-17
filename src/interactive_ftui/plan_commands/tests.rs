@@ -1,5 +1,4 @@
 use super::*;
-use crate::approval::{ApprovalMode, ApprovalState};
 use crate::session::Session;
 use crate::tools::{Tool, ToolEffects};
 use serde_json::json;
@@ -29,11 +28,6 @@ fn fixture(stored: Session) -> (AgentSessionHandle, Arc<AtomicUsize>) {
         crate::tools::ToolRegistry::new(&[], std::path::Path::new("."), None),
         crate::agent::AgentConfig {
             system_prompt: Some("original instructions".to_string()),
-            approval_state: Some(ApprovalState::new(
-                ApprovalMode::AlwaysAsk,
-                false,
-                Vec::new(),
-            )),
             ..crate::agent::AgentConfig::default()
         },
     );
@@ -191,19 +185,6 @@ fn workflow_uses_native_review_pins_context_and_never_starts_a_turn() {
             .system_prompt()
             .unwrap()
             .contains(&reviewed)
-    );
-    let policy = handle.session().agent.approval_state().unwrap();
-    assert_eq!(policy.mode(), ApprovalMode::AlwaysAsk);
-    assert!(
-        !policy
-            .evaluate(
-                "write",
-                &json!({"path": "src/hello world.rs"}),
-                ToolEffects::write(),
-                Some(&state),
-                None,
-            )
-            .is_auto_approved()
     );
     assert!(controller.displayed.is_none());
     assert!(run(controller.execute(&mut handle, &format!("approve {id}"))).is_err());

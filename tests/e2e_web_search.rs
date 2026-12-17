@@ -79,11 +79,8 @@ impl PiEnv {
         let root = harness.temp_path(format!("pi-env-{case}"));
         std::fs::create_dir_all(root.join("agent")).expect("mkdir agent");
         std::fs::create_dir_all(root.join("home")).expect("mkdir home");
-        std::fs::write(
-            root.join("settings.json"),
-            r#"{"checkForUpdates": false, "approval": {"mode": "yolo"}}"#,
-        )
-        .expect("write settings");
+        std::fs::write(root.join("settings.json"), r#"{"checkForUpdates": false}"#)
+            .expect("write settings");
         Self { root }
     }
 

@@ -549,27 +549,7 @@ pub struct SessionOptions {
     /// window).
     pub compaction_settings: Option<ResolvedCompactionSettings>,
 
-    /// Graduated approval gating for this session (issue #196).
-    ///
-    /// When `Some`, tool calls are evaluated against the mode
-    /// (`ask`/`write`/`yolo`) exactly as in the classic CLI stack. Calls that
-    /// require approval are routed to [`SessionOptions::tool_approval`] when
-    /// set; otherwise, when the session's ask tool is enabled, an approval
-    /// card is bridged through the interactive ask surface
-    /// ([`crate::ask::approval_handler_via_ask`]). With neither available the
-    /// call is denied with an explicit reason (fail closed).
-    ///
-    /// `None` (the default) preserves the historical SDK behavior: no
-    /// approval gating.
-    pub approval_state: Option<crate::approval::ApprovalState>,
-
-    /// Explicit tool-approval prompt handler.
-    ///
-    /// Takes precedence over the ask-surface bridge that
-    /// [`SessionOptions::approval_state`] would otherwise install. Only
-    /// consulted for calls that `approval_state` gates (or, matching
-    /// `AgentConfig` semantics, for every tool call when `approval_state` is
-    /// `None`).
+    /// Optional host callback for tool calls. No built-in approval prompt is installed.
     pub tool_approval: Option<crate::agent::ToolApprovalHandler>,
 }
 
@@ -614,7 +594,6 @@ impl Default for SessionOptions {
             extension_ui_handler: None,
             persist_extension_permissions: true,
             compaction_settings: None,
-            approval_state: None,
             tool_approval: None,
         }
     }
@@ -2884,28 +2863,6 @@ impl AgentSessionHandle {
         Ok(new_id)
     }
 
-    /// Record an approval-mode change (`/approval`) in the session, as the
-    /// classic stack does, so the transition is auditable after the fact.
-    pub async fn record_approval_mode(
-        &mut self,
-        mode: crate::approval::ApprovalMode,
-    ) -> Result<()> {
-        let cx = crate::agent_cx::AgentCx::for_request();
-        {
-            let mut guard = self
-                .session
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
-            guard.append_custom_entry(
-                "approval_mode".to_string(),
-                Some(serde_json::json!({"mode": mode.as_str()})),
-            );
-        }
-        self.session.persist_session().await
-    }
-
     /// `/checkpoint [name] [note]` (bd-cv653.3.7): mark the active context so
     /// a later [`Self::rewind_to_checkpoint`] can collapse everything after it.
     pub async fn mark_checkpoint(
@@ -3890,8 +3847,6 @@ async fn create_agent_session_deferred_mcp_with_global_dir(
         keyword_settings: config.keywords.clone(),
         max_time: options.max_time,
         turn_recovery: config.turn_recovery_mode(),
-        approval_state: options.approval_state.clone(),
-        bash_settings: config.bash.clone(),
         // The configured vault mode and patterns. `None` meant the built-in
         // obfuscate default whatever was set, so on the default (SDK-built)
         // stack `block` quietly became `obfuscate`, `off` was ignored and
@@ -3945,6 +3900,9 @@ async fn create_agent_session_deferred_mcp_with_global_dir(
         !cli.no_session,
         compaction_settings,
     );
+    if options.compaction_settings.is_none() {
+        agent_session = agent_session.with_compaction_overrides(&config, &selection.model_entry);
+    }
     if let Some(handle) = options.runtime_handle.clone() {
         agent_session = agent_session.with_runtime_handle(handle);
     }
@@ -3981,26 +3939,12 @@ async fn create_agent_session_deferred_mcp_with_global_dir(
             Box::new(crate::todo::TodoTool::new(todo_session)) as Box<dyn crate::tools::Tool>
         ]);
     }
-    // The host picker always exists. Enabling "ask" grants the model the
-    // structured-question tool by exposing this same shared handle in the
-    // schema; disabling it does not remove the host's authorization surface.
+    // Host tools share the picker, even when ask is not in the model's schema.
     let ask_tool_handle = Some(host_ask.clone());
     if enabled_tools.contains(&"ask") {
-        agent_session.agent.extend_tools(vec![
-            Box::new(host_ask.clone()) as Box<dyn crate::tools::Tool>
-        ]);
-    }
-    // Approval prompts bridge through the host picker whether or not the
-    // model-facing ask tool is enabled.
-    if let Some(approval_state) = &options.approval_state
-        && options.tool_approval.is_none()
-    {
         agent_session
             .agent
-            .set_tool_approval(Some(crate::ask::approval_handler_via_ask(
-                host_ask,
-                approval_state.clone(),
-            )));
+            .extend_tools(vec![Box::new(host_ask) as Box<dyn crate::tools::Tool>]);
     }
 
     if has_extensions {
@@ -7257,8 +7201,6 @@ mod tests {
                 keyword_settings: None,
                 max_time: None,
                 turn_recovery: crate::turn_recovery::TurnRecoveryMode::default(),
-                approval_state: None,
-                bash_settings: None,
                 secrets: None,
             },
         );
@@ -7511,8 +7453,6 @@ mod tests {
                 keyword_settings: None,
                 max_time: None,
                 turn_recovery: crate::turn_recovery::TurnRecoveryMode::default(),
-                approval_state: None,
-                bash_settings: None,
                 secrets: None,
             },
         );
@@ -7887,6 +7827,34 @@ mod tests {
         assert!(options.compaction_settings.is_none());
         assert!(options.mcp.is_none());
         assert!(options.extension_flags.is_empty());
+    }
+
+    #[test]
+    fn settings_file_compaction_follows_the_active_model() {
+        let tmp = tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("settings.json"),
+            r#"{"compaction":{"reserveTokens":8192,"keepRecentTokens":15000,
+                "modelOverrides":{"openai/gpt-4o":{"reserveTokens":32000},
+                                  "openai/gpt-4o-mini":{"keepRecentTokens":4321}}}}"#,
+        )
+        .expect("write settings");
+        let mut handle = run_async(create_agent_session_deferred_mcp_with_global_dir(
+            hermetic_session_options(tmp.path()),
+            Some(tmp.path().to_path_buf()),
+        ))
+        .expect("create session");
+        let active = handle.compaction_settings();
+        assert_eq!(
+            (active.reserve_tokens, active.keep_recent_tokens),
+            (32_000, 15_000)
+        );
+        run_async(handle.set_model("openai", "gpt-4o-mini")).expect("switch model");
+        let active = handle.compaction_settings();
+        assert_eq!(
+            (active.reserve_tokens, active.keep_recent_tokens),
+            (8192, 4321)
+        );
     }
 
     #[test]

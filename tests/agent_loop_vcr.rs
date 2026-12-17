@@ -215,8 +215,6 @@ fn agent_loop_openai_vcr_basic() {
             keyword_settings: None,
             max_time: None,
             turn_recovery: TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
             model_accepts_images: true,
         };
@@ -405,8 +403,6 @@ fn agent_loop_anthropic_simple_text() {
             keyword_settings: None,
             max_time: None,
             turn_recovery: TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
             model_accepts_images: true,
         };
@@ -512,8 +508,6 @@ fn agent_loop_anthropic_error_stream() {
             keyword_settings: None,
             max_time: None,
             turn_recovery: TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
             model_accepts_images: true,
         };
@@ -602,8 +596,6 @@ fn agent_loop_anthropic_tool_call_stop() {
             keyword_settings: None,
             max_time: None,
             turn_recovery: TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
             model_accepts_images: true,
         };

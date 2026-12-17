@@ -26,8 +26,8 @@
 //! ```
 //!
 //! `--plan` runs a real read-only planning turn, displays the exact proposal,
-//! and requires typed confirmation before a separate execution turn. Only
-//! scoped file edits are then auto-approved; no process tools are enabled.
+//! and requires typed confirmation before a separate execution turn. That turn
+//! enables edits without path restrictions; no process tools are enabled.
 //! `--save-plan` creates a new saved session and prints its path. `later` or
 //! EOF defers review without execution; `--resume-plan` opens that exact file
 //! from the SAME workspace. Previously approved plans require fresh review.
@@ -97,13 +97,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if invocation != Invocation::Demo {
-        // Plan submission and tool approval are separate decisions. Keep file
-        // mutation denied until this example's explicit human confirmation.
-        options.approval_state = Some(pi::approval::ApprovalState::new(
-            pi::approval::ApprovalMode::AlwaysAsk,
-            false,
-            Vec::new(),
-        ));
         options.enabled_tools = Some(
             [
                 "read",
@@ -317,7 +310,7 @@ fn check_workspace(recorded: &str, workspace: &Path) -> Result<(), io::Error> {
     let recorded = Path::new(recorded);
     if !recorded.is_absolute() || std::fs::canonicalize(recorded)? != workspace {
         return Err(io::Error::other(
-            "resume refused: run from the saved session's original workspace; relative file scopes must not move to another root",
+            "resume refused: run from the saved session's original workspace",
         ));
     }
     Ok(())
@@ -546,7 +539,7 @@ async fn review_and_execute(
         println!("{}", line.escape_debug());
     }
     println!(
-        "\nType approve to accept this plan and allow its scoped file edits, reject to revise it, or later to defer."
+        "\nType approve to run with file edits enabled (not restricted to listed paths), reject to revise, or later to defer."
     );
     std::io::stdout().flush()?;
     // The blocking input guard ends before any await; the review does not.
@@ -576,16 +569,10 @@ async fn review_and_execute(
     // Retain the exact review captured above. Fetching a new one at this point
     // could silently apply an old decision to a replacement submission.
     check_plan_change(&handle.approve_plan_review(owner, review).await?)?;
-    let policy = handle.session().agent.approval_state().ok_or_else(|| {
-        std::io::Error::other("approval policy unavailable; execution was not started")
-    })?;
-    policy.set_plan_yolo(true);
-    let assistant = handle.prompt(
-        "Execute the approved plan pinned in context. Only its declared file edits are permitted.",
-        |_| {},
-    ).await?;
-    let completed =
-        assistant.stop_reason == pi::sdk::StopReason::Stop && !policy.surface_was_unavailable();
+    let assistant = handle
+        .prompt("Execute the approved plan pinned in context.", |_| {})
+        .await?;
+    let completed = assistant.stop_reason == pi::sdk::StopReason::Stop;
     for block in assistant.content {
         if let ContentBlock::Text(text) = block {
             for line in text.text.split('\n') {

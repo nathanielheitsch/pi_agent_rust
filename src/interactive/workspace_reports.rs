@@ -1,8 +1,8 @@
 //! Workspace slash commands shared by the interactive stacks: `/rules`,
-//! `/omfg`, `/commit`, `/review`, `/handoff`, `/approval`, `/advisor`, and
+//! `/omfg`, `/commit`, `/review`, `/handoff`, `/advisor`, and
 //! (default stack) `/memory`, `/hub`, and `/security`. Each takes
-//! what it reads (working directory, session, and approval state) and returns
-//! what to show; the stacks differ only in where they put it.
+//! what it reads (working directory or session) and returns what to show;
+//! the stacks differ only in where they put it.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -589,57 +589,6 @@ fn advisor_with(
     })
 }
 
-/// `/approval [status|always-ask|write|yolo]`. Returns the new mode when it
-/// changed, so the caller can record the transition in the session.
-pub fn approval(
-    state: &crate::approval::ApprovalState,
-    args: &str,
-) -> (Report, Option<crate::approval::ApprovalMode>) {
-    use crate::approval::ApprovalMode;
-    let (mode, message) = match args.trim().to_ascii_lowercase().as_str() {
-        "" | "status" => {
-            let classes = state.dual_confirm_classes();
-            let dual = if classes.is_empty() {
-                String::from("none")
-            } else {
-                classes
-                    .iter()
-                    .map(|c| c.label())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            return (
-                Report::status(format!(
-                    "Approval mode: {} | Dual-confirm classes: {dual}",
-                    state.mode().as_str()
-                )),
-                None,
-            );
-        }
-        "always-ask" | "always_ask" | "always" | "ask" => {
-            (ApprovalMode::AlwaysAsk, "Approval mode set to always-ask")
-        }
-        "write" | "files" => (
-            ApprovalMode::Write,
-            "Approval mode set to write (file mutations auto-approved)",
-        ),
-        "yolo" | "auto-approve" | "auto" | "all" => (
-            ApprovalMode::Yolo,
-            "Approval mode set to yolo (all auto-approved except hard policy gates)",
-        ),
-        other => {
-            return (
-                Report::status(format!(
-                    "Unknown /approval mode {other:?}: use /approval [always-ask|write|yolo|status]"
-                )),
-                None,
-            );
-        }
-    };
-    state.set_mode(mode);
-    (Report::status(message), Some(mode))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,29 +789,6 @@ mod tests {
             advisor_with(&paused, None, "sideways")
                 .status
                 .starts_with("Unknown /advisor subcommand")
-        );
-    }
-
-    #[test]
-    fn approval_sets_modes_and_reports_status() {
-        use crate::approval::{ApprovalMode, ApprovalState};
-        let state = ApprovalState::new(ApprovalMode::AlwaysAsk, false, Vec::new());
-        let (report, changed) = approval(&state, "");
-        assert_eq!(
-            report.status,
-            "Approval mode: always-ask | Dual-confirm classes: none"
-        );
-        assert_eq!(changed, None);
-        let (_, changed) = approval(&state, "yolo");
-        assert_eq!(changed, Some(ApprovalMode::Yolo));
-        assert_eq!(state.mode(), ApprovalMode::Yolo);
-        let (report, changed) = approval(&state, "maybe");
-        assert_eq!(changed, None);
-        assert!(report.status.starts_with("Unknown /approval mode"));
-        assert_eq!(
-            state.mode(),
-            ApprovalMode::Yolo,
-            "an unknown mode changes nothing"
         );
     }
 

@@ -2025,8 +2025,6 @@ fn build_acp_session(
         keyword_settings: options.config.keywords.clone(),
         max_time: cli.max_time.map(Duration::from_secs),
         turn_recovery: options.config.turn_recovery_mode(),
-        approval_state: None,
-        bash_settings: options.config.bash.clone(),
         // Configured vault mode and patterns, as the CLI and SDK apply them.
         secrets: options.config.secrets.clone(),
     };
@@ -2050,6 +2048,7 @@ fn build_acp_session(
     // provider/model at runtime via `session/set_model` (set_provider_model
     // needs the registry to find the target model and resolve its credentials).
     let agent_session = AgentSession::new(agent, session_arc, save_enabled, compaction_settings)
+        .with_compaction_overrides(&options.config, model_entry)
         .with_runtime_handle(options.runtime_handle.clone())
         .with_model_registry(registry.clone())
         .with_auth_storage(auth.clone())
@@ -3708,7 +3707,7 @@ mod tests {
         .expect("ACP system prompt");
         assert!(prompt.contains("acp-skill-marker"), "skills are listed");
         assert!(
-            prompt.contains("Make surgical edits to files (find exact text and replace)"),
+            prompt.contains("Make precise file edits with exact text replacement"),
             "pi's own tool guidance: {prompt}"
         );
         assert!(prompt.contains("via ACP (Agent Client Protocol)"));
@@ -4851,8 +4850,6 @@ mod tests {
                 keyword_settings: None,
                 max_time: None,
                 turn_recovery: crate::turn_recovery::TurnRecoveryMode::default(),
-                approval_state: None,
-                bash_settings: None,
                 secrets: None,
             },
         );

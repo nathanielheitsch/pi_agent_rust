@@ -213,12 +213,7 @@ async fn finish_selection_inner(
         options.max_tokens = Some(selection.model_entry.model.max_tokens);
     }
     if !inputs.preserve_compaction_window {
-        let window = selection.model_entry.model.context_window;
-        session.set_compaction_context_window(if window == 0 {
-            crate::compaction::ResolvedCompactionSettings::default().context_window_tokens
-        } else {
-            window
-        });
+        session.set_compaction_model(&selection.model_entry);
     }
     app::update_session_for_selection(&mut stored, &selection, &candidate_registry);
     drop(stored);

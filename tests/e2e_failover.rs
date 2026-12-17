@@ -300,7 +300,7 @@ fn e2e_print_and_rpc_keep_native_system_prompt_through_retry_and_failover() {
         let isolated_cwd = env.root.canonicalize().expect("canonicalize isolated cwd");
         command.current_dir(&isolated_cwd);
         let expected_cwd = isolated_cwd.display().to_string();
-        let approved_prompt_prefix = format!("{TURN_PROMPT}\nCurrent date and time: ");
+        let expected_prompt = format!("{TURN_PROMPT}\n\n<cwd>\n{expected_cwd}\n</cwd>");
         command.args([
             "--provider",
             "e2eprimary",
@@ -363,24 +363,7 @@ fn e2e_print_and_rpc_keep_native_system_prompt_through_retry_and_failover() {
             let system_prompt = systems[0]
                 .as_str()
                 .expect("system prompt content must be text");
-            let metadata = system_prompt
-                .strip_prefix(&approved_prompt_prefix)
-                .unwrap_or_else(|| panic!("{mode}: unexpected prompt prefix: {system_prompt:?}"));
-            let (date, cwd) = metadata
-                .split_once("\nCurrent working directory: ")
-                .unwrap_or_else(|| {
-                    panic!("{mode}: missing native date/cwd metadata: {metadata:?}")
-                });
-            let parsed_date = chrono::NaiveDate::parse_from_str(date, "%A, %B %-d, %Y")
-                .unwrap_or_else(|error| {
-                    panic!("{mode}: invalid native date metadata {date:?}: {error}")
-                });
-            assert_eq!(
-                parsed_date.format("%A, %B %-d, %Y").to_string(),
-                date,
-                "{mode}: date metadata must use the exact native format"
-            );
-            assert_eq!(cwd, expected_cwd, "{mode}: unexpected cwd metadata");
+            assert_eq!(system_prompt, expected_prompt, "{mode}: unexpected prompt");
             if let Some(first_prompt) = &first_system_prompt {
                 assert_eq!(
                     system_prompt, first_prompt,

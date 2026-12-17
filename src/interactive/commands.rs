@@ -231,7 +231,6 @@ pub enum SlashCommand {
     Undo,
     Redo,
     Usage,
-    Approval,
     Handoff,
     Rules,
     Omfg,
@@ -296,7 +295,6 @@ impl SlashCommand {
             Self::Undo => "/undo",
             Self::Redo => "/redo",
             Self::Usage => "/usage",
-            Self::Approval => "/approval",
             Self::Handoff => "/handoff",
             Self::Review => "/review",
             Self::Rules => "/rules",
@@ -356,7 +354,6 @@ impl SlashCommand {
         Self::Undo,
         Self::Redo,
         Self::Usage,
-        Self::Approval,
         Self::Handoff,
         Self::Review,
         Self::Rules,
@@ -416,7 +413,6 @@ impl SlashCommand {
             "/undo" => Self::Undo,
             "/redo" => Self::Redo,
             "/usage" => Self::Usage,
-            "/approval" => Self::Approval,
             "/handoff" => Self::Handoff,
             "/review" => Self::Review,
             "/rules" => Self::Rules,
@@ -464,7 +460,6 @@ impl SlashCommand {
   /mcp               - Manage MCP servers: list, add, remove, test, trust (Model Context Protocol)
   /plan [approve|reject|off|status] - Enter plan mode / review a submitted plan
   /prewalk [status|off] - Hand off to @smol after planning and the first edit
-  /approval [always-ask|write|yolo|status] - Set or show tool approval mode
   /handoff [to] [path] - Generate structured cross-session/cross-agent handoff brief
   /rules [list|remove|toggle] - Manage time-traveling stream rules (TTSR)
   /add-dir <dir>     - Grant access to an additional workspace root
@@ -1611,12 +1606,7 @@ impl PiApp {
         // over the previous model's limit.
         stream_options.max_tokens = Some(next.model.max_tokens);
         stream_options.thinking_level = Some(next_thinking);
-        if next.model.context_window > 0 {
-            agent_guard
-                .handle
-                .session_mut()
-                .set_compaction_context_window(next.model.context_window);
-        }
+        agent_guard.handle.session_mut().set_compaction_model(next);
         agent_guard
             .handle
             .session()
@@ -1787,12 +1777,10 @@ impl PiApp {
                 .contains(&crate::provider::InputType::Image),
         );
         agent_guard.stream_options_mut().thinking_level = Some(thinking_sync.effective);
-        if target_entry.model.context_window > 0 {
-            agent_guard
-                .handle
-                .session_mut()
-                .set_compaction_context_window(target_entry.model.context_window);
-        }
+        agent_guard
+            .handle
+            .session_mut()
+            .set_compaction_model(&target_entry);
         agent_guard
             .handle
             .session()
@@ -2738,7 +2726,6 @@ impl PiApp {
             SlashCommand::Undo => self.handle_slash_undo(args),
             SlashCommand::Redo => self.handle_slash_redo(args),
             SlashCommand::Usage => self.handle_slash_usage(args),
-            SlashCommand::Approval => self.handle_slash_approval(args),
             SlashCommand::Handoff => self.handle_slash_handoff(args),
             SlashCommand::Rules => self.handle_slash_rules(args),
             SlashCommand::AddDir => self.handle_slash_add_dir(args),
@@ -3513,40 +3500,6 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
             guard.append_custom_entry(
                 "plan_mode".to_string(),
                 Some(serde_json::json!({"mode": mode})),
-            );
-        }
-    }
-
-    fn handle_slash_approval(&mut self, args: &str) -> Option<Cmd> {
-        let approval_state = {
-            let Ok(agent_guard) = self.agent.try_lock() else {
-                self.status_message = Some("Agent is busy".to_string());
-                return None;
-            };
-            agent_guard.approval_state()
-        };
-
-        let Some(state) = approval_state else {
-            self.status_message = Some("Tool approval state not configured".to_string());
-            return None;
-        };
-
-        let (report, changed) = super::workspace_reports::approval(&state, args);
-        if let Some(mode) = changed {
-            Self::log_approval_transition(&self.session, mode);
-        }
-        self.show_workspace_report(report);
-        None
-    }
-
-    fn log_approval_transition(
-        session: &Arc<Mutex<crate::session::Session>>,
-        mode: crate::approval::ApprovalMode,
-    ) {
-        if let Ok(mut guard) = session.try_lock() {
-            guard.append_custom_entry(
-                "approval_mode".to_string(),
-                Some(serde_json::json!({"mode": mode.as_str()})),
             );
         }
     }

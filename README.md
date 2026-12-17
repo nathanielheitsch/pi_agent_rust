@@ -654,29 +654,17 @@ Pi runs in four modes, each suited to different workflows:
 
 **Print mode** sends one message, streams the response to stdout, and exits. Useful for shell scripts and one-off queries.
 
-**Print mode and tool approval.** The approval mode defaults to `always-ask` on
-every surface, including `-p`. The absence of a terminal is not treated as
-consent, so Pi does not quietly auto-approve a scripted run. Print mode also has
-no way to prompt, which means a gated tool call in a default `-p` run is denied.
-Pass `--approval-mode yolo` (or `--yolo`) to auto-approve tool calls, or set
-`approval.mode` in `settings.json`:
+**Tool access.** Pi runs enabled tools without asking before each call, including
+in print mode. By default this can modify files and run commands with your
+account's permissions. Use `--no-tools` for a text-only run or select the tools
+you need, for example:
 
 ```bash
-echo "list the files here" | pi -p --mode json --yolo
+echo "list the files here" | pi -p --mode json --tools ls
 ```
 
-When a run does end with tool calls denied for want of an approval surface, Pi
-exits **3** and explains why on stderr, rather than exiting 0 on a turn that
-silently did nothing. In `--mode json` and `--mode rpc` the same failure also
-arrives as the single machine-readable record described under `--mode`, with
-`"code": "approval.surface_unavailable"`. Exit 3 means specifically "the model
-could not use tools"; exit 1 remains an ordinary failure and exit 2 a usage
-error.
-
-This is a deliberate divergence from the Node Pi CLI, which auto-approves in
-print mode. Legacy Pi is historical context here, not a compatibility
-authority, and inheriting its default would silently grant `bash` and write
-access to any script that never opted in.
+Tool selection is not an OS sandbox. Workspace trust, MCP server authorization,
+tool-specific validation and explicit plan review are separate checks.
 
 **RPC mode** exposes a line-delimited JSON protocol for programmatic control. Clients send commands (`prompt`, `steer`, `follow-up`, `abort`, `get-state`, `compact`) and receive streaming events. This is how IDE extensions and custom frontends integrate with Pi. See [RPC Protocol](#rpc-protocol) for the wire format.
 
@@ -1183,6 +1171,29 @@ Settings are resolved in priority order (first match wins):
 
 This means a CLI flag always overrides a `settings.json` value, and a project-level setting overrides the global one.
 
+### Sharing settings with TypeScript Pi
+
+Keep your existing `~/.pi/agent/settings.json`. In `compaction.modelOverrides`, each key is the exact `provider/model-id` (including slashes within the model ID). `reserveTokens` and `keepRecentTokens` fall back independently to the ordinary compaction values when omitted. Switching models reselects these limits. For example:
+
+```json
+{
+  "compaction": {
+    "reserveTokens": 8192,
+    "keepRecentTokens": 15000,
+    "modelOverrides": {
+      "example/vllm/coder": { "reserveTokens": 131072 }
+    }
+  },
+  "terminal": { "showTerminalProgress": true }
+}
+```
+
+Use `pi --verbose` for startup details about ignored shared settings. Misspelled keys and invalid configuration remain visible normally. `RUST_LOG` overrides the default log filter. Rust uses its own native tool selection (`--tools`), not TypeScript `codemode` or `defaultTools`, and does not use extension changelog state or `treeFilterMode`. TypeScript `defaultProjectTrust` **does not grant native workspace trust**. Review the native prompt or pass `--trust` for a workspace you trust.
+
+Rust also reads missing chat models from `models-store.json` beside `models.json` for providers with a matching native API. The store supplies metadata, **not** credentials, endpoints or headers. Explicit `models.json` settings take precedence.
+
+Standard Pi JSON themes in `themes/` can use variables, hex colors, 256-color indices and terminal defaults. Rust maps the supported tokens to its native palette; it does not reproduce every TypeScript styling option. `terminal.showTerminalProgress` enables a busy indicator in the default interactive UI on terminals supporting OSC 9;4.
+
 ### Resource Resolution
 
 The executable resolves declarative skills, prompt templates, and themes only:
@@ -1202,7 +1213,7 @@ When multiple resources share the same name, the first occurrence wins. Collisio
 
 `--no-skills`, `--no-prompt-templates`, and `--no-themes` disable the corresponding declarative discovery in tiers 2–4, including that category's settings entries. Explicit CLI paths (tier 1) still load, so `pi --no-skills --skill /path/to/skill-a --skill /path/to/skill-b` selects an explicit skill set. There is no `--no-extensions` switch because the executable never hosts Pi extensions.
 
-Project context files are a separate switch. By default pi appends `AGENTS.md` / `CLAUDE.md` from `~/.pi/agent/`, the working directory, and every ancestor directory to the system prompt (plus imported foreign-format workspace rules). `--no-context-files` (or `PI_NO_CONTEXT_FILES=1`) disables that discovery entirely; `--no-skills` does not cover it. Hosts that compose the whole prompt with `--system-prompt` typically pass `--no-context-files --no-skills` together.
+Project context files are a separate switch. By default pi appends `AGENTS.md` / `CLAUDE.md` from `~/.pi/agent/`, the working directory, and every ancestor directory to the system prompt. Importing other tools’ workspace rules is opt-in with `"foreignRules": true`. `--no-context-files` (or `PI_NO_CONTEXT_FILES=1`) disables that discovery entirely; `--no-skills` does not cover it. Hosts that compose the whole prompt with `--system-prompt` typically pass `--no-context-files --no-skills` together.
 
 **Prompt template expansion** supports positional arguments: `$1`, `$2`, `$@` (all args), and slice syntax `${@:start}`, `${@:start:length}`. For example, a template invoked as `/review src/main.rs --strict` receives `src/main.rs` as `$1` and `--strict` as `$2`.
 
@@ -1961,7 +1972,7 @@ The previous stack, built on the `charmed_rust` library family (a Rust port of G
 | `/undo`, `/redo` | Revert/replay file mutations made by tools |
 | `/resume` (`/r`), `/session` (`/info`), `/name`, `/history` | Session picker, info, naming, input history |
 | `/settings`, `/theme`, `/hotkeys` (`/keys`), `/changelog` | Settings UI, themes (incl. `auto`), keybindings, changelog |
-| `/plan`, `/approval`, `/advisor` | Plan mode, approval modes, second-model turn review |
+| `/plan`, `/advisor` | Plan mode and second-model turn review |
 | `/btw <question>`, `/tan <work>` | Ephemeral smol-role side question; background task-role tangential work |
 | `/mcp`, `/usage`, `/rules`, `/omfg` | MCP server status, provider credit/quota, stream rules, grievances |
 | `/export`, `/share`, `/copy` (`/cp`) | HTML export, secret/unlisted GitHub Gist share (not private; anyone with the URL can view it), copy last reply |

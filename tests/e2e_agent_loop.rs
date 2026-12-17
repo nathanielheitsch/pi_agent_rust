@@ -719,8 +719,6 @@ fn run_scenario(
             keyword_settings: None,
             max_time: None,
             turn_recovery: pi::turn_recovery::TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
         };
         let agent = Agent::new(provider, tools, config);
@@ -1013,8 +1011,6 @@ fn context_intelligence_no_mock_harness() {
             keyword_settings: None,
             max_time: None,
             turn_recovery: pi::turn_recovery::TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
         },
     );
@@ -1492,8 +1488,6 @@ fn rpc_partial_tool_call_arguments_grow_during_stream() {
             keyword_settings: None,
             max_time: None,
             turn_recovery: pi::turn_recovery::TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
         };
         let agent = Agent::new(provider, tools, config);

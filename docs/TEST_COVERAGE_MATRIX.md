@@ -50,8 +50,8 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/agent_hub.rs` | Agent hub registry (bd-cv653.5.3): session-scoped roster of spawned child agents | Unit (7 tests); `tests/agent_hub.rs`. |
 | `src/agent_hub/ipc.rs` | Bounded, authenticated local channel from one native child agent to its parent hub: roster, own inbox, parent and peer messages | Unit (8 in-module tests). |
 | `src/app.rs` | App orchestration | Unit; `tests/e2e_cli.rs`, `tests/e2e_rpc.rs`, `tests/main_cli_selection.rs`. |
-| `src/approval.rs` | Tool approval flow | `tests/e2e_plan_mode.rs`, `tests/e2e_rpc.rs` approval paths. |
-| `src/approval/scope.rs` | Approval plan file scoping | Unit; in-module unit tests; `tests/e2e_plan_mode.rs`. |
+| `src/approval.rs` | Visible plan file lists, not permissions | Plan submission tests in `src/plan.rs`. |
+| `src/approval/scope.rs` | Relative path syntax for submitted plans | In-module tests for globs and traversal. |
 | `src/artifact_output.rs` | Artifact output formatting | Unit; covered through agent/tools suites. |
 | `src/ask.rs` | Ask prompts | Interactive coverage via `tests/tui_state.rs` and RPC suites. |
 | `src/ast_tools.rs` | AST tools | `tests/ast_tools.rs`, `tests/e2e_ast_tools.rs`. |

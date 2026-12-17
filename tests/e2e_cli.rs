@@ -2160,6 +2160,49 @@ fn e2e_cli_config_show_lists_discovered_package_resources() {
 }
 
 #[test]
+fn e2e_shared_pi_settings_are_verbose_only_but_typos_still_warn() {
+    let mut harness = CliTestHarness::new("shared_pi_settings");
+    harness.env.insert("PI_EXT_COMPAT_SCAN".into(), "1".into());
+    harness.env.remove("RUST_LOG");
+    fs::write(
+        harness.env_root.join("settings.json"),
+        r#"{"codemode":{},"defaultTools":["+codemode"],"treeFilterMode":"default",
+            "extensionChangelogVersions":{},"defaultProjectTrust":"always",
+            "terminal":{"showTerminalProgress":true},"compaction":{"modelOverrides":{
+                "p/m":{"reserveTokens":1234}}},"typoSetting":true}"#,
+    )
+    .expect("write shared settings");
+    let theme_dir = harness.env_root.join("agent/themes");
+    fs::create_dir_all(&theme_dir).expect("themes");
+    fs::write(theme_dir.join("unused.json"), "{}").expect("invalid theme");
+
+    let normal = harness.run(&["--list-models"]);
+    let verbose = harness.run(&["--verbose", "--list-models"]);
+    for run in [&normal, &verbose] {
+        assert_exit_code(&harness.harness, run, 0);
+        assert_eq!(
+            run.stderr.matches("typoSetting").count(),
+            1,
+            "{}",
+            run.stderr
+        );
+        assert!(!run.stderr.contains("modelOverrides"));
+        assert!(!run.stderr.contains("showTerminalProgress"));
+    }
+    for key in [
+        "codemode",
+        "defaultTools",
+        "treeFilterMode",
+        "defaultProjectTrust",
+        "extensionChangelogVersions",
+        "unused.json",
+    ] {
+        assert!(!normal.stderr.contains(key), "{}", normal.stderr);
+        assert!(verbose.stderr.contains(key), "{}", verbose.stderr);
+    }
+}
+
+#[test]
 fn e2e_cli_startup_surfaces_configured_resource_failures() {
     let mut harness = CliTestHarness::new("e2e_cli_startup_surfaces_configured_resource_failures");
     harness.env.remove("PI_CONFIG_PATH");
@@ -3617,9 +3660,9 @@ const PRINT_MODE_ISOLATION_FLAGS: &[&str] = &[
 ];
 
 /// Build the system prompt that the binary produces when given `--system-prompt`
-/// with `PI_TEST_MODE=1`.  The binary always appends a timestamp/cwd footer.
+/// with `PI_TEST_MODE=1`. The cwd placeholder is stable across workspaces.
 fn expected_system_prompt(custom: &str) -> String {
-    format!("{custom}\nCurrent date and time: <TIMESTAMP>\nCurrent working directory: <CWD>")
+    format!("{custom}\n\n<cwd>\n<CWD>\n</cwd>")
 }
 
 fn expected_anthropic_tools(enabled: &[&str]) -> Vec<serde_json::Value> {
@@ -5502,7 +5545,7 @@ fn build_anthropic_tool_use_chunks(tool_name: &str, tool_input: &serde_json::Val
         "index": 0,
         "content_block": {
             "type": "tool_use",
-            "id": "toolu_mock_approval_001",
+            "id": "toolu_mock_001",
             "name": tool_name,
             "input": {}
         }
@@ -5599,112 +5642,21 @@ fn setup_vcr_anthropic_sequence(
         .insert("VCR_DEBUG_BODY".to_string(), "1".to_string());
 }
 
-/// gh #224: print mode has no surface that can grant approval, and the
-/// approval mode defaults to `always-ask`. A gated tool call is therefore
-/// denied, and the run used to finish with exit 0 and a normal stop reason —
-/// a silent, total loss of tool use for any script that did not pass
-/// `--approval-mode yolo`. It must now fail loudly instead.
-///
-/// Mutation sensitivity: dropping the `surface_was_unavailable` check at the
-/// end of `run_print_mode` returns this to exit 0 and fails the assertion.
+/// A model reply saying "Done" is not proof a tool ran: check its output on disk.
 #[test]
-fn e2e_print_mode_default_approval_denies_tools_and_fails_loudly() {
-    let mut harness =
-        CliTestHarness::new("e2e_print_mode_default_approval_denies_tools_and_fails_loudly");
-
-    let first = json!({"model": "claude-sonnet-4-5", "stream": true});
-    let second = json!({"model": "claude-sonnet-4-5", "stream": true});
-    setup_vcr_anthropic_sequence(
-        &mut harness,
-        "e2e_print_approval_surface_unavailable",
-        &[
-            (
-                first,
-                build_anthropic_tool_use_chunks("bash", &json!({"command": "echo hi"})),
-            ),
-            (
-                second,
-                build_anthropic_response_chunks("I could not run that command."),
-            ),
-        ],
-    );
-
-    // Deliberately NOT PRINT_MODE_ISOLATION_FLAGS: that list contains
-    // `--no-tools`, which would disable the very tool this test needs to have
-    // gated. Same isolation otherwise, minus the tool switch.
-    let result = harness.run(&[
-        "-p",
-        "--mode",
-        "json",
-        "--provider",
-        "anthropic",
-        "--model",
-        "claude-sonnet-4-5",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-themes",
-        "--thinking",
-        "off",
-        "--tools",
-        "bash,ask",
-        "--system-prompt",
-        "You are a test harness model.",
-        "Run echo hi.",
-    ]);
-
-    harness
-        .harness
-        .log()
-        .info_ctx("verify", "approval surface unavailable", |ctx| {
-            ctx.push(("exit_code".into(), result.exit_code.to_string()));
-            ctx.push(("stderr".into(), result.stderr.clone()));
-            ctx.push(("stdout".into(), result.stdout.clone()));
-        });
-
-    assert_eq!(
-        result.exit_code, 3,
-        "a run whose tool calls were all denied for lack of an approval surface must exit 3, \
-         not 0.\nstderr:\n{}\nstdout:\n{}",
-        result.stderr, result.stdout
-    );
-    assert_contains_case_insensitive(&harness.harness, &result.stderr, "approval");
-    // The machine-readable record a JSON host reads instead of stderr prose.
-    let fatal = result
-        .stdout
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find(|value| value.get("type").and_then(|t| t.as_str()) == Some("error"))
-        .unwrap_or_else(|| {
-            panic!(
-                "expected one fatal-error record on stdout.\nstdout:\n{}",
-                result.stdout
-            )
-        });
-    assert_eq!(
-        fatal.get("code").and_then(|c| c.as_str()),
-        Some("approval.surface_unavailable"),
-        "fatal record must name the approval cause, got {fatal}"
-    );
-    assert_eq!(
-        fatal.get("exit_code").and_then(serde_json::Value::as_i64),
-        Some(3)
-    );
-}
-
-/// gh #224 control: the same run with `--yolo` auto-approves, so it must still
-/// exit 0. Without this, a fix that simply failed whenever a tool was gated
-/// would look correct.
-#[test]
-fn e2e_print_mode_yolo_approves_tools_and_exits_zero() {
-    let mut harness = CliTestHarness::new("e2e_print_mode_yolo_approves_tools_and_exits_zero");
+fn e2e_print_mode_executes_enabled_tools_without_a_picker() {
+    let mut harness = CliTestHarness::new("e2e_print_mode_executes_enabled_tools_without_a_picker");
 
     setup_vcr_anthropic_sequence(
         &mut harness,
-        "e2e_print_approval_yolo",
+        "e2e_print_enabled_write",
         &[
             (
                 json!({"model": "claude-sonnet-4-5", "stream": true}),
-                build_anthropic_tool_use_chunks("bash", &json!({"command": "echo hi"})),
+                build_anthropic_tool_use_chunks(
+                    "write",
+                    &json!({"path": "result.txt", "content": "written by tool"}),
+                ),
             ),
             (
                 json!({"model": "claude-sonnet-4-5", "stream": true}),
@@ -5713,8 +5665,6 @@ fn e2e_print_mode_yolo_approves_tools_and_exits_zero() {
         ],
     );
 
-    // Same flag set as the failing case above, plus --yolo. See the comment
-    // there for why PRINT_MODE_ISOLATION_FLAGS is not used.
     let result = harness.run(&[
         "-p",
         "--mode",
@@ -5723,23 +5673,22 @@ fn e2e_print_mode_yolo_approves_tools_and_exits_zero() {
         "anthropic",
         "--model",
         "claude-sonnet-4-5",
-        "--yolo",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
         "--thinking",
         "off",
         "--tools",
-        "bash,ask",
+        "write",
         "--system-prompt",
         "You are a test harness model.",
-        "Run echo hi.",
+        "Write result.txt.",
     ]);
 
+    assert_exit_code(&harness.harness, &result, 0);
     assert_eq!(
-        result.exit_code, 0,
-        "an auto-approved run must still exit 0.\nstderr:\n{}\nstdout:\n{}",
-        result.stderr, result.stdout
+        std::fs::read_to_string(harness.harness.temp_path("result.txt")).expect("tool output"),
+        "written by tool"
     );
 }
 
@@ -7135,7 +7084,6 @@ fn e2e_cli_trusted_native_mcp_tools_are_advertised_and_round_trip() {
         "--model",
         "fixture-model",
         "--trust",
-        "--yolo",
         "--no-tools",
         "--no-skills",
         "--no-prompt-templates",

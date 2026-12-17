@@ -45,7 +45,7 @@
                 "content": [{ "type": "text", "text": "Say hello in three languages." }]
               }
             ],
-            "system": "Reply with multilingual text.\nCurrent date and time: <TIMESTAMP>\nCurrent working directory: <CWD>",
+            "system": "Reply with multilingual text.\n\n<cwd>\n<CWD>\n</cwd>",
             "max_tokens": 64000,
             "stream": true
           }

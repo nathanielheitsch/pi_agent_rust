@@ -7,7 +7,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use chrono::{Datelike, Local};
 use glob::Pattern;
 use thiserror::Error;
 
@@ -224,27 +223,31 @@ pub fn build_system_prompt(
     let discoverable_index = crate::xdev::prompt_index_for(enabled_tools, Some(config));
     if !discoverable_index.is_empty() && !has_custom_prompt {
         prompt.push_str(
-            "\n\nAdditional tools are available via the `xdev` dispatcher (not in your schema):\n",
+            "\n\n<discovery>\nAdditional tools are available via the `xdev` dispatcher (not in your schema):\n",
         );
         for (name, line) in &discoverable_index {
             let _ = std::fmt::Write::write_fmt(&mut prompt, format_args!("- {name}: {line}\n"));
         }
         prompt.push_str(
-            "Use `xdev` with action describe/run/promote to inspect, call, or promote them.\n",
+            "Use `xdev` with action describe/run/promote to inspect, call, or promote them.\n</discovery>",
         );
     }
 
     if let Some(append_prompt) = append_prompt {
-        prompt.push_str("\n\n");
-        prompt.push_str(&append_prompt);
+        let _ = write!(prompt, "\n\n<addendum>\n{append_prompt}\n</addendum>");
     }
 
     if !context_files.is_empty() {
-        prompt.push_str("\n\n# Project Context\n\n");
-        prompt.push_str("Project-specific instructions and guidelines:\n\n");
+        prompt.push_str("\n\n<project_context>\nProject-specific instructions and guidelines:");
         for file in &context_files {
-            let _ = write!(prompt, "## {}\n\n{}\n\n", file.path, file.content);
+            let _ = write!(
+                prompt,
+                "\n\n<project_instructions path=\"{}\">\n{}\n</project_instructions>",
+                crate::resources::escape_xml(&file.path),
+                file.content
+            );
         }
+        prompt.push_str("\n</project_context>");
     }
 
     // Foreign-format rules import (bd-cv653.6.2): always-apply rules join the
@@ -271,26 +274,28 @@ pub fn build_system_prompt(
         prompt.push_str(&model);
     }
 
-    if let Some(skills_prompt) = skills_prompt {
-        prompt.push_str(skills_prompt);
+    if let Some(section) = skills_prompt_section(skills_prompt) {
+        prompt.push_str(&section);
     }
 
-    let date_time = if test_mode {
-        "<TIMESTAMP>".to_string()
-    } else {
-        format_current_datetime()
-    };
-    let _ = write!(prompt, "\nCurrent date and time: {date_time}");
     if include_cwd {
         let cwd_display = if test_mode {
             "<CWD>".to_string()
         } else {
             cwd.display().to_string()
         };
-        let _ = write!(prompt, "\nCurrent working directory: {cwd_display}");
+        let _ = write!(prompt, "\n\n<cwd>\n{cwd_display}\n</cwd>");
     }
 
     Ok(prompt)
+}
+
+/// The initial prompt and /skillful must add and remove the same bytes.
+pub(crate) fn skills_prompt_section(skills: Option<&str>) -> Option<String> {
+    skills
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|skills| format!("\n\n<skills>\n{skills}\n</skills>"))
 }
 
 fn resolve_prompt_input(
@@ -328,105 +333,75 @@ fn default_system_prompt(enabled_tools: &[&str], package_dir: &Path) -> String {
         ("bash", "Execute bash commands (ls, grep, find, etc.)"),
         (
             "edit",
-            "Make surgical edits to files (find exact text and replace)",
+            "Make precise file edits with exact text replacement",
         ),
         ("write", "Create or overwrite files"),
         (
             "grep",
-            "Search file contents for patterns (respects .gitignore, supports hashline=true for use with hashline_edit)",
+            "Search file contents for patterns (respects .gitignore)",
         ),
         ("find", "Find files by glob pattern (respects .gitignore)"),
         ("ls", "List directory contents"),
         (
             "hashline_edit",
-            "Apply precise file edits using LINE#HASH tags from read or grep with hashline=true",
+            "Apply precise edits at LINE#HASH anchors from the latest file contents",
         ),
+        ("subagent", "Delegate isolated work to a child agent"),
         (
-            "subagent",
-            "Delegate isolated work to a named Rust Pi child agent; supports single, bounded parallel, and chained workflows",
+            "xdev",
+            "Discover and run tools that are not in the live schema",
         ),
-        (
-            "current_time",
-            "Get the host's current wall-clock time (UTC and local ISO-8601, offset, Unix epoch, weekday); takes no arguments",
-        ),
+        ("current_time", "Get the host's current wall-clock time"),
     ];
-
-    let mut tools = Vec::new();
-    for tool in enabled_tools {
-        if let Some((_, description)) = tool_descriptions.iter().find(|(name, _)| name == tool) {
-            tools.push(format!("- {tool}: {description}"));
-        }
-    }
-
-    let tools_list = if tools.is_empty() {
+    let tools = enabled_tools
+        .iter()
+        .filter_map(|tool| {
+            tool_descriptions
+                .iter()
+                .find(|(name, _)| name == tool)
+                .map(|(_, description)| format!("- {tool}: {description}"))
+        })
+        .collect::<Vec<_>>();
+    let tools = if tools.is_empty() {
         "(none)".to_string()
     } else {
         tools.join("\n")
     };
 
-    let has_tool = |name: &str| enabled_tools.contains(&name);
-    let has_bash = has_tool("bash");
-    let has_edit = has_tool("edit");
-    let has_write = has_tool("write");
-    let has_grep = has_tool("grep");
-    let has_find = has_tool("find");
-    let has_ls = has_tool("ls");
-    let has_read = has_tool("read");
-    let has_hashline_edit = has_tool("hashline_edit");
-
-    let mut guidelines_list = Vec::new();
-    if has_bash && !has_grep && !has_find && !has_ls {
-        guidelines_list.push("Use bash for file operations like ls, rg, find");
-    } else if has_bash && (has_grep || has_find || has_ls) {
-        guidelines_list.push(
-            "Prefer grep/find/ls tools over bash for file exploration (faster, respects .gitignore)",
-        );
+    let mut rules = Vec::new();
+    if enabled_tools.contains(&"bash")
+        && !enabled_tools
+            .iter()
+            .any(|t| matches!(*t, "grep" | "find" | "ls"))
+    {
+        rules.push("Use bash for file operations like ls, rg, find");
     }
-
-    if has_read && has_edit {
-        guidelines_list.push(
-            "Use read to examine files before editing. You must use this tool instead of cat or sed.",
-        );
+    for tool in enabled_tools {
+        match *tool {
+            "read" => rules.push("Use read to examine files instead of cat or sed."),
+            "write" => rules.push("Use write only for new files or complete rewrites."),
+            "edit" => rules.push("Use edit for targeted changes. Match oldText uniquely."),
+            "hashline_edit" if enabled_tools.contains(&"read") => {
+                rules.push("Use read with hashline=true to get current LINE#HASH anchors for hashline_edit.");
+            }
+            _ => {}
+        }
     }
-    if has_edit {
-        guidelines_list.push("Use edit for precise changes (old text must match exactly)");
-    }
-    if has_hashline_edit && has_read {
-        guidelines_list.push(
-            "For large files or complex multi-site edits, use read or grep with hashline=true to get LINE#HASH tags, then use hashline_edit for precise line-addressed edits",
-        );
-    }
-    if has_write {
-        guidelines_list.push("Use write only for new files or complete rewrites");
-    }
-    if has_edit || has_write {
-        guidelines_list.push(
-            "When summarizing your actions, output plain text directly - do NOT use cat or bash to display what you did",
-        );
-    }
-    if has_tool("current_time") {
-        // The prompt carries only the date (#103); point the model at the
-        // clock for anything time-of-day dependent (#207).
-        guidelines_list.push(
-            "The date below is not a clock: call current_time whenever a task depends on the current time of day",
-        );
-    }
-
-    guidelines_list.push("Be concise in your responses");
-    guidelines_list.push("Show file paths clearly when working with files");
-
-    let guidelines = guidelines_list
+    rules.push("Be concise in your responses");
+    rules.push("Show file paths clearly when working with files");
+    let rules = rules
         .iter()
-        .map(|g| format!("- {g}"))
+        .map(|rule| format!("- {rule}"))
         .collect::<Vec<_>>()
         .join("\n");
 
     let mut prompt = format!(
-        "You are an expert coding assistant operating inside pi, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files.\n\nAvailable tools:\n{tools_list}\n\nIn addition to the tools above, you may have access to other custom tools depending on the project.\n\nGuidelines:\n{guidelines}"
+        "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.\n\n<tools>\n{tools}\n\nAdditional tools may be available.\n</tools>\n\n<rules>\n{rules}\n</rules>"
     );
     if let Some(docs) = pi_docs_prompt_section(&stable_package_dir(package_dir, None)) {
-        prompt.push_str("\n\n");
+        prompt.push_str("\n\n<docs>\n");
         prompt.push_str(&docs);
+        prompt.push_str("\n</docs>");
     }
     prompt
 }
@@ -486,7 +461,7 @@ fn pi_docs_prompt_section(package_dir: &Path) -> Option<String> {
     let exists_file = |relative: &str| -> bool { docs.join(relative).is_file() };
 
     let mut lines = vec![String::from(
-        "Pi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI):",
+        "Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):",
     )];
     if has_readme {
         lines.push(format!("- Main documentation: {}", readme.display()));
@@ -602,22 +577,6 @@ fn load_context_file_from_dir(dir: &Path) -> Option<ContextFile> {
         }
     }
     None
-}
-
-fn format_current_datetime() -> String {
-    // Date only — deliberately no clock time. This string is part of the cached
-    // system-prompt prefix; a per-second timestamp would invalidate the
-    // provider's prompt/KV cache on every request (higher latency + cost). Date
-    // granularity keeps the prefix stable within a day while still giving the
-    // model the current date. (#103)
-    let now = Local::now();
-    format!(
-        "{}, {} {}, {}",
-        now.format("%A"),
-        now.format("%B"),
-        now.day(),
-        now.year()
-    )
 }
 
 /// Match scoped-only entries without conflating two declared provider IDs.
@@ -1886,7 +1845,8 @@ pub fn resolve_startup_model_scope(
         .api_key
         .as_deref()
         .is_some_and(|key| !key.trim().is_empty());
-    let resolved = resolve_model_scope(patterns, registry, allow_missing_keys);
+    let resolved =
+        resolve_scope_patterns(patterns, registry, allow_missing_keys, cli.models.is_some());
     let had_candidates = !resolved.is_empty();
     let scope_override = config
         .model_scope_overrides
@@ -1938,6 +1898,37 @@ pub fn resolve_model_scope(
     registry: &ModelRegistry,
     allow_missing_keys: bool,
 ) -> Vec<ScopedModel> {
+    resolve_scope_patterns(patterns, registry, allow_missing_keys, true)
+}
+
+fn resolve_scope_patterns(
+    patterns: &[String],
+    registry: &ModelRegistry,
+    allow_missing_keys: bool,
+    explicit: bool,
+) -> Vec<ScopedModel> {
+    // Bootstrap and the FTUI session both validate the scope. A partial
+    // settings match is routine across hosts with different credentials;
+    // an empty scope still fails in resolve_startup_model_scope.
+    let unmatched = |pattern: &str| {
+        let source = if explicit {
+            "--models"
+        } else {
+            "enabledModels"
+        };
+        if !crate::config::first_report_of(source, pattern) {
+            return;
+        }
+        if explicit {
+            eprintln!("Warning: No models match pattern \"{pattern}\"");
+        } else {
+            tracing::info!(
+                target: crate::config::USER_DIAGNOSTIC_TARGET,
+                pattern,
+                "No available model matches enabledModels pattern"
+            );
+        }
+    };
     let available_models = if allow_missing_keys {
         registry.models().to_vec()
     } else {
@@ -1985,7 +1976,7 @@ pub fn resolve_model_scope(
             }
 
             if !matched_any {
-                eprintln!("Warning: No models match pattern \"{pattern}\"");
+                unmatched(pattern);
             }
             continue;
         }
@@ -2009,7 +2000,7 @@ pub fn resolve_model_scope(
                 });
             }
         } else {
-            eprintln!("Warning: No models match pattern \"{pattern}\"");
+            unmatched(pattern);
         }
     }
 
@@ -5561,6 +5552,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn default_system_prompt_uses_standard_pi_sections_and_only_enabled_tools() {
+        let dir = tempdir().expect("tempdir");
+        let prompt = default_system_prompt(&["read", "hashline_edit"], dir.path());
+
+        assert!(prompt.starts_with(
+            "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.\n\n<tools>\n- read: Read file contents\n- hashline_edit:"
+        ));
+        assert!(prompt.contains("</tools>\n\n<rules>"));
+        assert!(prompt.contains("Use read with hashline=true"));
+        assert!(!prompt.contains("grep"));
+        assert!(!prompt.contains("- bash:"));
+        assert!(!prompt.contains("Current date and time"));
+        assert!(!prompt.contains("expert coding assistant"));
+        assert!(!prompt.contains("must use this tool instead of cat or sed"));
+    }
+
     /// gh #183 + bd-jtehj: the default prompt must list each documentation
     /// surface and topic file only when it actually exists.
     #[test]
@@ -5573,7 +5581,7 @@ mod tests {
         );
         assert!(!prompt.contains("README.md"));
         assert!(!prompt.contains("docs/extensions.md"));
-        assert!(prompt.ends_with("- Show file paths clearly when working with files"));
+        assert!(prompt.ends_with("- Show file paths clearly when working with files\n</rules>"));
 
         // A package dir that does not exist at all behaves the same.
         let missing = dir.path().join("does-not-exist");

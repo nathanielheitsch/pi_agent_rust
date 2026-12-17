@@ -9017,12 +9017,7 @@ impl Tool for BashTool {
             .map_or(self.cwd.as_path(), bash_session::ShellTransaction::cwd);
         let mut mediation_warning = None;
 
-        // Mediation gate (bd-cv653.1.7): classify before spawn against
-        // `bash.mediation`. This runs on the execution path, so it applies
-        // whatever the approval mode said — including yolo — and `off` is
-        // byte-identical to the pre-mediation path. (`bash.mediationForced`
-        // was meant to select this; it turned out to be the only behaviour,
-        // and nothing reads the field. See `config::BashSettings`.)
+        // Apply explicitly configured bash mediation before spawning the shell.
         if let Some(mediation) = &self.mediation {
             let mode =
                 crate::bash_mediation::MediationMode::from_setting(mediation.mediation.as_deref());

@@ -136,18 +136,6 @@ pub struct Cli {
     #[arg(long)]
     pub plan_mode: bool,
 
-    /// Auto-approve submitted plans without review (unattended runs).
-    #[arg(long)]
-    pub plan_yolo: bool,
-
-    /// Tool approval mode: always-ask (default), write, or yolo (bd-cv653.3.19).
-    #[arg(long, value_parser = ["always-ask", "write", "yolo"])]
-    pub approval_mode: Option<String>,
-
-    /// Shorthand alias for --approval-mode yolo (bd-cv653.3.19).
-    #[arg(long, alias = "auto-approve")]
-    pub yolo: bool,
-
     /// HTTP request timeout in seconds for provider API calls.
     ///
     /// Bounds connect + request + first-response-header latency for each
@@ -278,7 +266,7 @@ pub struct Cli {
     #[arg(long)]
     pub acp: bool,
 
-    /// Force verbose startup
+    /// Explain ignored shared Pi settings and optional startup resources on stderr
     #[arg(long)]
     pub verbose: bool,
 

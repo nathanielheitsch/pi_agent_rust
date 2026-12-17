@@ -2607,6 +2607,7 @@ mod tests {
                         reserve_tokens: None,
                         keep_recent_tokens: None,
                         mode: None,
+                        ..Default::default()
                     }),
                     ..Config::default()
                 },

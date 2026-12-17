@@ -112,6 +112,92 @@ pub struct UiColors {
     pub cursor: String,
 }
 
+/// Standard Pi themes keep both UI and syntax tokens in `colors`. Resolve
+/// only the tokens used by the native palette, not arbitrary extra metadata.
+fn pi_theme(document: &serde_json::Value) -> Result<Theme> {
+    let mut theme = Theme::detected();
+    let name = document["name"]
+        .as_str()
+        .ok_or_else(|| Error::validation("Missing Pi theme name"))?;
+    theme.name = name.to_string();
+    let vars = &document["vars"];
+    let colors = &document["colors"];
+    let assign = |key: &str, target: &mut String| -> Result<()> {
+        let value = colors
+            .get(key)
+            .ok_or_else(|| Error::validation(format!("Missing Pi theme color: {key}")))?;
+        resolve_pi_color(value, vars, target)
+    };
+    assign("text", &mut theme.colors.foreground)?;
+    assign("accent", &mut theme.colors.accent)?;
+    assign("success", &mut theme.colors.success)?;
+    assign("warning", &mut theme.colors.warning)?;
+    assign("error", &mut theme.colors.error)?;
+    assign("muted", &mut theme.colors.muted)?;
+    assign("border", &mut theme.ui.border)?;
+    assign("selectedBg", &mut theme.ui.selection)?;
+    assign("syntaxKeyword", &mut theme.syntax.keyword)?;
+    assign("syntaxString", &mut theme.syntax.string)?;
+    assign("syntaxNumber", &mut theme.syntax.number)?;
+    assign("syntaxComment", &mut theme.syntax.comment)?;
+    assign("syntaxFunction", &mut theme.syntax.function)?;
+    theme.ui.cursor.clone_from(&theme.colors.foreground);
+    // Pi normally leaves the terminal background alone. Native renderers
+    // need a concrete color, so prefer the theme's own canvas when present.
+    if let Some(bg) = document["export"].get("pageBg").or_else(|| vars.get("bg")) {
+        resolve_pi_color(bg, vars, &mut theme.colors.background)?;
+    }
+    Ok(theme)
+}
+
+fn resolve_pi_color<'a>(
+    mut value: &'a serde_json::Value,
+    vars: &'a serde_json::Value,
+    target: &mut String,
+) -> Result<()> {
+    // No recursion on user data. Empty strings mean terminal default.
+    for _ in 0..32 {
+        if let Some(index) = value.as_u64().and_then(|v| u8::try_from(v).ok()) {
+            *target = indexed_color(index);
+            return Ok(());
+        }
+        let Some(token) = value.as_str() else {
+            return Err(Error::validation("Expected a Pi color or index 0..255"));
+        };
+        if token.is_empty() {
+            return Ok(());
+        }
+        if parse_hex_color(token).is_some() {
+            token.clone_into(target);
+            return Ok(());
+        }
+        value = vars
+            .get(token)
+            .ok_or_else(|| Error::validation("Unknown Pi theme color variable"))?;
+    }
+    Err(Error::validation(
+        "Cyclic or excessively deep Pi theme color",
+    ))
+}
+
+fn indexed_color(index: u8) -> String {
+    const BASIC: [&str; 16] = [
+        "#000000", "#800000", "#008000", "#808000", "#000080", "#800080", "#008080", "#c0c0c0",
+        "#808080", "#ff0000", "#00ff00", "#ffff00", "#0000ff", "#ff00ff", "#00ffff", "#ffffff",
+    ];
+    if index < 16 {
+        return BASIC[usize::from(index)].to_string();
+    }
+    if index >= 232 {
+        let gray = 8 + (index - 232) * 10;
+        return format!("#{gray:02x}{gray:02x}{gray:02x}");
+    }
+    let n = index - 16;
+    let component = |v: u8| [0, 95, 135, 175, 215, 255][usize::from(v)];
+    let (r, g, b) = (component(n / 36), component(n / 6 % 6), component(n % 6));
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
 /// Terminal background classification used for theme auto-detection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalBackground {
@@ -384,7 +470,14 @@ impl Theme {
     /// Load a theme from a JSON file.
     pub fn load(path: &Path) -> Result<Self> {
         let content = read_theme_file_bounded(path)?;
-        let theme: Self = serde_json::from_str(&content)?;
+        let document: serde_json::Value = serde_json::from_str(&content)?;
+        let theme = if document["colors"].get("text").is_some()
+            && document["colors"].get("foreground").is_none()
+        {
+            pi_theme(&document)?
+        } else {
+            serde_json::from_value(document)?
+        };
         theme.validate()?;
         Ok(theme)
     }
@@ -681,6 +774,38 @@ pub(crate) fn parse_hex_color(value: &str) -> Option<(u8, u8, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_standard_pi_tokens_and_reject_bad_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.json");
+        let mut doc = serde_json::json!({
+            "name": "shared",
+            "vars": {"fg": "#eeeeee", "brand": "sky", "sky": 33, "bg": "#111111"},
+            "colors": {
+                "text":"fg", "accent":"brand", "border":0, "selectedBg":232,
+                "success":2, "warning":3, "error":1, "muted":8, "syntaxKeyword":"brand",
+                "syntaxString":"", "syntaxNumber":255, "syntaxComment":8, "syntaxFunction":15
+            }
+        });
+        let load = |doc: &serde_json::Value| {
+            fs::write(&path, doc.to_string()).unwrap();
+            Theme::load(&path)
+        };
+        let theme = load(&doc).unwrap();
+        assert_eq!(theme.colors.accent, "#0087ff");
+        assert_eq!(theme.colors.background, "#111111");
+        assert_eq!(theme.ui.selection, "#080808");
+        assert_eq!(theme.syntax.number, "#eeeeee");
+        for token in [
+            serde_json::json!("brand"),
+            serde_json::json!("absent"),
+            serde_json::json!(256),
+        ] {
+            doc["vars"]["sky"] = token;
+            assert!(load(&doc).is_err());
+        }
+    }
 
     #[test]
     fn load_valid_theme_json() {

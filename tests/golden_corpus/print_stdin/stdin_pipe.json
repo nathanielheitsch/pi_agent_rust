@@ -43,7 +43,7 @@
                 "content": [{ "type": "text", "text": "Hello from stdin pipe content." }]
               }
             ],
-            "system": "Echo test.\nCurrent date and time: <TIMESTAMP>\nCurrent working directory: <CWD>",
+            "system": "Echo test.\n\n<cwd>\n<CWD>\n</cwd>",
             "max_tokens": 64000,
             "stream": true
           }

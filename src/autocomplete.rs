@@ -965,10 +965,6 @@ const fn builtin_slash_commands() -> &'static [BuiltinSlashCommand] {
             description: "Show provider credit/quota usage",
         },
         BuiltinSlashCommand {
-            name: "approval",
-            description: "Show or change the tool approval mode",
-        },
-        BuiltinSlashCommand {
             name: "handoff",
             description: "Emit a handoff document for the next agent",
         },

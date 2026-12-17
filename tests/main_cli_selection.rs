@@ -382,6 +382,21 @@ fn select_model_and_thinking_falls_back_to_available_models_when_no_defaults() {
 }
 
 #[test]
+fn retired_tool_approval_options_are_not_accepted() {
+    for flag in ["--approval-mode", "--yolo", "--auto-approve", "--plan-yolo"] {
+        let error = cli::Cli::try_parse_from(["pi", flag]).expect_err("retired option");
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{flag}");
+    }
+}
+
+#[test]
+fn foreign_workspace_instructions_require_opt_in() {
+    assert!(!Config::default().foreign_rules_enabled());
+    let config: Config = serde_json::from_str(r#"{"foreignRules":true}"#).expect("config");
+    assert!(config.foreign_rules_enabled());
+}
+
+#[test]
 fn build_system_prompt_includes_custom_append_context_and_skills() {
     let harness = TestHarness::new("build_system_prompt_includes_custom_append_context_and_skills");
     let global_dir = harness.create_dir("global");
@@ -423,16 +438,17 @@ fn build_system_prompt_includes_custom_append_context_and_skills() {
         ctx.push(("cwd".into(), project_dir.join("sub").display().to_string()));
     });
 
-    assert!(prompt.contains("CUSTOM PROMPT"));
-    assert!(prompt.contains("APPEND PROMPT"));
-    assert!(prompt.contains("# Project Context"));
+    assert!(prompt.starts_with("CUSTOM PROMPT\n\n<addendum>\nAPPEND PROMPT\n</addendum>"));
+    assert!(prompt.contains("<project_context>"));
+    assert!(prompt.contains("<project_instructions path=\""));
+    assert!(prompt.contains("</project_instructions>\n</project_context>"));
     assert!(prompt.contains("GLOBAL"));
     assert!(prompt.contains("ROOT"));
     assert!(prompt.contains("SUB"));
-    assert!(prompt.contains("# Skills"));
-    assert!(prompt.contains("Current date and time:"));
+    assert!(prompt.contains("<skills>\n# Skills\n- foo\n</skills>"));
+    assert!(!prompt.contains("Current date and time:"));
     assert!(prompt.contains(&format!(
-        "Current working directory: {}",
+        "<cwd>\n{}\n</cwd>",
         project_dir.join("sub").display()
     )));
 
@@ -471,12 +487,12 @@ fn build_system_prompt_test_mode_suppresses_ambient_project_context() {
     .expect("build system prompt");
 
     assert!(prompt.contains("CUSTOM PROMPT"));
-    assert!(!prompt.contains("# Project Context"));
+    assert!(!prompt.contains("<project_context>"));
     assert!(!prompt.contains("GLOBAL"));
     assert!(!prompt.contains("ROOT"));
     assert!(!prompt.contains("SUB"));
-    assert!(prompt.contains("Current date and time: <TIMESTAMP>"));
-    assert!(prompt.contains("Current working directory: <CWD>"));
+    assert!(!prompt.contains("<TIMESTAMP>"));
+    assert!(prompt.contains("<cwd>\n<CWD>\n</cwd>"));
 }
 
 /// gh #216: `--no-context-files` suppresses AGENTS.md / CLAUDE.md discovery
@@ -511,7 +527,7 @@ fn build_system_prompt_no_context_files_flag_suppresses_ambient_project_context(
         &Config::default(),
     )
     .expect("build system prompt");
-    assert!(prompt.contains("# Project Context"));
+    assert!(prompt.contains("<project_context>"));
     assert!(prompt.contains("GLOBAL"));
     assert!(prompt.contains("ROOT"));
     assert!(prompt.contains("SUB"));
@@ -541,11 +557,11 @@ fn build_system_prompt_no_context_files_flag_suppresses_ambient_project_context(
     assert!(prompt.contains("CUSTOM PROMPT"));
     assert!(prompt.contains("APPEND PROMPT"));
     assert!(prompt.contains("# Skills"));
-    assert!(!prompt.contains("# Project Context"));
+    assert!(!prompt.contains("<project_context>"));
     assert!(!prompt.contains("GLOBAL"));
     assert!(!prompt.contains("ROOT"));
     assert!(!prompt.contains("SUB"));
-    assert!(prompt.contains("Current date and time:"));
+    assert!(!prompt.contains("Current date and time:"));
 }
 
 #[test]

@@ -892,8 +892,8 @@ fn build_system_prompt_test_mode_uses_placeholders() {
         &pi::config::Config::default(),
     )
     .expect("build system prompt");
-    assert!(prompt.contains("<TIMESTAMP>"));
-    assert!(prompt.contains("<CWD>"));
+    assert!(!prompt.contains("<TIMESTAMP>"));
+    assert!(prompt.contains("<cwd>\n<CWD>\n</cwd>"));
     assert!(!prompt.contains("/tmp/test_cwd"));
 }
 

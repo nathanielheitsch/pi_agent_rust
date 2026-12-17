@@ -2182,7 +2182,7 @@ fn e2e_ftui_tan_delivers_its_summary_to_the_parent_turn() {
     let settings_path = env_root.join("settings.json");
     std::fs::write(
         &settings_path,
-        r#"{"modelRoles":{"task":"tan-role/task-model"},"checkForUpdates":false,"approval":{"mode":"yolo"}}"#,
+        r#"{"modelRoles":{"task":"tan-role/task-model"},"checkForUpdates":false}"#,
     )
     .expect("write settings");
 

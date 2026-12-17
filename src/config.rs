@@ -111,8 +111,6 @@ pub struct Config {
     pub advisor: Option<AdvisorSettings>,
     /// LSP tool settings (bd-cv653.1.1).
     pub lsp: Option<LspSettings>,
-    /// Approval mode settings (bd-cv653.3.19).
-    pub approval: Option<ApprovalSettings>,
     /// hashline-edit tool settings (pi-hashline-edit defaults).
     pub hashline: Option<HashlineSettings>,
     /// MCP settings slot; per-server `mcp.json` `timeout_ms` still wins.
@@ -179,7 +177,7 @@ pub struct Config {
     /// Import rules from other tools' native config files found in the
     /// workspace — Cursor MDC/.cursorrules, Cline, Copilot instructions,
     /// Windsurf, GEMINI.md (bd-cv653.6.2). Read-only; native AGENTS.md /
-    /// CLAUDE.md conventions always win. Default `true`.
+    /// CLAUDE.md conventions always win. Default `false`.
     #[serde(alias = "foreignRules")]
     pub foreign_rules: Option<bool>,
     /// How the `ask` tool resolves in non-interactive sessions
@@ -384,6 +382,16 @@ pub struct ResolvedExtensionRisk {
     pub settings: crate::extensions::RuntimeRiskConfig,
 }
 
+/// Standard Pi keys use the full provider/model ID, including any slashes in the ID.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CompactionTokenOverride {
+    #[serde(alias = "reserve_tokens")]
+    pub reserve_tokens: Option<u32>,
+    #[serde(alias = "keep_recent_tokens")]
+    pub keep_recent_tokens: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompactionSettings {
@@ -394,10 +402,29 @@ pub struct CompactionSettings {
     pub reserve_tokens: Option<u32>,
     #[serde(alias = "keepRecentTokens")]
     pub keep_recent_tokens: Option<u32>,
+    #[serde(rename = "modelOverrides", alias = "model_overrides")]
+    pub model_overrides: std::collections::BTreeMap<String, CompactionTokenOverride>,
     /// Compaction output rendering: "text" (default) | "snapcompact"
     /// (bd-cv653.7.6).
     #[serde(alias = "mode")]
     pub mode: Option<crate::compaction::CompactionRenderMode>,
+}
+
+impl CompactionSettings {
+    #[must_use]
+    pub fn tokens_for(&self, provider: &str, model: &str) -> (u32, u32) {
+        let entry = self.model_overrides.get(&format!("{provider}/{model}"));
+        (
+            entry
+                .and_then(|item| item.reserve_tokens)
+                .or(self.reserve_tokens)
+                .unwrap_or(16_384),
+            entry
+                .and_then(|item| item.keep_recent_tokens)
+                .or(self.keep_recent_tokens)
+                .unwrap_or(20_000),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -509,9 +536,8 @@ pub struct ToolSettings {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlanSettings {
-    /// Auto-approve submitted plans without interactive review
-    /// (`--plan-yolo` wins over this). Default: false.
-    #[serde(alias = "autoApprove", alias = "yolo")]
+    /// Auto-approve submitted plans without interactive review. Default: false.
+    #[serde(alias = "autoApprove")]
     pub auto_approve: Option<bool>,
 }
 
@@ -603,20 +629,6 @@ pub struct LspServerSettings {
     pub settings: Option<serde_json::Value>,
 }
 
-/// Approval mode configuration (bd-cv653.3.19).
-///
-/// `approval.mode`: `always-ask` (default) | `write` | `yolo`.
-/// `approval.dualConfirmClasses`: danger classes that always require typed confirmation even in yolo.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct ApprovalSettings {
-    /// Approval mode: `always-ask` | `write` | `yolo`.
-    pub mode: Option<String>,
-    /// Dangerous command classes requiring a second typed confirmation even in yolo mode.
-    #[serde(alias = "dualConfirmClasses")]
-    pub dual_confirm_classes: Option<Vec<String>>,
-}
-
 /// Read-tool configuration (bd-cv653.2.2).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -632,24 +644,11 @@ pub struct ReadSettings {
 /// `bash.mediation`: `off` (default) | `warn` | `block-critical` | `block-high`.
 /// `bash.mediationDcg`: use a `dcg` binary on PATH as the authoritative verdict
 /// source when present (default true); the in-tree classifier is the fallback.
-///
-/// `bash.mediationForced` is accepted and has no effect. It was specified to
-/// mean "mediation applies even under yolo-style approval overrides", but
-/// mediation ended up unconditional in both places it runs — as a hard policy
-/// gate in `ApprovalState::evaluate`, ahead of every mode check, and again in
-/// the bash tool before spawn — so there is no weaker behaviour for it to
-/// select. `approval::tests::test_yolo_mode_respects_hard_policy_gates` pins
-/// that guarantee, and it passes with `mediation_forced` unset. Nothing reads
-/// the field; whether to give it meaning or retire it is open (bd-cv653.1.7).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BashSettings {
     /// Mediation mode: off | warn | block-critical | block-high.
     pub mediation: Option<String>,
-    /// Accepted and unread; mediation is already unconditional. See the type
-    /// doc above.
-    #[serde(alias = "mediationForced")]
-    pub mediation_forced: Option<bool>,
     /// Prefer the `dcg` binary's verdicts when available (default true).
     #[serde(alias = "mediationDcg")]
     pub mediation_dcg: Option<bool>,
@@ -733,6 +732,8 @@ pub struct TerminalSettings {
     pub show_images: Option<bool>,
     #[serde(alias = "clearOnShrink")]
     pub clear_on_shrink: Option<bool>,
+    #[serde(rename = "showTerminalProgress", alias = "show_terminal_progress")]
+    pub show_terminal_progress: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -993,7 +994,6 @@ impl Config {
             keywords: merge_keywords(base.keywords, other.keywords),
             advisor: merge_advisor(base.advisor, other.advisor),
             lsp: merge_lsp(base.lsp, other.lsp),
-            approval: merge_approval(base.approval, other.approval),
             hashline: merge_hashline(base.hashline, other.hashline),
             mcp: merge_mcp(base.mcp, other.mcp),
             request_timeout_secs: other.request_timeout_secs.or(base.request_timeout_secs),
@@ -1139,30 +1139,6 @@ impl Config {
         self.mcp.as_ref().and_then(|mcp| mcp.default_timeout_ms)
     }
 
-    /// Active tool approval mode (bd-cv653.3.19). Default: `always-ask`.
-    #[must_use]
-    pub fn approval_mode(&self) -> crate::approval::ApprovalMode {
-        self.approval
-            .as_ref()
-            .and_then(|a| a.mode.as_deref())
-            .map_or(crate::approval::ApprovalMode::AlwaysAsk, |s| {
-                crate::approval::ApprovalMode::from_setting(Some(s))
-            })
-    }
-
-    /// Dangerous command classes requiring dual confirmation even under YOLO mode (bd-cv653.3.19).
-    #[must_use]
-    pub fn approval_dual_confirm_classes(&self) -> Vec<crate::extensions::DangerousCommandClass> {
-        self.approval
-            .as_ref()
-            .and_then(|a| a.dual_confirm_classes.as_ref())
-            .map_or_else(Vec::new, |list| {
-                list.iter()
-                    .filter_map(|s| crate::approval::parse_dangerous_command_class(s))
-                    .collect()
-            })
-    }
-
     /// Whether the advisor is enabled when its role resolves (bd-cv653.3.3).
     /// Default: true.
     pub fn advisor_enabled(&self) -> bool {
@@ -1218,6 +1194,18 @@ impl Config {
         self.compaction_mode.unwrap_or_default()
     }
 
+    pub fn compaction_tokens_for(&self, provider: &str, model: &str) -> (u32, u32) {
+        self.compaction.as_ref().map_or_else(
+            || {
+                (
+                    self.compaction_reserve_tokens(),
+                    self.compaction_keep_recent_tokens(),
+                )
+            },
+            |settings| settings.tokens_for(provider, model),
+        )
+    }
+
     pub fn compaction_reserve_tokens(&self) -> u32 {
         self.compaction
             .as_ref()
@@ -1264,7 +1252,7 @@ impl Config {
     /// Whether foreign-format workspace rules are imported (bd-cv653.6.2).
     #[must_use]
     pub fn foreign_rules_enabled(&self) -> bool {
-        self.foreign_rules.unwrap_or(true)
+        self.foreign_rules.unwrap_or(false)
     }
 
     pub fn image_auto_resize(&self) -> bool {
@@ -1303,6 +1291,13 @@ impl Config {
         self.images
             .as_ref()
             .and_then(|i| i.block_images)
+            .unwrap_or(false)
+    }
+
+    pub fn terminal_progress_enabled(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .and_then(|terminal| terminal.show_terminal_progress)
             .unwrap_or(false)
     }
 
@@ -1744,7 +1739,7 @@ pub(crate) fn parse_queue_mode_or_default(mode: Option<&str>) -> QueueMode {
 /// Startup reads the same settings file more than once — the HTTP proxy, the
 /// workspace-trust probe and the main load each call [`Config::load`] — so one
 /// mistake in `settings.json` otherwise produces three identical warnings.
-fn first_report_of(scope: &str, item: &str) -> bool {
+pub(crate) fn first_report_of(scope: &str, item: &str) -> bool {
     static REPORTED: OnceLock<Mutex<std::collections::HashSet<(String, String)>>> = OnceLock::new();
 
     let Ok(mut seen) = REPORTED
@@ -1768,6 +1763,24 @@ fn warn_unrecognised_setting_keys(path: &Path, content: &str) {
     let file = path.display().to_string();
     for key in keys {
         if first_report_of(&file, &key) {
+            // A shared Pi settings file may also describe the TypeScript host.
+            // Explain deliberate differences with --verbose, but never hide typos.
+            let reason = match key.as_str() {
+                "codemode" | "defaultTools" => Some("native tools are selected with --tools"),
+                "extensionChangelogVersions" => Some("TypeScript extension metadata"),
+                "treeFilterMode" => Some("native session tree uses its own view"),
+                "defaultProjectTrust" => Some("native workspace trust is configured separately"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                tracing::info!(
+                    target: USER_DIAGNOSTIC_TARGET,
+                    setting = key,
+                    file = file.as_str(),
+                    "Ignoring shared Pi setting: {reason}"
+                );
+                continue;
+            }
             tracing::warn!(
                 target: USER_DIAGNOSTIC_TARGET,
                 setting = key,
@@ -1926,6 +1939,16 @@ fn merge_compaction(
             policy: other.policy.or(base.policy),
             reserve_tokens: other.reserve_tokens.or(base.reserve_tokens),
             keep_recent_tokens: other.keep_recent_tokens.or(base.keep_recent_tokens),
+            model_overrides: {
+                let mut merged = base.model_overrides;
+                for (key, item) in other.model_overrides {
+                    let current = merged.entry(key).or_default();
+                    current.reserve_tokens = item.reserve_tokens.or(current.reserve_tokens);
+                    current.keep_recent_tokens =
+                        item.keep_recent_tokens.or(current.keep_recent_tokens);
+                }
+                merged
+            },
             mode: other.mode.or(base.mode),
         }),
         (None, Some(other)) => Some(other),
@@ -2082,7 +2105,6 @@ fn merge_bash(base: Option<BashSettings>, other: Option<BashSettings>) -> Option
     match (base, other) {
         (Some(base), Some(other)) => Some(BashSettings {
             mediation: other.mediation.or(base.mediation),
-            mediation_forced: other.mediation_forced.or(base.mediation_forced),
             mediation_dcg: other.mediation_dcg.or(base.mediation_dcg),
             pty: other.pty.or(base.pty),
             persistent: other.persistent.or(base.persistent),
@@ -2231,36 +2253,6 @@ fn merge_lsp(base: Option<LspSettings>, other: Option<LspSettings>) -> Option<Ls
     }
 }
 
-/// Merge approval settings (other wins per scalar, classes union).
-fn merge_approval(
-    base: Option<ApprovalSettings>,
-    other: Option<ApprovalSettings>,
-) -> Option<ApprovalSettings> {
-    match (base, other) {
-        (Some(base), Some(other)) => {
-            let mut classes = base.dual_confirm_classes.unwrap_or_default();
-            if let Some(other_classes) = other.dual_confirm_classes {
-                for c in other_classes {
-                    if !classes.contains(&c) {
-                        classes.push(c);
-                    }
-                }
-            }
-            Some(ApprovalSettings {
-                mode: other.mode.or(base.mode),
-                dual_confirm_classes: if classes.is_empty() {
-                    None
-                } else {
-                    Some(classes)
-                },
-            })
-        }
-        (None, Some(other)) => Some(other),
-        (Some(base), None) => Some(base),
-        (None, None) => None,
-    }
-}
-
 /// Merge read settings (other wins).
 fn merge_read(base: Option<ReadSettings>, other: Option<ReadSettings>) -> Option<ReadSettings> {
     match (base, other) {
@@ -2400,6 +2392,7 @@ fn merge_terminal(
         (Some(base), Some(other)) => Some(TerminalSettings {
             show_images: other.show_images.or(base.show_images),
             clear_on_shrink: other.clear_on_shrink.or(base.clear_on_shrink),
+            show_terminal_progress: other.show_terminal_progress.or(base.show_terminal_progress),
         }),
         (None, Some(other)) => Some(other),
         (Some(base), None) => Some(base),
@@ -3709,7 +3702,7 @@ mod tests {
     fn nested_aliases_and_nulls_are_as_quiet_as_top_level_ones() {
         let keys = unrecognised_setting_keys(
             r#"{
-                "bash": { "mediationDcg": false, "mediation_forced": null },
+                "bash": { "mediationDcg": false, "mediation": null },
                 "terminal": { "showImages": true },
                 "thinkingBudgets": { "low": 1024 },
                 "markdown": { "codeBlockIndent": 4 }
@@ -3797,6 +3790,43 @@ mod tests {
         // mistake that is not there.
         let keys = unrecognised_setting_keys(r#"{ "editor_padding_x": "five" }"#);
         assert!(keys.is_empty(), "reported: {keys:?}");
+    }
+
+    #[test]
+    fn shared_pi_settings_resolve_tokens_per_model_and_field() {
+        let raw = r#"{
+            "terminal":{"showTerminalProgress":true},
+            "compaction":{"reserveTokens":8192,"keepRecentTokens":15000,
+                "modelOverrides":{"p/vllm/model":{"reserveTokens":131072}}}
+        }"#;
+        let global: Config = serde_json::from_str(raw).unwrap();
+        assert!(super::unrecognised_setting_keys(raw).is_empty());
+        assert!(global.terminal_progress_enabled());
+        assert_eq!(
+            global.compaction_tokens_for("p", "vllm/model"),
+            (131_072, 15_000)
+        );
+        let local = serde_json::from_str(
+            r#"{"compaction":{"modelOverrides":{"p/vllm/model":{"keepRecentTokens":0}}}}"#,
+        )
+        .unwrap();
+        let merged = Config::merge(global, local);
+        assert_eq!(
+            merged.compaction_tokens_for("p", "vllm/model"),
+            (131_072, 0)
+        );
+        assert_eq!(
+            merged.compaction_tokens_for("q", "vllm/model"),
+            (8192, 15_000)
+        );
+        assert!(merged.terminal_progress_enabled());
+        assert!(!Config::default().terminal_progress_enabled());
+        assert!(
+            serde_json::from_str::<Config>(
+                r#"{"compaction":{"modelOverrides":{"p/m":{"reserveTokens":-1}}}}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -3935,6 +3965,7 @@ mod tests {
                 keep_recent_tokens: Some(2000),
                 mode: None,
                 policy: None,
+                ..Default::default()
             }),
             ..Config::default()
         };
@@ -4999,7 +5030,7 @@ mod tests {
                 reserve in prop::option::of(1u32..100_000),
                 keep in prop::option::of(1u32..100_000),
             ) {
-                let base = CompactionSettings { enabled, reserve_tokens: reserve, keep_recent_tokens: keep, mode: None, policy: None };
+                let base = CompactionSettings { enabled, reserve_tokens: reserve, keep_recent_tokens: keep, ..Default::default() };
                 let result = merge_compaction(Some(base.clone()), None).unwrap();
                 assert_eq!(result.enabled, base.enabled);
                 assert_eq!(result.reserve_tokens, base.reserve_tokens);
@@ -5012,7 +5043,7 @@ mod tests {
                 reserve in prop::option::of(1u32..100_000),
                 keep in prop::option::of(1u32..100_000),
             ) {
-                let other = CompactionSettings { enabled, reserve_tokens: reserve, keep_recent_tokens: keep, mode: None, policy: None };
+                let other = CompactionSettings { enabled, reserve_tokens: reserve, keep_recent_tokens: keep, ..Default::default() };
                 let result = merge_compaction(None, Some(other.clone())).unwrap();
                 assert_eq!(result.enabled, other.enabled);
                 assert_eq!(result.reserve_tokens, other.reserve_tokens);
@@ -5026,8 +5057,8 @@ mod tests {
                 o_en in prop::option::of(any::<bool>()),
                 o_res in prop::option::of(1u32..100_000),
             ) {
-                let base = CompactionSettings { enabled: b_en, reserve_tokens: b_res, keep_recent_tokens: None, mode: None, policy: None };
-                let other = CompactionSettings { enabled: o_en, reserve_tokens: o_res, keep_recent_tokens: None, mode: None, policy: None };
+                let base = CompactionSettings { enabled: b_en, reserve_tokens: b_res, ..Default::default() };
+                let other = CompactionSettings { enabled: o_en, reserve_tokens: o_res, ..Default::default() };
                 let result = merge_compaction(Some(base), Some(other)).unwrap();
                 assert_eq!(result.enabled, o_en.or(b_en));
                 assert_eq!(result.reserve_tokens, o_res.or(b_res));
@@ -5041,6 +5072,7 @@ mod tests {
                     reserve_tokens: Some(10),
                     keep_recent_tokens: Some(20),
                     mode: None,
+                    ..Default::default()
                 };
                 let other = CompactionSettings {
                     enabled: Some(true),
@@ -5048,6 +5080,7 @@ mod tests {
                     reserve_tokens: None,
                     keep_recent_tokens: None,
                     mode: None,
+                    ..Default::default()
                 };
                 // No policy anywhere keeps the ordinary compaction default.
                 let plain = merge_compaction(Some(base.clone()), None).unwrap();
@@ -5148,8 +5181,8 @@ mod tests {
                 o_show in prop::option::of(any::<bool>()),
                 o_clear in prop::option::of(any::<bool>()),
             ) {
-                let base = TerminalSettings { show_images: b_show, clear_on_shrink: b_clear };
-                let other = TerminalSettings { show_images: o_show, clear_on_shrink: o_clear };
+                let base = TerminalSettings { show_images: b_show, clear_on_shrink: b_clear, ..Default::default() };
+                let other = TerminalSettings { show_images: o_show, clear_on_shrink: o_clear, ..Default::default() };
                 let result = merge_terminal(Some(base), Some(other)).unwrap();
                 assert_eq!(result.show_images, o_show.or(b_show));
                 assert_eq!(result.clear_on_shrink, o_clear.or(b_clear));

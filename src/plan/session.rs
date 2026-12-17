@@ -282,9 +282,9 @@ impl AgentSessionHandle {
     }
 
     /// Approve exactly the proposal that was presented, pin it into the live
-    /// agent prompt and journal the transition. No provider turn starts and no
-    /// tool-approval mode changes. The exclusive handle and plan lock cover the
-    /// check and prompt installation, not subsequent model/tool execution.
+    /// agent prompt and journal the transition. No provider turn starts. The
+    /// exclusive handle and plan lock cover the check and prompt installation,
+    /// not subsequent model/tool execution.
     ///
     /// Saving happens AFTER the live transition. An unconfirmed save is returned
     /// in PlanChange, not as Err. Dropping the future during saving also does not
@@ -465,7 +465,7 @@ const PLAN_CHECKPOINT_SCHEMA: &str = "pi.plan.checkpoint.v1";
 const MAX_CHECKPOINT_ANCESTORS: usize = 100_000;
 
 // Durable content, NOT durable authority. In particular, no PlanReview, prompt
-// ownership marker, previous model, or tool-approval override is serialized.
+// ownership marker or previous model is serialized.
 struct PlanCheckpoint {
     mode: PlanMode,
     plan: Option<Arc<str>>,
@@ -839,7 +839,6 @@ mod tests;
 #[cfg(test)]
 mod checkpoint_tests {
     use super::*;
-    use crate::approval::{ApprovalMode, ApprovalState};
     use crate::session::SessionEntry;
     use serde_json::{Value, json};
 
@@ -864,11 +863,6 @@ mod checkpoint_tests {
             crate::tools::ToolRegistry::new(&[], std::path::Path::new("."), None),
             crate::agent::AgentConfig {
                 system_prompt: Some("fresh session instructions".to_string()),
-                approval_state: Some(ApprovalState::new(
-                    ApprovalMode::AlwaysAsk,
-                    true,
-                    Vec::new(),
-                )),
                 ..crate::agent::AgentConfig::default()
             },
         );
@@ -982,19 +976,8 @@ mod checkpoint_tests {
         assert!(!old.same_submission(&new));
         assert!(run(resumed.approve_plan_review(&owner, &old)).is_err());
         let state = resumed.session().agent.plan_state();
-        let policy = resumed.session().agent.approval_state().unwrap();
-        assert_eq!(policy.mode(), ApprovalMode::AlwaysAsk);
-        assert!(
-            policy
-                .evaluate(
-                    "write",
-                    &json!({"path":"src/hello world.rs"}),
-                    ToolEffects::write(),
-                    Some(&state),
-                    None
-                )
-                .requires_approval()
-        );
+        assert_eq!(state.mode(), PlanMode::PendingApproval);
+        assert!(state.approved_plan().is_none());
         let _ = run(resumed.approve_plan_review(&owner, &new)).unwrap();
         assert!(
             resumed

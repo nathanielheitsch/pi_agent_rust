@@ -257,8 +257,6 @@ fn run_scripted(
             keyword_settings: None,
             max_time: None,
             turn_recovery: TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
         };
         let agent = pi::agent::Agent::new(provider, tools, config);
@@ -1347,8 +1345,6 @@ fn sdk_conformance_session_tool_hooks() {
             keyword_settings: None,
             max_time: None,
             turn_recovery: TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
         };
         let agent = pi::agent::Agent::new(provider, tools, config);
@@ -1438,8 +1434,6 @@ fn sdk_conformance_combined_callback_ordering() {
             keyword_settings: None,
             max_time: None,
             turn_recovery: TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
         };
         let agent = pi::agent::Agent::new(provider, tools, config);
@@ -1556,8 +1550,6 @@ fn sdk_continue_turn_uses_combined_listener_path() {
             keyword_settings: None,
             max_time: None,
             turn_recovery: TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
         };
         let agent = pi::agent::Agent::new(provider, tools, config);
@@ -1651,8 +1643,6 @@ fn sdk_continue_turn_with_abort_refuses_a_pre_aborted_signal() {
             keyword_settings: None,
             max_time: None,
             turn_recovery: TurnRecoveryMode::default(),
-            approval_state: None,
-            bash_settings: None,
             secrets: None,
         };
         let agent = pi::agent::Agent::new(provider, tools, config);

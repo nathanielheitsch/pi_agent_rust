@@ -1429,7 +1429,7 @@ pub fn format_skills_for_prompt(skills: &[Skill]) -> String {
         "\n\nThe following skills provide specialized instructions for specific tasks.".to_string(),
         "Use the read tool to load a skill's file when the task matches its description."
             .to_string(),
-        "When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.".to_string(),
+        "Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.".to_string(),
         String::new(),
         "<available_skills>".to_string(),
     ];
@@ -1452,7 +1452,7 @@ pub fn format_skills_for_prompt(skills: &[Skill]) -> String {
     lines.join("\n")
 }
 
-fn escape_xml(input: &str) -> String {
+pub(crate) fn escape_xml(input: &str) -> String {
     input
         .replace('&', "&amp;")
         .replace('<', "&lt;")

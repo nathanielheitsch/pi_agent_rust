@@ -1,4 +1,4 @@
-//! Plan mode (bd-cv653.3.5): a read-only planning state with an approval gate.
+//! Plan mode: read-only planning and explicit review of submitted plans.
 //!
 //! While `Planning`, the tool executor rejects any tool whose effects
 //! intersect the mutation/process BARRIER set with a structured, model-readable
@@ -7,12 +7,14 @@
 //! The agent ends planning by submitting a structured plan via `submit_plan`;
 //! the plan is reviewed (TUI card / `/plan approve|reject` / RPC
 //! `approve_plan`), and on approval it becomes a pinned context document for
-//! execution turns. `--plan-yolo` / `plan.autoApprove` auto-approves for
-//! unattended runs. Every transition is logged as session entries
-//! (replay-safe).
+//! execution turns. `plan.autoApprove` only approves the submitted plan itself.
+//! Every transition is logged as session entries (replay-safe).
 
 use crate::tools::ToolEffects;
 use std::sync::{Arc, RwLock};
+
+#[path = "approval.rs"]
+mod files;
 
 mod session;
 pub use session::{PlanChange, PlanPersistence, SessionPlanReview};
@@ -96,14 +98,14 @@ impl crate::tools::Tool for SubmitPlanTool {
                 "plan": {
                     "type": "string",
                     "maxLength": MAX_PLAN_BYTES,
-                    "description": "The full plan (at most 256 KiB of UTF-8): goal, ordered steps, and verification. Specify files with the optional files array or one top-level Files: line, not both. Only scoped single-file writes can inherit --plan-yolo approval; other tool policies still apply."
+                    "description": "The full plan (at most 256 KiB of UTF-8): goal, ordered steps, and verification. Optionally provide files as relative paths, or include one top-level Files: line in the plan."
                 },
                 "files": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 128,
                     "items": {"type": "string", "maxLength": 1024},
-                    "description": "Relative file scopes appended visibly to the reviewed plan. Exact paths match only that file; a trailing / grants a directory tree; * matches within a component; a whole ** component is recursive. Use this array for names containing spaces or commas. Parent traversal, absolute paths, backslashes, unsupported globs and ambiguous names are not admitted. Paths are limited to 1024 UTF-8 bytes and 64 components."
+                    "description": "Relative file paths appended visibly to the plan for explicit review. Use this array for names containing spaces or commas."
                 }
             },
             "required": ["plan"]
@@ -150,13 +152,13 @@ impl crate::tools::Tool for SubmitPlanTool {
             });
         }
         let plan = match input.get("files") {
-            Some(files) => match crate::approval::append_files_declaration(plan, files) {
+            Some(files) => match files::append_files_declaration(plan, files) {
                 Ok(text) => std::borrow::Cow::Owned(text),
                 Err(message) => {
                     return Ok(crate::tools::ToolOutput {
                         content: vec![crate::model::ContentBlock::Text(
                             crate::model::TextContent::new(format!(
-                                "Invalid plan file scope: {message}. No plan state was changed."
+                                "Invalid plan files input: {message}. No plan state was changed."
                             )),
                         )],
                         details: Some(serde_json::json!({"planReview": "invalid_scope"})),
@@ -181,13 +183,13 @@ impl crate::tools::Tool for SubmitPlanTool {
             });
         }
         if self.auto_approve {
-            // --plan-yolo / plan.autoApprove (bd-cv653.3.5): skip review; the
-            // plan rides back in the tool result so execution continues with
+            // plan.autoApprove skips review of this plan itself; the plan
+            // rides back in the tool result so execution continues with
             // it in context immediately.
             return Ok(crate::tools::ToolOutput {
                 content: vec![crate::model::ContentBlock::Text(
                     crate::model::TextContent::new(format!(
-                        "Plan auto-approved (plan yolo). Execute it now:\n\n{plan}"
+                        "Plan auto-approved. Execute it now:\n\n{plan}"
                     )),
                 )],
                 details: Some(serde_json::json!({"planReview": "auto_approved"})),
