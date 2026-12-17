@@ -168,11 +168,15 @@ class OpenAIReplayEndpoint:
     """Small localhost-only Chat Completions SSE endpoint with one arm/session state."""
     def __init__(self, *, arm: str, dialect: str, session_id: str,
                  snapshot_callback: Any, request_limit: int = REQUEST_LIMIT,
-                 diagnostic_limit: int = DIAGNOSTIC_LIMIT):
+                 diagnostic_limit: int = DIAGNOSTIC_LIMIT, port: int | None = None):
         if dialect not in ("rust", "typescript") or not arm or not session_id:
             raise ReplayError("arm, session_id, and supported dialect are required")
         if request_limit < 1024 or diagnostic_limit < 128:
             raise ReplayError("request and diagnostic bounds are too small")
+        # Synthetic tests can omit the port. An explicit policy endpoint must
+        # bind exactly or fail, never fall back to an OS-selected port.
+        if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+            raise ReplayError("explicit replay port must be an integer in 1..65535")
         self.arm, self.dialect, self.session_id = arm, dialect, session_id
         self.snapshot_callback = snapshot_callback
         self.request_limit, self.diagnostic_limit = request_limit, diagnostic_limit
@@ -233,8 +237,10 @@ class OpenAIReplayEndpoint:
             def log_message(self, *_: Any) -> None:
                 return
 
-        self.http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.http.daemon_threads = True
+        class LoopbackServer(http.server.ThreadingHTTPServer):
+            allow_reuse_port = False
+
+        self.http = LoopbackServer(("127.0.0.1", 0 if port is None else port), Handler)
         self.thread: threading.Thread | None = None
 
     @property
@@ -249,11 +255,12 @@ class OpenAIReplayEndpoint:
         return self
 
     def close(self) -> None:
-        self.http.shutdown()
-        self.http.server_close()
+        # shutdown() blocks forever if serve_forever() has not been started.
         if self.thread is not None:
+            self.http.shutdown()
             self.thread.join(timeout=2)
             self.thread = None
+        self.http.server_close()
 
     def __enter__(self) -> "OpenAIReplayEndpoint":
         return self.start()
@@ -928,7 +935,45 @@ def _test_broken_http_sequence() -> None:
     print("PASS HTTP negative control: unmatched role=tool id rejected")
 
 
+def _test_policy_port() -> None:
+    import errno
+
+    def endpoint(port: int | None = None) -> OpenAIReplayEndpoint:
+        return OpenAIReplayEndpoint(arm="port", dialect="rust", session_id="port",
+                                    snapshot_callback=_SyntheticWorkspace("rust").snapshot, port=port)
+
+    for invalid in (0, -1, 65536, True, "61249"):
+        try:
+            unexpected = endpoint(invalid)
+        except ReplayError:
+            continue
+        unexpected.close()
+        raise AssertionError("invalid explicit port was accepted")
+
+    # Exercise a disposable port, not the native policy listener.
+    reserved = endpoint()
+    port = reserved.http.server_port
+    try:
+        try:
+            unexpected = endpoint(port)
+        except OSError as exc:
+            assert exc.errno == errno.EADDRINUSE, exc
+        else:
+            unexpected.close()
+            raise AssertionError("occupied loopback port did not fail closed")
+    finally:
+        reserved.close()
+    with endpoint(port) as bound:
+        assert bound.http.server_address == ("127.0.0.1", port)
+        assert bound.url == f"http://127.0.0.1:{port}/v1/chat/completions"
+        status, _, _ = _http_chat(bound, {"model": "synthetic", "stream": True,
+            "tools": schemas("rust"), "messages": [{"role": "user", "content": FIXTURE_PROMPT}]})
+        assert status == 200, bound.failure
+    print("PASS explicit numeric loopback port: exact bind, conflict refused, SSE response")
+
+
 def _test_openai_http_endpoint() -> None:
+    _test_policy_port()
     for dialect in ("rust", "typescript"):
         capture = _synthetic_http_arm(dialect)
         assert capture["evidence"] == "synthetic_test_only"

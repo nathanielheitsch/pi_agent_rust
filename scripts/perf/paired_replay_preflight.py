@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from dataclasses import dataclass
@@ -47,6 +48,32 @@ MAX_CAPTURE_BYTES = 4 * 1024 * 1024
 class PreflightError(ValueError):
     """Captured replay evidence is incomplete or inconsistent."""
 
+
+def _decode_json(text: str, label: str) -> Any:
+    """Do not let last-key-wins parsing hide a failed result or stale anchor."""
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise PreflightError(f"{label} contains a duplicate JSON key")
+            obj[key] = value
+        return obj
+
+    def finite_number(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise PreflightError(f"{label} contains a non-finite number")
+        return value
+
+    try:
+        return json.loads(text, object_pairs_hook=unique_object,
+                          parse_float=finite_number, parse_constant=finite_number)
+    except PreflightError:
+        raise
+    except (ValueError, RecursionError) as error:
+        raise PreflightError(f"{label} is invalid or too deeply nested") from error
+
+
 def _load_capture(stream: BinaryIO) -> Any:
     """Read an untrusted capture with a strict byte limit before decoding."""
     raw_capture = stream.read(MAX_CAPTURE_BYTES + 1)
@@ -56,7 +83,7 @@ def _load_capture(stream: BinaryIO) -> Any:
         text = raw_capture.decode("utf-8")
     except UnicodeDecodeError as error:
         raise PreflightError("capture is not valid UTF-8") from error
-    return json.loads(text)
+    return _decode_json(text, "capture")
 
 
 @dataclass(frozen=True)
@@ -121,10 +148,7 @@ def _decode_messages(messages: Any) -> list[WireEvent]:
             arguments_raw = function.get("arguments")
             if not isinstance(arguments_raw, str):
                 raise PreflightError("assistant tool arguments must preserve the raw JSON string")
-            try:
-                arguments = json.loads(arguments_raw)
-            except json.JSONDecodeError as error:
-                raise PreflightError(f"assistant tool arguments are invalid JSON: {error}") from error
+            arguments = _decode_json(arguments_raw, "assistant tool arguments")
             if not isinstance(arguments, dict):
                 raise PreflightError("assistant tool arguments must decode to an object")
             seen_ids.add(call_id)
@@ -205,7 +229,7 @@ def _line2_post_edit_anchor(raw: str, state: str, dialect: str) -> str:
 def _validate_read(call: WireEvent, dialect: str) -> None:
     args = call.payload["arguments"]
     expected = {"path": TARGET, "hashline": True} if dialect == "rust" else {"path": TARGET}
-    if args != expected:
+    if args != expected or (dialect == "rust" and args.get("hashline") is not True):
         raise PreflightError(f"read tool arguments must be exactly {expected!r}; got {args!r}")
 
 
@@ -288,9 +312,8 @@ def validate_capture(capture: Any, *, allow_synthetic: bool = False) -> dict[str
         raise PreflightError("resume sentinel must be a non-empty unique string")
     if not isinstance(resume_messages, list):
         raise PreflightError("resume.messages must preserve raw provider request messages")
-    users = [message for message in resume_messages if isinstance(message, dict) and message.get("role") == "user"]
-    sentinel_occurrences = json.dumps(resume_messages, ensure_ascii=False).count(sentinel)
-    if (not users or sentinel_occurrences != 1 or users[-1] != {"role": "user", "content": sentinel}):
+    if (not resume_messages or resume_messages[-1] != {"role": "user", "content": sentinel}
+            or json.dumps(resume_messages, ensure_ascii=False).count(sentinel) != 1):
         raise PreflightError("resume sentinel must occur exactly once as the final user message")
     workflow_messages = workflow.get("messages")
     if not isinstance(workflow_messages, list):
@@ -299,7 +322,9 @@ def validate_capture(capture: Any, *, allow_synthetic: bool = False) -> dict[str
     # then appends one assistant text completion and the unique sentinel user
     # message. v1 has no captured completion field, so validate its envelope
     # strictly but report its content as unbound.
-    if resume_messages[:len(workflow_messages)] != workflow_messages:
+    # Python container equality treats true and 1 as interchangeable. JSON does not.
+    prefix = resume_messages[:len(workflow_messages)]
+    if json.dumps(prefix, sort_keys=True) != json.dumps(workflow_messages, sort_keys=True):
         raise PreflightError("resumed request does not preserve the exact original raw workflow message block")
     completion_index = len(workflow_messages)
     if len(resume_messages) != completion_index + 2:
@@ -379,12 +404,36 @@ def _synthetic_capture(dialect: str) -> dict[str, Any]:
 def self_test() -> None:
     """Exercise both dialects, raw status provenance, and resume controls."""
     assert len(INITIAL) == 26 and len(INTERMEDIATE) == 27 and len(FINAL) == 26
+    _expect_rejection("duplicate result status", lambda: _load_capture(
+        BytesIO(b'{"messages":[{"status":"error","status":"success"}]}')))
+    _expect_rejection("non-finite number", lambda: _load_capture(BytesIO(b'[NaN]')))
+    _expect_rejection("numeric overflow", lambda: _load_capture(BytesIO(b'[1e500]')))
+    bad = _synthetic_capture("rust")
+    read = bad["workflow"]["messages"][2]["tool_calls"][0]["function"]
+    read["arguments"] = '{"path":"fixture.txt","hashline":1}'
+    _expect_rejection("numeric hashline flag", lambda: validate_capture(bad, allow_synthetic=True))
     for dialect in ("rust", "typescript"):
         capture = _synthetic_capture(dialect)
         result = validate_capture(capture, allow_synthetic=True)
         assert result["workflow_status_provenance"] == [
             "openai_chat_completions_wire_has_no_status"] * 3
         _expect_rejection("synthetic evidence in captured mode", lambda: validate_capture(capture))
+        # These fixtures share the workflow prefix with resume, so a bad call
+        # must fail on its own merits, not because only one copy changed.
+        bad = _synthetic_capture(dialect)
+        second = bad["workflow"]["messages"][6]["tool_calls"][0]["function"]
+        second["arguments"] = ('{"path":"fixture.txt","edits":[{"op":"replace",'
+                               '"pos":"2#VR","pos":"2#MQ","lines":["state=final"]}]}')
+        _expect_rejection("ambiguous anchor", lambda: validate_capture(bad, allow_synthetic=True))
+        bad = _synthetic_capture(dialect)
+        bad["workflow"]["messages"][1]["content"] = bad["resume"]["sentinel"]
+        bad["resume"]["messages"][-1] = {"role": "assistant", "content": "no resume request"}
+        _expect_rejection("sentinel only in history", lambda: validate_capture(bad, allow_synthetic=True))
+        bad = _synthetic_capture(dialect)
+        preamble = bad["workflow"]["messages"][0]
+        preamble["flag"] = 1
+        bad["resume"]["messages"][0] = dict(preamble, flag=True)
+        _expect_rejection("altered JSON type on resume", lambda: validate_capture(bad, allow_synthetic=True))
         bad = json.loads(json.dumps(capture))
         bad["workflow"]["messages"][2]["tool_calls"][0]["type"] = "not-a-function"
         _expect_rejection("invalid typed function call", lambda: validate_capture(bad, allow_synthetic=True))
