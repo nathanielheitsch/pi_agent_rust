@@ -32,11 +32,7 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ---
 
-## RULE NUMBER 1: NO FILE DELETION
-
-**YOU ARE NEVER ALLOWED TO DELETE A FILE WITHOUT EXPRESS PERMISSION.** Even a new file that you yourself created, such as a test code file. You have a horrible track record of deleting critically important files or otherwise throwing away tons of expensive work. As a result, you have permanently lost any and all rights to determine that a file or folder should be deleted.
-
-**YOU MUST ALWAYS ASK AND RECEIVE CLEAR, WRITTEN PERMISSION BEFORE EVER DELETING A FILE OR FOLDER OF ANY KIND.**
+## RULE NUMBER 1
 
 ---
 
