@@ -215,6 +215,37 @@ const BENCH_PROTOCOL_SCHEMA: &str = "pi.bench.protocol.v1";
 const BENCH_PROTOCOL_VERSION: &str = "1.0.0";
 const PARTITION_MATCHED_STATE: &str = "matched-state";
 const PARTITION_REALISTIC: &str = "realistic";
+const BENCH_SCENARIO_PRODUCTION_CONTRACT_VERSION: &str = "production_extension_manager.v1";
+const SYNTHETIC_SEED_PROJECTION_BOUNDARY: &str = "synthetic_seed_projection";
+const SYNTHETIC_SEED_PROJECTION_CONTRACT_VERSION: &str = "synthetic_seed_projection.v1";
+const MATCHED_STATE_LEGACY_SCENARIO_IDS: &[&str] = &[
+    "cold_start",
+    "warm_start",
+    "tool_call",
+    "event_dispatch",
+    "matched-state/cold_start",
+    "matched-state/warm_start",
+    "matched-state/tool_call",
+    "matched-state/event_dispatch",
+];
+const MATCHED_STATE_PRODUCTION_SCENARIO_IDS: &[(&str, &str)] = &[
+    (
+        "cold_start",
+        "matched-state/production_extension_manager.v1/cold_start",
+    ),
+    (
+        "warm_start",
+        "matched-state/production_extension_manager.v1/warm_start",
+    ),
+    (
+        "tool_call",
+        "matched-state/production_extension_manager.v1/tool_call",
+    ),
+    (
+        "event_dispatch",
+        "matched-state/production_extension_manager.v1/event_dispatch",
+    ),
+];
 const PARTITION_WEIGHT_MATCHED_STATE: f64 = 0.3;
 const PARTITION_WEIGHT_REALISTIC: f64 = 0.7;
 const EVIDENCE_CLASS_MEASURED: &str = "measured";
@@ -4176,6 +4207,90 @@ fn validate_protocol_record(record: &Value) -> Result<(), String> {
         )?;
     }
 
+    let measurement_boundary = record.get("measurement_boundary").and_then(Value::as_str);
+    let measurement_method = record.get("measurement_method").and_then(Value::as_str);
+    let measurement_contract_version = record
+        .get("measurement_contract_version")
+        .and_then(Value::as_str);
+    let has_synthetic_seed_projection_marker = measurement_boundary
+        == Some(SYNTHETIC_SEED_PROJECTION_BOUNDARY)
+        || measurement_contract_version == Some(SYNTHETIC_SEED_PROJECTION_CONTRACT_VERSION)
+        || measurement_contract_version
+            .is_some_and(|version| version.starts_with("synthetic_seed_projection."))
+        || scenario_id.contains("synthetic_seed_projection")
+        || (scenario == "session_workload_matrix"
+            && (measurement_method == Some(MEASUREMENT_METHOD_SYNTHETIC)
+                || record.get("evidence_class").and_then(Value::as_str)
+                    == Some(EVIDENCE_CLASS_INFERRED)));
+
+    if has_synthetic_seed_projection_marker {
+        if scenario != "session_workload_matrix" {
+            return Err(
+                "synthetic seed-projection markers require scenario session_workload_matrix"
+                    .to_string(),
+            );
+        }
+        if measurement_boundary != Some(SYNTHETIC_SEED_PROJECTION_BOUNDARY) {
+            return Err(format!(
+                "synthetic seed-projection measurement_boundary must equal {SYNTHETIC_SEED_PROJECTION_BOUNDARY:?}"
+            ));
+        }
+        if measurement_method != Some(MEASUREMENT_METHOD_SYNTHETIC) {
+            return Err(format!(
+                "synthetic seed-projection measurement_method must equal {MEASUREMENT_METHOD_SYNTHETIC:?}"
+            ));
+        }
+        if measurement_contract_version != Some(SYNTHETIC_SEED_PROJECTION_CONTRACT_VERSION) {
+            return Err(format!(
+                "synthetic seed-projection measurement_contract_version must equal {SYNTHETIC_SEED_PROJECTION_CONTRACT_VERSION:?}"
+            ));
+        }
+        if record.get("evidence_class").and_then(Value::as_str) != Some(EVIDENCE_CLASS_INFERRED) {
+            return Err("synthetic seed-projection evidence_class must be inferred".to_string());
+        }
+        if record.get("confidence").and_then(Value::as_str) != Some(CONFIDENCE_LOW) {
+            return Err("synthetic seed-projection confidence must be low".to_string());
+        }
+        if record
+            .get("eligible_for_regression_gate")
+            .and_then(Value::as_bool)
+            != Some(false)
+        {
+            return Err(
+                "synthetic seed-projection eligible_for_regression_gate must equal false"
+                    .to_string(),
+            );
+        }
+
+        let replay = metadata
+            .get("replay_input")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "synthetic seed-projection requires object replay_input".to_string())?;
+        let size = replay
+            .get("session_messages")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                "synthetic seed-projection replay_input requires unsigned session_messages"
+                    .to_string()
+            })?;
+        if !REALISTIC_SESSION_SIZES.contains(&size) {
+            return Err(format!(
+                "unsupported synthetic seed-projection session_messages: {size} (expected one of {REALISTIC_SESSION_SIZES:?})"
+            ));
+        }
+        let expected_scenario_id =
+            format!("{partition}/{SYNTHETIC_SEED_PROJECTION_CONTRACT_VERSION}/session_{size}");
+        if scenario_id != expected_scenario_id {
+            return Err(format!(
+                "synthetic seed-projection scenario_id must equal {expected_scenario_id:?}, got: {scenario_id}"
+            ));
+        }
+
+        // Matrix swarm metrics were validated above. Do not send this exact
+        // diagnostic family through the legacy unversioned partition-ID paths.
+        return Ok(());
+    }
+
     if partition == PARTITION_REALISTIC {
         if !scenario_id.starts_with("realistic/session_") {
             return Err(format!(
@@ -4220,17 +4335,17 @@ fn validate_protocol_record(record: &Value) -> Result<(), String> {
             return Ok(());
         }
 
-        let matched_valid = [
-            "cold_start",
-            "warm_start",
-            "tool_call",
-            "event_dispatch",
-            "matched-state/cold_start",
-            "matched-state/warm_start",
-            "matched-state/tool_call",
-            "matched-state/event_dispatch",
-        ];
-        if !matched_valid.contains(&scenario_id) {
+        let is_versioned_production_id = record
+            .get("measurement_contract_version")
+            .and_then(Value::as_str)
+            == Some(BENCH_SCENARIO_PRODUCTION_CONTRACT_VERSION)
+            && MATCHED_STATE_PRODUCTION_SCENARIO_IDS.iter().any(
+                |(expected_scenario, expected_id)| {
+                    scenario == *expected_scenario && scenario_id == *expected_id
+                },
+            );
+        if !MATCHED_STATE_LEGACY_SCENARIO_IDS.contains(&scenario_id) && !is_versioned_production_id
+        {
             return Err(format!(
                 "matched-state partition requires canonical scenario_id, got: {scenario_id}"
             ));
@@ -8051,6 +8166,250 @@ fn pijs_workload_admission_allows_explicitly_ineligible_native_diagnostics() {
         .expect("explicitly ineligible native comparison remains valid diagnostic evidence");
 }
 
+fn synthetic_seed_projection_matrix_fixture(partition: &str, session_messages: u64) -> Value {
+    json!({
+        "schema": "pi.ext.rust_bench.v1",
+        "runtime": "pi_agent_rust",
+        "scenario": "session_workload_matrix",
+        "extension": "core",
+        "protocol_schema": BENCH_PROTOCOL_SCHEMA,
+        "protocol_version": BENCH_PROTOCOL_VERSION,
+        "partition": partition,
+        "evidence_class": EVIDENCE_CLASS_INFERRED,
+        "confidence": CONFIDENCE_LOW,
+        "eligible_for_regression_gate": false,
+        "measurement_method": MEASUREMENT_METHOD_SYNTHETIC,
+        "measurement_boundary": SYNTHETIC_SEED_PROJECTION_BOUNDARY,
+        "measurement_contract_version": SYNTHETIC_SEED_PROJECTION_CONTRACT_VERSION,
+        "disk_cache_policy": "not_applicable_synthetic",
+        "correlation_id": "synthetic-diagnostic-only",
+        "swarm_metrics": swarm_metrics_fixture(117.0, 48.0, 36.0, 22.0, 11.0),
+        "scenario_metadata": {
+            "runtime": "pi_agent_rust",
+            "build_profile": "release",
+            "host": {
+                "os": "linux",
+                "arch": "x86_64",
+                "cpu_model": "fixture-only",
+                "cpu_cores": 8,
+            },
+            "scenario_id": format!(
+                "{partition}/{SYNTHETIC_SEED_PROJECTION_CONTRACT_VERSION}/session_{session_messages}"
+            ),
+            "replay_input": {
+                "session_messages": session_messages,
+            },
+        },
+    })
+}
+
+#[test]
+fn protocol_record_validator_accepts_only_exact_synthetic_seed_projection_rows() {
+    for partition in [PARTITION_MATCHED_STATE, PARTITION_REALISTIC] {
+        for &session_messages in REALISTIC_SESSION_SIZES {
+            let fixture = synthetic_seed_projection_matrix_fixture(partition, session_messages);
+            validate_protocol_record(&fixture).unwrap_or_else(|error| {
+                panic!(
+                    "canonical synthetic diagnostic should pass without asserting a measurement: {error}"
+                )
+            });
+        }
+    }
+
+    let valid = synthetic_seed_projection_matrix_fixture(PARTITION_MATCHED_STATE, 100_000);
+    let mut invalid_fixtures = Vec::new();
+
+    let mut unknown_scenario_with_legacy_id = valid.clone();
+    unknown_scenario_with_legacy_id["scenario"] = json!("cold_start");
+    unknown_scenario_with_legacy_id["scenario_metadata"]["scenario_id"] =
+        json!("matched-state/cold_start");
+    invalid_fixtures.push((
+        "unknown scenario with bare legacy ID",
+        unknown_scenario_with_legacy_id,
+    ));
+
+    let mut unknown_contract = valid.clone();
+    unknown_contract["measurement_contract_version"] = json!("synthetic_seed_generation.v1");
+    unknown_contract["scenario_metadata"]["scenario_id"] =
+        json!("matched-state/synthetic_seed_generation.v1/session_100000");
+    invalid_fixtures.push(("unknown synthetic contract", unknown_contract));
+
+    let mut missing_contract = valid.clone();
+    missing_contract
+        .as_object_mut()
+        .expect("synthetic fixture object")
+        .remove("measurement_contract_version");
+    invalid_fixtures.push(("missing measurement contract version", missing_contract));
+
+    let mut modified_contract_version = valid.clone();
+    modified_contract_version["measurement_contract_version"] =
+        json!("synthetic_seed_projection.v2");
+    modified_contract_version["scenario_metadata"]["scenario_id"] =
+        json!("matched-state/synthetic_seed_projection.v2/session_100000");
+    invalid_fixtures.push((
+        "modified measurement contract version",
+        modified_contract_version,
+    ));
+
+    let mut missing_boundary = valid.clone();
+    missing_boundary
+        .as_object_mut()
+        .expect("synthetic fixture object")
+        .remove("measurement_boundary");
+    invalid_fixtures.push(("missing measurement boundary", missing_boundary));
+
+    let mut wrong_boundary = valid.clone();
+    wrong_boundary["measurement_boundary"] = json!("production_extension_manager");
+    invalid_fixtures.push(("wrong measurement boundary", wrong_boundary));
+
+    let mut missing_method = valid.clone();
+    missing_method
+        .as_object_mut()
+        .expect("synthetic fixture object")
+        .remove("measurement_method");
+    invalid_fixtures.push(("missing measurement method", missing_method));
+
+    let mut wrong_method = valid.clone();
+    wrong_method["measurement_method"] = json!(MEASUREMENT_METHOD_WALL_CLOCK);
+    invalid_fixtures.push(("wrong measurement method", wrong_method));
+
+    let mut missing_evidence_class = valid.clone();
+    missing_evidence_class
+        .as_object_mut()
+        .expect("synthetic fixture object")
+        .remove("evidence_class");
+    invalid_fixtures.push(("missing evidence class", missing_evidence_class));
+
+    let mut wrong_evidence_class = valid.clone();
+    wrong_evidence_class["evidence_class"] = json!(EVIDENCE_CLASS_MEASURED);
+    invalid_fixtures.push(("wrong evidence class", wrong_evidence_class));
+
+    let mut missing_confidence = valid.clone();
+    missing_confidence
+        .as_object_mut()
+        .expect("synthetic fixture object")
+        .remove("confidence");
+    invalid_fixtures.push(("missing confidence", missing_confidence));
+
+    let mut wrong_confidence = valid.clone();
+    wrong_confidence["confidence"] = json!(CONFIDENCE_HIGH);
+    invalid_fixtures.push(("wrong confidence", wrong_confidence));
+
+    let mut missing_eligibility = valid.clone();
+    missing_eligibility
+        .as_object_mut()
+        .expect("synthetic fixture object")
+        .remove("eligible_for_regression_gate");
+    invalid_fixtures.push(("missing regression-gate eligibility", missing_eligibility));
+
+    let mut eligible_synthetic = valid.clone();
+    eligible_synthetic["eligible_for_regression_gate"] = json!(true);
+    invalid_fixtures.push((
+        "synthetic evidence marked gate-eligible",
+        eligible_synthetic,
+    ));
+
+    let mut missing_protocol_schema = valid.clone();
+    missing_protocol_schema
+        .as_object_mut()
+        .expect("synthetic fixture object")
+        .remove("protocol_schema");
+    invalid_fixtures.push(("missing protocol schema", missing_protocol_schema));
+
+    let mut wrong_protocol_schema = valid.clone();
+    wrong_protocol_schema["protocol_schema"] = json!("pi.bench.protocol.v2");
+    invalid_fixtures.push(("wrong protocol schema", wrong_protocol_schema));
+
+    let mut missing_protocol_version = valid.clone();
+    missing_protocol_version
+        .as_object_mut()
+        .expect("synthetic fixture object")
+        .remove("protocol_version");
+    invalid_fixtures.push(("missing protocol version", missing_protocol_version));
+
+    let mut wrong_protocol_version = valid.clone();
+    wrong_protocol_version["protocol_version"] = json!("2.0.0");
+    invalid_fixtures.push(("wrong protocol version", wrong_protocol_version));
+
+    let mut wrong_partition = valid.clone();
+    wrong_partition["partition"] = json!(PARTITION_REALISTIC);
+    invalid_fixtures.push(("partition disagrees with scenario ID", wrong_partition));
+
+    let mut unsupported_size = valid.clone();
+    unsupported_size["scenario_metadata"]["replay_input"]["session_messages"] = json!(42);
+    unsupported_size["scenario_metadata"]["scenario_id"] =
+        json!("matched-state/synthetic_seed_projection.v1/session_42");
+    invalid_fixtures.push(("unsupported replay session size", unsupported_size));
+
+    let mut missing_size = valid.clone();
+    missing_size["scenario_metadata"]["replay_input"]
+        .as_object_mut()
+        .expect("synthetic replay input object")
+        .remove("session_messages");
+    invalid_fixtures.push(("missing replay session size", missing_size));
+
+    let mut non_integer_size = valid.clone();
+    non_integer_size["scenario_metadata"]["replay_input"]["session_messages"] = json!(100_000.5);
+    invalid_fixtures.push(("non-integer replay session size", non_integer_size));
+
+    let mut mismatched_size_id = valid.clone();
+    mismatched_size_id["scenario_metadata"]["scenario_id"] =
+        json!("matched-state/synthetic_seed_projection.v1/session_200000");
+    invalid_fixtures.push(("scenario ID disagrees with replay size", mismatched_size_id));
+
+    let mut unversioned_id = valid;
+    unversioned_id["scenario_metadata"]["scenario_id"] = json!("matched-state/session_100000");
+    invalid_fixtures.push(("unversioned ID with synthetic markers", unversioned_id));
+
+    for (description, fixture) in invalid_fixtures {
+        assert!(
+            validate_protocol_record(&fixture).is_err(),
+            "{description} must remain invalid"
+        );
+    }
+}
+
+#[test]
+fn protocol_record_validator_distinguishes_synthetic_diagnostic_families() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let mut generic = regression_gate_protocol_fixture(tmp.path());
+    generic["evidence_class"] = json!(EVIDENCE_CLASS_INFERRED);
+    generic["confidence"] = json!(CONFIDENCE_LOW);
+    generic["eligible_for_regression_gate"] = json!(false);
+    generic["measurement_method"] = json!(MEASUREMENT_METHOD_SYNTHETIC);
+    generic["measurement_boundary"] = json!("synthetic_seed_generation");
+    generic["measurement_contract_version"] = json!("synthetic_seed_generation.v1");
+    generic["iterations"] = json!(0);
+    validate_protocol_record(&generic)
+        .expect("generic synthetic_seed_generation tool_call diagnostic remains supported");
+
+    let mut eligible_generic = generic.clone();
+    eligible_generic["eligible_for_regression_gate"] = json!(true);
+    assert!(
+        validate_protocol_record(&eligible_generic).is_err(),
+        "generic inferred synthetic diagnostics cannot be made regression-gate eligible"
+    );
+
+    let mut projection_as_tool_call =
+        synthetic_seed_projection_matrix_fixture(PARTITION_MATCHED_STATE, 100_000);
+    projection_as_tool_call["scenario"] = json!("tool_call");
+    projection_as_tool_call["scenario_metadata"]["scenario_id"] = json!("tool_call");
+    let err = validate_protocol_record(&projection_as_tool_call)
+        .expect_err("seed-projection markers cannot be laundered into tool_call");
+    assert!(
+        err.contains("synthetic seed-projection markers require scenario session_workload_matrix"),
+        "unexpected seed-projection classification error: {err}"
+    );
+
+    let mut eligible_projection =
+        synthetic_seed_projection_matrix_fixture(PARTITION_MATCHED_STATE, 100_000);
+    eligible_projection["eligible_for_regression_gate"] = json!(true);
+    assert!(
+        validate_protocol_record(&eligible_projection).is_err(),
+        "synthetic seed-projection diagnostics cannot be regression-gate eligible"
+    );
+}
+
 #[test]
 fn protocol_record_validator_accepts_matched_state_session_matrix_fixture() {
     let fixture = json!({
@@ -8082,6 +8441,132 @@ fn protocol_record_validator_accepts_matched_state_session_matrix_fixture() {
     });
     if let Err(err) = validate_protocol_record(&fixture) {
         panic!("matched-state matrix fixture should pass validation: {err}");
+    }
+}
+
+#[test]
+fn protocol_record_validator_accepts_only_canonical_versioned_matched_state_scenarios() {
+    // Before the allowlist correction these four producer-native IDs were rejected by the
+    // validator; they are now admitted only with the exact producer contract and scenario.
+    let producer_cases = [
+        (
+            "cold_start",
+            "matched-state/production_extension_manager.v1/cold_start",
+            json!({ "runs": 5 }),
+            "disabled",
+            "uncontrolled",
+        ),
+        (
+            "warm_start",
+            "matched-state/production_extension_manager.v1/warm_start",
+            json!({ "runs": 5 }),
+            "unique_per_scenario_shared_across_warmup_and_runs",
+            "uncontrolled",
+        ),
+        (
+            "tool_call",
+            "matched-state/production_extension_manager.v1/tool_call",
+            json!({ "iterations": 500 }),
+            "disabled",
+            "not_applicable_measured_region",
+        ),
+        (
+            "event_dispatch",
+            "matched-state/production_extension_manager.v1/event_dispatch",
+            json!({ "iterations": 500 }),
+            "disabled",
+            "not_applicable_measured_region",
+        ),
+    ];
+    let mut producer_fixtures = Vec::with_capacity(producer_cases.len());
+    for (scenario, scenario_id, replay_input, disk_cache_policy, host_page_cache_policy) in
+        producer_cases
+    {
+        assert!(
+            !MATCHED_STATE_LEGACY_SCENARIO_IDS.contains(&scenario_id),
+            "versioned producer ID must be newly admitted, not already covered by the old list"
+        );
+        let fixture = json!({
+            "schema": "pi.ext.rust_bench.v1",
+            "runtime": "pi_agent_rust",
+            "scenario": scenario,
+            "extension": "hello",
+            "protocol_schema": BENCH_PROTOCOL_SCHEMA,
+            "protocol_version": BENCH_PROTOCOL_VERSION,
+            "partition": PARTITION_MATCHED_STATE,
+            "evidence_class": EVIDENCE_CLASS_MEASURED,
+            "confidence": CONFIDENCE_MEDIUM,
+            "eligible_for_regression_gate": false,
+            "measurement_method": MEASUREMENT_METHOD_WALL_CLOCK,
+            "measurement_boundary": "production_extension_manager",
+            "measurement_contract_version": BENCH_SCENARIO_PRODUCTION_CONTRACT_VERSION,
+            "disk_cache_policy": disk_cache_policy,
+            "host_page_cache_policy": host_page_cache_policy,
+            "correlation_id": "synthetic-protocol-control-only",
+            "scenario_metadata": {
+                "runtime": "pi_agent_rust",
+                "build_profile": "perf",
+                "host": {
+                    "os": "linux",
+                    "arch": "x86_64",
+                    "cpu_model": "fixture-only",
+                    "cpu_cores": 8,
+                },
+                "scenario_id": scenario_id,
+                "replay_input": replay_input,
+            },
+        });
+        producer_fixtures.push(fixture);
+    }
+
+    for fixture in &producer_fixtures {
+        validate_protocol_record(fixture).unwrap_or_else(|error| {
+            panic!(
+                "canonical versioned producer scenario should pass without asserting a measurement: {error}"
+            )
+        });
+    }
+
+    let mut invalid_fixtures = Vec::new();
+
+    let mut unknown_contract = producer_fixtures[0].clone();
+    unknown_contract["measurement_boundary"] = json!("synthetic_seed_generation");
+    unknown_contract["measurement_contract_version"] = json!("synthetic_seed_generation.v1");
+    unknown_contract["scenario_metadata"]["scenario_id"] =
+        json!("matched-state/synthetic_seed_generation.v1/cold_start");
+    invalid_fixtures.push(("unknown contract", unknown_contract));
+
+    let mut unknown_scenario = producer_fixtures[0].clone();
+    unknown_scenario["scenario"] = json!("cold_start_extra");
+    unknown_scenario["scenario_metadata"]["scenario_id"] =
+        json!("matched-state/production_extension_manager.v1/cold_start_extra");
+    invalid_fixtures.push(("unknown scenario", unknown_scenario));
+
+    let mut malformed_id = producer_fixtures[0].clone();
+    malformed_id["scenario_metadata"]["scenario_id"] =
+        json!("matched-state/production_extension_manager.v1/cold_start/extra");
+    invalid_fixtures.push(("malformed ID", malformed_id));
+
+    let mut wrong_partition = producer_fixtures[0].clone();
+    wrong_partition["partition"] = json!(PARTITION_REALISTIC);
+    invalid_fixtures.push(("wrong partition", wrong_partition));
+
+    let mut scenario_mismatch = producer_fixtures[0].clone();
+    scenario_mismatch["scenario"] = json!("warm_start");
+    scenario_mismatch["scenario_metadata"]["scenario_id"] =
+        json!("matched-state/production_extension_manager.v1/cold_start");
+    invalid_fixtures.push(("cross-scenario mismatch", scenario_mismatch));
+
+    let mut contract_mismatch = producer_fixtures[0].clone();
+    contract_mismatch["measurement_boundary"] = json!("production_extension_runtime");
+    contract_mismatch["measurement_contract_version"] = json!("production_extension_runtime.v1");
+    invalid_fixtures.push(("cross-version mismatch", contract_mismatch));
+
+    for (description, fixture) in invalid_fixtures {
+        assert!(
+            validate_protocol_record(&fixture).is_err(),
+            "{description} must remain invalid and must not be admitted by the finite allowlist"
+        );
     }
 }
 

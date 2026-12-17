@@ -12,6 +12,10 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+#[path = "../tests/algorithms/runtime_risk_ledger.rs"]
+mod tests;
+
 #[derive(Debug, Parser)]
 #[command(name = "ext_runtime_risk_ledger")]
 #[command(about = "Verify, replay, and calibrate runtime risk ledger artifacts")]
@@ -108,6 +112,10 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    dispatch(cli)
+}
+
+fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         CommandMode::Verify(args) => run_verify(args),
         CommandMode::Replay(args) => run_replay(args),

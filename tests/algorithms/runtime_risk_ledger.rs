@@ -1,3 +1,4 @@
+use clap::Parser;
 use pi::extensions::{
     RUNTIME_RISK_CALIBRATION_SCHEMA_VERSION, RUNTIME_RISK_LEDGER_SCHEMA_VERSION,
     RUNTIME_RISK_REPLAY_SCHEMA_VERSION, RuntimeRiskActionValue, RuntimeRiskCalibrationObjective,
@@ -10,9 +11,7 @@ use pi::extensions::{
 };
 use serde::de::DeserializeOwned;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::OnceLock;
+use std::path::Path;
 use tempfile::tempdir;
 
 struct LedgerCase {
@@ -34,14 +33,15 @@ fn runtime_risk_ledger_cli_verifies_replays_and_calibrates_round_trip() {
     write_json(&ledger_path, &artifact);
 
     let verify_path = temp.path().join("verify.json");
-    let verify_output = run_ledger_command()
-        .args(["verify", "--input"])
-        .arg(&ledger_path)
-        .args(["--output"])
-        .arg(&verify_path)
-        .output()
-        .expect("run verify command");
-    assert_success(&verify_output, "verify valid ledger");
+    run_ledger_command([
+        "ext_runtime_risk_ledger",
+        "verify",
+        "--input",
+        ledger_path.to_str().unwrap(),
+        "--output",
+        verify_path.to_str().unwrap(),
+    ])
+    .expect("verify valid ledger");
 
     let verify_report: RuntimeRiskLedgerVerificationReport = read_json(&verify_path);
     assert!(verify_report.valid);
@@ -55,14 +55,16 @@ fn runtime_risk_ledger_cli_verifies_replays_and_calibrates_round_trip() {
     write_json(&tampered_path, &tampered);
 
     let tampered_verify_path = temp.path().join("verify-tampered.json");
-    let tampered_output = run_ledger_command()
-        .args(["verify", "--input"])
-        .arg(&tampered_path)
-        .args(["--output"])
-        .arg(&tampered_verify_path)
-        .output()
-        .expect("run tampered verify command");
-    assert_failure(&tampered_output, "verify tampered ledger");
+    let error = run_ledger_command([
+        "ext_runtime_risk_ledger",
+        "verify",
+        "--input",
+        tampered_path.to_str().unwrap(),
+        "--output",
+        tampered_verify_path.to_str().unwrap(),
+    ])
+    .expect_err("tampered ledger verification must fail");
+    assert!(error.to_string().contains("integrity verification failed"));
 
     let tampered_report: RuntimeRiskLedgerVerificationReport = read_json(&tampered_verify_path);
     assert!(!tampered_report.valid);
@@ -76,20 +78,22 @@ fn runtime_risk_ledger_cli_verifies_replays_and_calibrates_round_trip() {
     );
 
     let replay_path = temp.path().join("replay.json");
-    let replay_output = run_ledger_command()
-        .args(["replay", "--input"])
-        .arg(&ledger_path)
-        .args(["--output"])
-        .arg(&replay_path)
-        .output()
-        .expect("run replay command");
-    assert_success(&replay_output, "replay valid ledger");
+    run_ledger_command([
+        "ext_runtime_risk_ledger",
+        "replay",
+        "--input",
+        ledger_path.to_str().unwrap(),
+        "--output",
+        replay_path.to_str().unwrap(),
+    ])
+    .expect("replay valid ledger");
 
     let replay: RuntimeRiskReplayArtifact = read_json(&replay_path);
     assert_eq!(replay.schema, RUNTIME_RISK_REPLAY_SCHEMA_VERSION);
     assert_eq!(replay.source_schema, RUNTIME_RISK_LEDGER_SCHEMA_VERSION);
     assert_eq!(replay.source_data_hash, artifact.data_hash);
     assert_eq!(replay.entry_count, artifact.entries.len());
+    assert_eq!(replay.steps.len(), artifact.entries.len());
     for (step, entry) in replay.steps.iter().zip(&artifact.entries) {
         assert_eq!(step.call_id, entry.call_id);
         assert_eq!(step.selected_action, entry.selected_action);
@@ -98,27 +102,25 @@ fn runtime_risk_ledger_cli_verifies_replays_and_calibrates_round_trip() {
     }
 
     let calibration_path = temp.path().join("calibration.json");
-    let calibration_output = run_ledger_command()
-        .args([
-            "calibrate",
-            "--objective",
-            "balanced_accuracy",
-            "--baseline-threshold",
-            "0.95",
-            "--min-threshold",
-            "0.05",
-            "--max-threshold",
-            "0.95",
-            "--step",
-            "0.05",
-            "--input",
-        ])
-        .arg(&ledger_path)
-        .args(["--output"])
-        .arg(&calibration_path)
-        .output()
-        .expect("run calibrate command");
-    assert_success(&calibration_output, "calibrate valid ledger");
+    run_ledger_command([
+        "ext_runtime_risk_ledger",
+        "calibrate",
+        "--objective",
+        "balanced_accuracy",
+        "--baseline-threshold",
+        "0.95",
+        "--min-threshold",
+        "0.05",
+        "--max-threshold",
+        "0.95",
+        "--step",
+        "0.05",
+        "--input",
+        ledger_path.to_str().unwrap(),
+        "--output",
+        calibration_path.to_str().unwrap(),
+    ])
+    .expect("calibrate valid ledger");
 
     let calibration: RuntimeRiskCalibrationReport = read_json(&calibration_path);
     assert_eq!(calibration.schema, RUNTIME_RISK_CALIBRATION_SCHEMA_VERSION);
@@ -268,77 +270,13 @@ fn seal_ledger(mut entries: Vec<RuntimeRiskLedgerArtifactEntry>) -> RuntimeRiskL
     }
 }
 
-/// Build `ext_runtime_risk_ledger` once for this whole test binary and report
-/// where cargo put it.
-///
-/// Every call site used to be its own `cargo run --example …`, five nested
-/// cargo processes inside a single test. Each one takes the cargo package lock
-/// and re-resolves the dependency graph before it can decide there is nothing
-/// to do, and on a cold worker the first also builds the example from scratch.
-///
-/// That made this the most expensive test in the repository by a wide margin:
-/// 964s of the DSR quality lane's 3745s of test execution — 26% of the total —
-/// in the 20260916T143624 run, where the lane then died at its 7200s deadline.
-/// The other six tests in the same binary finish in under a second combined.
-///
-/// The executable path comes from cargo's own JSON artifact message rather than
-/// being reconstructed from `current_exe()`: the RCH remote lane puts test
-/// binaries under `<target>/debug/build/<pkg>/<hash>/out/`, not the `deps/`
-/// layout a hand-rolled path would assume.
-fn ledger_binary() -> &'static Path {
-    static BINARY: OnceLock<PathBuf> = OnceLock::new();
-    BINARY
-        .get_or_init(|| {
-            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-            let output = Command::new(cargo)
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .env("CARGO_TERM_COLOR", "never")
-                .args([
-                    "build",
-                    "--example",
-                    "ext_runtime_risk_ledger",
-                    "--message-format",
-                    "json-render-diagnostics",
-                ])
-                .output()
-                .expect("build ext_runtime_risk_ledger");
-            assert!(
-                output.status.success(),
-                "building ext_runtime_risk_ledger failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let field = |message: &serde_json::Value, key: &str| {
-                message
-                    .get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .map(std::string::ToString::to_string)
-            };
-            let executable = stdout
-                .lines()
-                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                .filter(|message| field(message, "reason").as_deref() == Some("compiler-artifact"))
-                .filter(|message| {
-                    message
-                        .get("target")
-                        .and_then(|target| field(target, "name"))
-                        .as_deref()
-                        == Some("ext_runtime_risk_ledger")
-                })
-                .find_map(|message| field(&message, "executable").map(PathBuf::from))
-                .expect("cargo reported an executable for ext_runtime_risk_ledger");
-            assert!(
-                executable.is_file(),
-                "cargo reported {} but it is not a file",
-                executable.display()
-            );
-            executable
-        })
-        .as_path()
-}
-
-fn run_ledger_command() -> Command {
-    Command::new(ledger_binary())
+fn run_ledger_command<I, S>(args: I) -> anyhow::Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString> + Clone,
+{
+    let cli = super::Cli::try_parse_from(args)?;
+    super::dispatch(cli)
 }
 
 fn write_json(path: &Path, value: &impl serde::Serialize) {
@@ -349,22 +287,4 @@ fn write_json(path: &Path, value: &impl serde::Serialize) {
 fn read_json<T: DeserializeOwned>(path: &Path) -> T {
     let payload = fs::read_to_string(path).expect("read json");
     serde_json::from_str(&payload).expect("parse json")
-}
-
-fn assert_success(output: &Output, context: &str) {
-    assert!(
-        output.status.success(),
-        "{context} failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn assert_failure(output: &Output, context: &str) {
-    assert!(
-        !output.status.success(),
-        "{context} unexpectedly succeeded\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
