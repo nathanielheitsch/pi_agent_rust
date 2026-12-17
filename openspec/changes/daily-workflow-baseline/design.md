@@ -1,5 +1,17 @@
 # Paired comparison design
 
+## Execution checkpoint — 2026-12-17
+
+Offline qualification and ten alternating measured pairs subsequently completed
+with native returned anchors and resumed tool history, using an earlier
+native-defaults Rust build and TypeScript Pi 1.8.0 with 11 extensions. Rust won
+startup, RSS and CPU but lost edit-turn and resumed-reply latency on this fixture.
+Exact source/build identities, method, limitations and raw results are retained at
+`/Users/nathanielheitsch/orca/archives/pi_agent_rust/native-defaults-20261217T132359Z-BmrNm4/RESULTS.md`.
+This is not a timing result for the later shared-configuration build.
+The earlier policy failures below remain historical results, not current
+client eligibility or authorization for another run.
+
 ## Context
 
 Use the owner's actual TypeScript Pi executable and enabled feature set, not a bare Node process. Test a locally optimized Rust build using the configuration intended for daily use. Do not silently switch to a faster build profile or disable features in one arm.
@@ -26,13 +38,12 @@ Readiness is observed in the PTY: start the clock immediately before launching t
 
 Feasible negative controls for the untimed preflight: (1) submit the original pre-edit anchor as the second edit and require an error plus unchanged intermediate bytes; (2) submit a line-2 anchor with a deliberately incorrect hash and require an error plus unchanged initial bytes; (3) omit or corrupt the replayed first tool result and require the adapter to refuse to issue the second edit. These controls must not be folded into timed runs.
 
-**Native anchor prerequisite (`bd-t2xdz`):** the baseline Rust tool reported success
-without returning a fresh `LINE#HASH` anchor; TypeScript does return one. A Rust patch
-now returns fresh anchors and has passed focused hashline tests, but remains unmerged
-pending authoritative validation. Do not add a read, mine the file from the driver,
-or weaken the scenario to bypass this prerequisite.
+**Native anchor prerequisite (`bd-t2xdz`):** Rust's fresh post-edit anchors
+landed and passed the local gate at `7ce2a6b69`. The real pair must still
+demonstrate that each client's second edit uses its own returned anchor.
+Do not add a read or compute an anchor in the driver.
 
-**Untested adapter assumptions:** no two-client offline replay adapter has been demonstrated; specifically unverified are the Rust/TypeScript PTY launcher integration, common deterministic tool-call response delivery, prompt probe mechanics, and access to the post-resume provider request history without reading or exporting user transcripts. If the sentinel request does not expose the history, use isolated test instrumentation around the local replay endpoint, not private session files. No timed run or model/provider call is part of this fixture preflight.
+**Historical preflight assumptions (before the 2026-12-17 qualification):** no two-client offline replay adapter had been demonstrated; specifically unverified were the Rust/TypeScript PTY launcher integration, common deterministic tool-call response delivery, prompt probe mechanics, and access to the post-resume provider request history without reading or exporting user transcripts. If the sentinel request does not expose the history, use isolated test instrumentation around the local replay endpoint, not private session files. No timed run or model/provider call is part of this fixture preflight.
 
 ## Untimed qualification before the baseline
 
@@ -42,8 +53,24 @@ containing only `pi-hashline-edit` may qualify the adapter, but is **not** the a
 incumbent. If the usual plugin set cannot run offline, record the blocker; any alternative
 timed setup needs explicit approval and a separate label.
 
-Isolation remains blocked on macOS (`bd-oz1sb`): the restricted sandbox aborts before
-the synthetic child reaches the port/file denial controls. No real client was launched.
+**Historical confinement checkpoint (before client-specific qualification):**
+The original policy remained blocked on macOS (`bd-oz1sb`). The 2026-12-16 native matrix
+passed eight filesystem/environment cases. The ninth stopped resolving
+`localhost` before connect, so neither allowed nor denied target traffic was
+observed. A separate, single numeric probe on 2026-12-17 UTC reached
+`127.0.0.1:61249` and received the expected ACK. Connect to the live
+`:61250` control returned `EPERM` with no target accept. The target exited
+0 but the supervisor exited 2 before live correlation: Python reported
+`LC_CTYPE=C.UTF-8` in addition to the five configured launch variables.
+The recorded socket tuples match on offline inspection. That does not
+clear the environment check, the hostname failure, or client eligibility.
+Both probe authorizations are consumed.
+
+The replay server can bind an explicit numeric loopback port. For policy-bound
+runs, supply the exact permitted port and fail on conflict; never substitute
+an ephemeral port or widen the network grant. Synthetic self-tests can still
+use OS-assigned ports. At that checkpoint neither runtime had qualified under
+that policy; no real-client comparison or timing had been established.
 
 Before launching either client, use a child-only sandbox with an allowlisted environment,
 disposable config and workspace, fake credentials, and outbound access restricted to the

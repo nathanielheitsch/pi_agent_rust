@@ -1,4 +1,4 @@
-# Fork scope of record (2026-11-28; updated 2026-12-14) - supersedes everything below
+# Fork scope of record (2026-11-28; updated 2026-12-17) - supersedes historical notes below
 >
 > The owner's direction is the specification, not the inherited feature set: a compiled Rust
 > Pi that is measurably faster and lighter than the owner's TypeScript setup on daily
@@ -18,6 +18,33 @@
 >    tests together - never to weaken a safety mechanism or add shipped machinery to keep
 >    an inherited design alive.
 
+## Current development checkpoint — 2026-12-17
+
+Native defaults and shared-configuration support are committed in `fda44f88c`.
+The owner has opened the preview; isolated startup checks also passed for quiet
+startup, all 11 Crew themes, model-store discovery and verbose diagnostics.
+The latest preview is 43,623,520 bytes, SHA-256
+`59ca707866f6a34a202a2fb051dd8b98a2214e8ef6474a177f440e0368b527d0`.
+It predates only the redundant-reference correction in the classic model switch.
+It is a local development artifact, not a release.
+
+An earlier source-matched build completed offline read/edit/edit/resume
+qualification and ten alternating measured pairs against Pi 1.8.0 with 11
+extensions. Median editable startup was 89.2 vs 301.8 ms; idle RSS was 46.9
+vs 147.4 MiB. Rust's edit turn was slower: 225.0 vs 101.8 ms.
+These are warmed-cache replay results on one Mac, not inference or universal
+speedup claims, and they do not measure the newer shared-configuration build.
+Private method, raw results and build identities:
+`/Users/nathanielheitsch/orca/archives/pi_agent_rust/native-defaults-20261217T132359Z-BmrNm4/RESULTS.md`.
+
+The current full local gate is not green: its Clippy lane captured a redundant
+reference before correction, and a real-pipe LSP test timed out at
+`src/lsp/jsonrpc/outbound.rs:1486`. New configuration tests passed.
+Preview evidence and the continuing full-gate log:
+`/Users/nathanielheitsch/orca/archives/pi_agent_rust/config-startup-8rzRmi6b/RESULTS.md`.
+The dated checkpoints below preserve earlier findings, not current blockers
+or permission to rerun consumed probes.
+
 ## Near-term priorities
 
 1. **Workflow benchmark** — compare optimized Rust Pi and the owner's TypeScript setup
@@ -30,15 +57,15 @@
    named native MCP probe now passes, independently of the default quality gate.
 3. **Anchored edits** — read a file, edit using its anchors, then edit again using the
    returned anchors. Fresh-tag chaining, exact bytes, and stale-tag rejection passed
-   the native tests and full gate at `7ce2a6b69` (`bd-t2xdz`); the real paired daily
-   workflow remains unqualified under `bd-99sqz`.
+   the native tests and full gate at `7ce2a6b69` (`bd-t2xdz`); the offline paired
+   edit/resume workflow subsequently qualified as recorded above.
 4. **Lossless fold acceptance** — the v4 implementation and functional coverage have
    landed through `7ce2a6b69`. Projection, policy-off resume, help/completion, and v3
    recovery follow-ups (`bd-fnr9n`, `bd-ypckp`, `bd-3ndcr`, `bd-8ke1x`) closed on
    named passing tests and the full gate. Keep umbrella `bd-wbg2d` open while
    `bd-wiw80` remains unresolved; do not infer memoization or performance completion.
 
-### Recorded quality checkpoint
+### Historical quality checkpoint — 2026-12-14
 
 `7ce2a6b699584c4ef3848a99b90fe8dc328e0970` has exactly the validated tree
 `1d8c3a3e03375532dbb8314832ef42f84fd5418c`. The authoritative
@@ -58,11 +85,13 @@ pinned LLVM strip-tool RPATH failure (74,164,848 bytes, SHA-256
 It is preserved in `/tmp/pi-release-rebuild-task_c8a4c60f0ad8/`.
 A controlled rebuild of the same source, features, and release profile used only
 a child-process LLVM loader path; no shared toolchain files changed.
-Current `target/release/pi` is arm64, 43,623,488 bytes, SHA-256
+The 2026-12-14 `target/release/pi` was arm64, 43,623,488 bytes, SHA-256
 `1d400573e8e5d5f0adf54f97d75f33aef907ffed0491da49596ee16d6991c2a6`.
 Static inspection confirms zero local symbols, with 290 symbol-table entries
 remaining. Two build-script strip warnings remain; their cached/live origin is
-unproven. `bd-q2o1e` stays open for the packaging defect. Neither binary was run.
+unproven. `bd-q2o1e` stays open for the packaging defect. The rebuild itself
+did not exercise the CLI; subsequent `--version` and `doctor` checks are not
+evidence of an editable prompt or a successful turn.
 Provenance and the exact build-only workaround:
 `/tmp/pi-release-rebuild-task_c8a4c60f0ad8/report.md`.
 This is build maintenance, not a relative size/performance win or shipping-budget result.
@@ -70,6 +99,51 @@ This is build maintenance, not a relative size/performance win or shipping-budge
 None of these receipts is release publication, live replay qualification,
 verified benchmark isolation, or relative-performance evidence. Pi 1.8.0 remains
 the approved comparison payload, not the current 1.10.0 launcher selection.
+
+## Try the development binary without changing your usual Pi
+
+From this checkout in a terminal, use a scratch project and a separate profile.
+The function below gives the child a temporary home so it won't auto-detect
+credentials in your usual `~/.codex` or `~/.claude`. The preview profile and
+sessions persist in `~/.pi-rust-preview` under your **normal** home. The clean
+environment drops inherited `PI_PROVIDER`, `PI_MODEL`, keys and proxy settings.
+This is **not a sandbox or a benchmark**.
+
+```sh
+rust_pi="$PWD/target/release/pi"
+preview_pi() {
+  env -i HOME="${preview_home:?}" PATH="$PATH" TERM="${TERM:-xterm-256color}" \
+    PI_CODING_AGENT_DIR="$HOME/.pi-rust-preview" PI_SKIP_VERSION_CHECK=1 \
+    "$rust_pi" --no-migrations --no-mcp --no-context-files --no-skills \
+    --no-prompt-templates --no-themes "$@"
+}
+preview_home=$(mktemp -d "${TMPDIR:-/tmp}/home.XXXXXXXX") &&
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/project.XXXXXXXX") &&
+  cd "$scratch" && preview_pi --version
+```
+
+If that prints the Rust version, run `preview_pi` to try the editor. A fresh
+profile can open the UI without a configured login. Don't assume that the
+displayed model is usable. To exit without sending a prompt, press Ctrl+C
+twice quickly. For provider setup, choose a provider explicitly, for example
+`preview_pi --provider openai-codex`. At the setup menu, type `q` to cancel.
+Do not copy your existing auth file.
+**API key entry is visible in the terminal.** Logging in and sending prompts
+can contact a provider and incur charges.
+
+For a custom provider, [configure](../models.md) `~/.pi-rust-preview/models.json`, then run
+`preview_pi --provider PROVIDER --model MODEL_ID`. Use the key under `providers`
+and the exact `id` from that provider's `models` array. `preview_pi --list-models`
+only displays the available offline catalog, which may be cached. It can exit
+successfully with no matches; it doesn't validate a custom ID, credentials or
+connectivity.
+
+For a manual check, ask for a small edit to a disposable text file. Inspect the
+file and the tool results, quit, then run `preview_pi --continue` in the same
+directory and check the restored conversation. Lossless folding is opt-in:
+before creating a new session, set `"compaction": {"policy": "lossless-fold"}`
+in the preview profile's `settings.json`. Use `/unfold` to restore an active
+fold; a short session may have nothing to fold.
 
 ## In scope (native, first-class)
 

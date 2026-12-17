@@ -1,6 +1,6 @@
 # IMPLEMENTATION PLAN — current native milestone, then historical notes
 
-> **Scope reset (2026-11-28; updated 2026-12-15).** The owner's direction of record is in
+> **Scope reset (2026-11-28; updated 2026-12-17).** The owner's direction of record is in
 > `docs/fork/README.md`: a compiled Rust Pi that is measurably faster and lighter than
 > the owner's TypeScript setup on equivalent daily workflows, with selected behaviors
 > implemented natively and no generic third-party Pi plugin host in the executable.
@@ -8,14 +8,46 @@
 > The port-all-15 material below is historical reconnaissance, not a work order.
 > Every completion claim requires its named source and evidence; a build is not a speedup.
 
-## Current checkpoint and next steps — 2026-12-15
+## Current checkpoint and next steps — 2026-12-17
+
+- `fda44f88c` commits native defaults, shared settings, per-model compaction,
+  native model-store discovery, standard Pi theme mapping and quiet startup.
+  The owner has tried the preview; isolated startup and all 11 themes passed.
+- The earlier native-defaults build completed offline read/edit/edit/resume
+  qualification and ten alternating paired measurements against TypeScript Pi
+  1.8.0 with 11 extensions. Rust won startup, RSS and CPU on that fixture but
+  lost edit-turn and resumed-reply latency. This is not a result for the later
+  shared-configuration build or a general workflow-speedup claim.
+- Evidence:
+  `/Users/nathanielheitsch/orca/archives/pi_agent_rust/native-defaults-20261217T132359Z-BmrNm4/RESULTS.md`
+  and
+  `/Users/nathanielheitsch/orca/archives/pi_agent_rust/config-startup-8rzRmi6b/RESULTS.md`.
+
+Small dependency-aware plan:
+
+1. Resolve the full local quality hold before claiming a green checkpoint.
+   Latest run captured a since-corrected Clippy needless borrow and timed out
+   in `lsp::jsonrpc::outbound::tests::broken_real_pipe_fails_pending_requests_and_retires_transport`.
+   New configuration tests passed; the all-target run is still in progress.
+2. In parallel, use owner preview feedback to select practical correctness gaps
+   and investigate the measured FTUI edit/reply latency. Do not blame a timer
+   without instrumented evidence or recreate plugin-host compatibility work.
+3. After a validated relevant change, qualify and measure a source-matched pair
+   again. Preserve old results; no new provider, probe or publication scope is
+   implied by this plan. Folding memoization remains separately unfinished.
+
+## Historical checkpoint — 2026-12-15
+
+The following records describe the state at their dates. Their blocked-client,
+unrun-preview and primary-index warnings are not the current state. In particular,
+do not repair the index or repeat consumed probes from these old instructions.
 
 | Lane | Accepted evidence | Remaining work |
 | --- | --- | --- |
 | Native executable boundary and fresh anchors | Landed `7ce2a6b69`; seven-lane local gate passed, 45,282 tests passed, zero failed. Separate trusted native MCP probe passed 1/1. `bd-t0nur`, `bd-t2xdz`, and `bd-s9d4g` are closed. | No more plugin-host compatibility work or duplicate imports from old worktrees. |
 | Native lossless folds | v4 implementation and functional follow-ups passed the same full gate. | Keep `bd-wbg2d` open for `bd-wiw80`; functional acceptance is not archive-memoization or performance completion. |
 | Compiled artifact | Same-source default-feature release rebuild: arm64, 43,623,488 bytes, local symbols stripped with a build-only LLVM loader setting. | Packaging issue `bd-q2o1e` remains open; two build-script warnings remain. The app has not been run. |
-| Daily comparison | Approved fixture, committed runner/validator, synthetic checks only. | `bd-oz1sb` isolation proof blocks real clients; `bd-99sqz` has no live equivalence or timing evidence. An unmerged schema correction is held on `bd-h5dcd` full-gate completion. |
+| Daily comparison | Approved fixture, committed runner/validator, synthetic checks only. Finite canaries stopped at the Python selector; the direct-Python submission stopped before helper GO. | `bd-oz1sb` still blocks real clients; `bd-99sqz` has no live equivalence or timing evidence. Replay-schema and Auth/HTTP Rust corrections remain archived/unmerged. |
 
 Evidence paths and exact artifact hashes are in the fork README and the two OpenSpec
 changes linked below. Later documentation commits do not change the validated runtime source.
@@ -161,7 +193,75 @@ shared target/release artifact, test evidence and five unrelated Main edits rema
 `CLEANUP_COMPLETE.md` and its receipts record authorization, commands and inventory.
 The replay-schema draft stays archived and the accepted runtime remains unchanged.
 
-### Ordered execution
+### Finite confinement attempt — 2026-12-15
+
+The owner-authorized package was submitted once at 15:52:44–46 UTC, against
+Main `265e59444caccb8156529cf11355df7c3fae386c`, frozen manifest
+`26a082af91f16345a48c7533b1fce3a8aaa72f5a2df94d8f503f9079133d545d`
+and unchanged candidate policy `22a75f14…`. Only target 01 spawned: native exit 1,
+empty stdout, and `xcode-select` reporting EPERM reading
+`/var/select/developer_dir`. Python emitted no JSON or requested-operation record;
+this is launcher failure, not allowed-read or confinement evidence. Eight targets
+were skipped and no listeners started. Controller exit 0 is reporting only.
+
+Independent raw review confirms **HOLD**. Both streams had separate EOF and
+pipe/sink closure proof, the owned group drained, and the canonical lease exited.
+Source/index identities matched before/after. The owned idle Terminal window was
+closed with identity/history/process guards; all workers are released and both
+Git and Orca show Main only. Fixtures, captures and caches remain preserved.
+
+Evidence and source-matched reviews are retained under
+`/Users/nathanielheitsch/orca/archives/pi_agent_rust/confinement-canaries-20261215T133324Z/`:
+`native-outcome-review/report.md`, `launcher-readonly-diagnosis/report.md`, and
+`capture-fd-acceptance/native-evidence-inventory.json`. The helper's EOF-versus-FD
+closure correction passed 13 mock checks and independent source review; those
+are not full-matrix or native fault-injection proof.
+
+The one-shot authorization is consumed. A direct invocation of the already-pinned
+Xcode Python 3.9 executable, without changing policy or the five-key environment,
+remains untested and requires fresh owner authorization and frozen-source review.
+No retry, runtime substitution, extra grant, real client or timing is authorized.
+`bd-oz1sb` remains open; daily-workflow equivalence and performance remain blocked.
+
+Read-only packaging review also matched both existing `rust-objcopy` SIGABRT
+warnings to `@rpath/libLLVM.dylib` loader failures in build-script diagnostics.
+Whether those warnings were live or replayed from Cargo cache remains unknown.
+`toolchain-packaging-readonly/report.md` in the same archive retains exact log
+hashes and limits. No shared toolchain repair or new build was performed;
+`bd-q2o1e` stays open. Documentation/tracking is not a runtime or speedup claim.
+
+### Direct-Python delivery hold — 2026-12-15
+
+The owner then approved one eight-second-bounded direct-Python allowed-read attempt.
+At 18:26:37–58 UTC, Main `82fafbca4842bba4cc212231de49d6904c9bb3f1`, frozen
+manifest `7f9a117a235bea9f8f5b4293985c22f7de78494a67cccfdcdd31147c4af087e2`,
+the sole Terminal submission returned controller/AppleScript 0 but no matching
+helper start or GO. **Zero targets were admitted; no Python result exists.**
+The 20-second helper-start observation was not the target's eight-second timeout.
+
+Captured history supports the Oh My Zsh startup update question consuming the
+command's leading slash: the shell tried `bin/sh` rather than `/bin/sh` and failed.
+Independent raw review confirms **HOLD**, not Python failure or isolation evidence.
+No retry, updater, extra grant, real client or timing followed. No lease release
+is claimed. The exact owned idle window `12202` was guardedly closed, prior
+`11937` preserved; all reviewers are released and Git/Orca show Main only.
+
+Six executor/28 host pins, seven Main inputs/index and the 15-byte fixture matched
+afterward. The manifest-binding correction passed 20 in-memory selected-definition
+checks and exact-source rereviews, not native or full-gate acceptance. Raw receipts,
+rejected input snapshots, reviews and cleanup proof remain in
+`/Users/nathanielheitsch/orca/archives/pi_agent_rust/direct-python-positive-20261215T174833Z/`
+(`REPORT.md`, `outcome-review/report.md`, `startup-readiness-design/report.md`).
+
+Authorization/namespace are consumed. `busy=false` is demonstrably not shell
+readiness; no supported automatic positive criterion was established. The smallest
+next proposal needs fresh approval: prepare/identify a dedicated native window,
+pause for owner confirmation of its ordinary prompt bound to exact ID/TTY/manifest/
+history, then one newly reviewed direct-Python read. No automated updater response,
+blind prefix, shared settings change or VM prerequisite. `bd-oz1sb` stays open;
+untimed equivalence and performance remain blocked. No Rust code was integrated.
+
+### Historical execution proposal — superseded by the 2026-12-17 plan
 
 1. **Finish operational closeout.** All 13 child worktrees' source and diagnostics are
    preserved with verified manifests under
@@ -174,10 +274,14 @@ The replay-schema draft stays archived and the accepted runtime remains unchange
    first removal runner's timeout versus independently confirmed completed removals.
    Preserve Main's working files, shared target, and evidence. The empty staging index
    was backed up and rebuilt from HEAD without restoring or overwriting working files.
+   The currently anomalous primary index must remain byte-for-byte unchanged;
+   successor documentation checkpoints use scoped private indexes, not index repair.
 2. **Prove isolation (`bd-oz1sb`).** Select an explicitly approved, supported isolated
    macOS environment. Do not keep guessing sandbox grants or launch either real client
    without proof. Verify allowed fixture access and denied outside-file/other-port access
    with synthetic positive and negative canaries and an allowlisted environment.
+   First obtain fresh approval for the native-window human readiness gate above;
+   prior consumed submissions do not authorize another command or late GO.
 3. **Qualify untimed replay (`bd-99sqz`).** Explicitly select the approved installed
    TypeScript Pi 1.8.0 payload with usual plugins, not the current 1.10.0 launcher.
    Compare it with the source-matched default-feature Rust release artifact in disposable
