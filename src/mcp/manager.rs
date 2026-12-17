@@ -1730,7 +1730,10 @@ impl McpManager {
                 transport_hint,
                 enabled: super::config::configured_enabled(spec)?,
                 cwd: None,
-                timeout_ms: super::config::configured_timeout(spec)?,
+                timeout_ms: super::config::configured_timeout(
+                    spec,
+                    super::config::TimeoutFormat::Native,
+                )?,
                 provenance: Provenance::Extension,
                 source_file: extension_id.map_or_else(
                     || PathBuf::from("<extension>"),

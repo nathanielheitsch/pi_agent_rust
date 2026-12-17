@@ -913,6 +913,49 @@ struct ToolCallState {
     id: String,
     name: String,
     arguments: String,
+    partial_snapshot: PartialJsonSnapshot,
+}
+
+/// Coalesces best-effort partial JSON completion at geometric byte intervals.
+/// This bounds repeated parse input work; it does not bound full-message Arc
+/// copy-on-write costs when consumers retain prior Agent snapshots. Deltas
+/// remain lossless, intermediate parsed snapshots may lag, and terminal events
+/// remain exact.
+#[derive(Default)]
+pub(crate) struct PartialJsonSnapshot {
+    next_refresh_bytes: usize,
+    stopped: bool,
+    #[cfg(test)]
+    completed_input_bytes: usize,
+}
+
+impl PartialJsonSnapshot {
+    /// Returns true on the first nonempty prefix and then once the next
+    /// geometric byte threshold is reached. Callers must supply monotonically
+    /// increasing accumulated byte lengths.
+    pub(crate) const fn should_refresh(&mut self, accumulated_bytes: usize) -> bool {
+        if self.stopped || accumulated_bytes == 0 || accumulated_bytes < self.next_refresh_bytes {
+            return false;
+        }
+        let next = accumulated_bytes.saturating_mul(2);
+        if next <= accumulated_bytes {
+            self.stopped = true;
+        } else {
+            self.next_refresh_bytes = next;
+        }
+        true
+    }
+
+    pub(crate) fn complete_if_due(&mut self, input: &str) -> Option<serde_json::Value> {
+        if !self.should_refresh(input.len()) {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.completed_input_bytes = self.completed_input_bytes.saturating_add(input.len());
+        }
+        complete_partial_json(input)
+    }
 }
 
 /// Best-effort completion of a partial JSON document into the most-complete
@@ -1401,6 +1444,7 @@ where
                         name: String::new(),
 
                         arguments: String::new(),
+                        partial_snapshot: PartialJsonSnapshot::default(),
                     });
 
                     // Initialize the tool call block in partial content
@@ -1465,15 +1509,13 @@ where
                     if let Some(args) = function.arguments {
                         tc.arguments.push_str(&args);
 
-                        // #124: keep the partial block's `arguments` growing as
-                        // deltas arrive, so snapshot-based clients (RPC/ACP IDE
-                        // frontends) render a large tool call as it streams
-                        // instead of a pause then a pop-in. `complete_partial_json`
-                        // best-effort closes the accumulated prefix into valid
-                        // JSON; on an un-completable fragment it returns None and
-                        // we keep the last good value (never wrong data). The
-                        // terminal event still sets the fully-parsed arguments.
-                        if let Some(partial_args) = complete_partial_json(&tc.arguments)
+                        // Coalesce parsed display snapshots by accumulated byte
+                        // length. Deltas remain lossless; parsed arguments can
+                        // lag near a geometric threshold. Incomplete prefixes
+                        // keep the last valid value, and finalization replaces
+                        // this best-effort snapshot with parsed terminal data.
+                        if let Some(partial_args) =
+                            tc.partial_snapshot.complete_if_due(&tc.arguments)
                             && let Some(ContentBlock::ToolCall(block)) =
                                 self.partial.content.get_mut(content_index)
                         {
@@ -2095,6 +2137,45 @@ mod tests {
         );
         // A partially-typed bare literal can't be closed safely → None.
         assert_eq!(complete_partial_json(r#"{"a": tr"#), None);
+    }
+
+    #[test]
+    fn partial_snapshot_refresh_work_scales_geometrically() {
+        // Exercise the production completion method on one-byte fragments.
+        // Its counter sums the full prefix lengths actually submitted to the
+        // completer, including work on malformed prefixes.
+        let mut schedule = PartialJsonSnapshot::default();
+        assert_eq!(schedule.complete_if_due(""), None);
+        assert_eq!(schedule.completed_input_bytes, 0);
+        let mut raw = String::from("{\"v\":\"");
+        let prefix = "x".repeat(65_536);
+        for byte in prefix.bytes() {
+            raw.push(char::from(byte));
+            let _ = schedule.complete_if_due(&raw);
+        }
+        let total_bytes = raw.len();
+        assert!(schedule.completed_input_bytes <= 2 * total_bytes);
+        assert!(
+            schedule.completed_input_bytes * 100
+                < total_bytes.saturating_mul(total_bytes.saturating_add(1)) / 2
+        );
+
+        // Empty fragments and large irregular jumps preserve the geometric
+        // bound; invalid prefixes count as real full-prefix completion work.
+        let mut schedule = PartialJsonSnapshot::default();
+        assert_eq!(schedule.complete_if_due(""), None);
+        let mut raw = String::from("{");
+        assert_eq!(schedule.complete_if_due(&raw), Some(json!({})));
+        raw.push_str("\"bad\":tr");
+        let _ = schedule.complete_if_due(&raw);
+        assert_eq!(schedule.complete_if_due(&raw), None);
+        raw.push_str(&"x".repeat(4096));
+        let _ = schedule.complete_if_due(&raw);
+        assert!(schedule.completed_input_bytes <= 2 * raw.len());
+
+        let mut max_length = PartialJsonSnapshot::default();
+        assert!(max_length.should_refresh(usize::MAX));
+        assert!(!max_length.should_refresh(usize::MAX));
     }
     use std::net::TcpListener;
     use std::path::PathBuf;
@@ -2931,6 +3012,102 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn openai_stream_coalesces_snapshots_but_preserves_interleaved_deltas_and_final_values() {
+        let raw_a = r#"{"nested":{"arr":[1,{"text":"雪 \"quoted\" \uD83D\uDE00"}]}}"#;
+        let split = raw_a.find("\\uD83D").expect("unicode escape") + 1;
+        let final_a: Value = serde_json::from_str(raw_a).expect("valid nested JSON");
+        let final_b = json!({"a": true, "items": [{"value": "done"}]});
+        let large_value = json!({"content": "x".repeat(1_100_000)});
+        let large_raw = large_value.to_string();
+        let events = vec![
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":3,"id":"call-a","function":{"name":"write","arguments":""}},
+                {"index":9,"id":"call-b","function":{"name":"edit","arguments":""}}
+            ]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":3,"function":{"arguments":&raw_a[..split]}},
+                {"index":9,"function":{"arguments":"{\"a\":tr"}}
+            ]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":3,"function":{"arguments":&raw_a[split..]}},
+                {"index":9,"function":{"arguments":"ue,\"items\":[{\"value\":\"done\"}]}"}}
+            ]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":20,"id":"call-large","function":{"name":"write","arguments":&large_raw}}
+            ]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            Value::String("[DONE]".to_string()),
+        ];
+
+        let out = collect_events(&events);
+        let deltas = out
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ToolCallDelta {
+                    content_index,
+                    delta,
+                    ..
+                } => Some((*content_index, delta.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            deltas
+                .iter()
+                .any(|(index, delta)| *index == 0 && *delta == &raw_a[..split])
+        );
+        assert!(
+            deltas
+                .iter()
+                .any(|(index, delta)| *index == 0 && *delta == &raw_a[split..])
+        );
+        assert!(
+            deltas
+                .iter()
+                .any(|(index, delta)| *index == 1 && delta.contains("items"))
+        );
+        assert!(
+            deltas
+                .iter()
+                .any(|(index, delta)| *index == 2 && delta.len() > 1_000_000)
+        );
+        for (content_index, expected) in [
+            (0, raw_a.to_string()),
+            (1, r#"{"a":true,"items":[{"value":"done"}]}"#.to_string()),
+            (2, large_raw),
+        ] {
+            let joined = deltas
+                .iter()
+                .filter(|(index, _)| *index == content_index)
+                .fold(String::new(), |mut joined, (_, delta)| {
+                    joined.push_str(delta);
+                    joined
+                });
+            assert_eq!(joined, expected, "content index {content_index}");
+        }
+
+        let done = out
+            .iter()
+            .find_map(|event| match event {
+                StreamEvent::Done { message, .. } => Some(message),
+                _ => None,
+            })
+            .expect("terminal message");
+        let calls = done
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].arguments, final_a);
+        assert_eq!(calls[1].arguments, final_b);
+        assert_eq!(calls[2].arguments, large_value);
     }
 
     #[test]

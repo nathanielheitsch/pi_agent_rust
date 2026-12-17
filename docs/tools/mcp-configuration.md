@@ -41,7 +41,7 @@ the file and entry that need attention.
 
 ## Server settings
 
-This OMP-compatible project configuration starts `./serve` in the workspace's
+This Pi project configuration starts `./serve` in the workspace's
 `services/docs` directory and allows up to two minutes per operation:
 
 ```json
@@ -56,7 +56,7 @@ This OMP-compatible project configuration starts `./serve` in the workspace's
         "MODE": "${DOCS_MODE:-local}"
       },
       "enabled": true,
-      "timeout": 120000
+      "timeout_ms": 120000
     }
   }
 }
@@ -67,14 +67,29 @@ paths, executable trust acknowledgments, process spawning, and `$CMD:` credentia
 helpers use this same directory. Changing the effective directory changes the
 trust fingerprint. Pi does not change the host process's working directory.
 
-`timeout` is an integer in milliseconds, from **1 to 3,600,000**; `timeoutMs` and
-`timeout_ms` are accepted aliases. Use only one spelling. Missing timeouts retain
-the native **30-second** default. The value applies to initialization, tool
-discovery, tool calls, and resource/prompt/completion requests. Pagination shares
-one operation budget. Session cancellation, caller deadlines, and the existing
-eight-second aggregate startup budget can end work earlier. Zero, negative,
-fractional, null, and over-limit values are rejected explicitly; OMP's zero for
-an unlimited timeout is intentionally not imported as unlimited work.
+Pi's canonical field is `timeout_ms`, an integer in milliseconds from **1 to
+3,600,000**. Missing timeouts retain the native **30-second** default. The value
+applies to initialization, tool discovery, tool calls, and resource/prompt/
+completion requests. Pagination shares one operation budget. Session
+cancellation, caller deadlines, and the existing eight-second aggregate startup
+budget can end work earlier. Zero, negative, fractional, null, and over-limit
+values are rejected explicitly. In native Pi files (`.pi/mcp.json`,
+`.agents/mcp.json`, the global file, and generic/root `mcp.json` files), bare
+`timeout` is rejected with migration guidance: change it to `timeout_ms` and
+write the intended number of milliseconds. The same applies to explicit
+`--mcp-config` paths unless the path identifies one of OMP's config locations
+below. `timeoutMs` is also rejected; timeout field aliases cannot be combined.
+
+The source-specific exception is OMP's own `.omp/mcp.json` and
+`.omp/agent/mcp.json` formats, whose documented bare `timeout` unit is
+milliseconds. This also applies when either format is selected with
+`--mcp-config`; selection uses the recognized source path, not the numeric
+value. Pi preserves that value without conversion (including `timeout: 60`
+becoming 60 ms). Other imported formats do not get that interpretation:
+unsupported/ambiguous timeout fields are rejected instead of guessed. In
+particular, use `timeout_ms` in portable/shared `mcp.json` files if Pi Rust is
+the consumer. OMP's zero for an unlimited timeout is not imported as unlimited
+work.
 
 ## Disabled servers
 

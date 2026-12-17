@@ -2427,8 +2427,14 @@ def _run_self_test_cases() -> int:
         return result, output.getvalue()
 
     def git(repo_root: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
+        command = ["git", "-C", str(repo_root)]
+        if "commit" in args and not any(
+            argument.lower() == "commit.gpgsign=false" for argument in args
+        ):
+            command.extend(["-c", "commit.gpgSign=false"])
+        command.extend(args)
         result = subprocess.run(
-            ["git", "-C", str(repo_root), *args],
+            command,
             check=False,
             capture_output=True,
             env=env,

@@ -205,6 +205,7 @@ pub(super) fn javascript_response(
         "stdout": response.console,
         "result": response.result,
         "error": response.error,
+        "allocationFailure": response.allocation_failure,
         "displays": response.displays,
     });
     response_output(&response, "js", restarted, cells_run)
@@ -263,7 +264,16 @@ fn response_output(
         details["jsonOutputs"] = Value::Array(displays.json_outputs);
     }
     if !ok {
-        details["errorKind"] = json!("exception");
+        if response
+            .get("allocationFailure")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            details["errorKind"] = json!("memoryLimit");
+            details["stateReset"] = json!(true);
+        } else {
+            details["errorKind"] = json!("exception");
+        }
     }
     Ok(ToolOutput {
         content,
@@ -463,8 +473,52 @@ mod javascript_tests {
             console: "console".into(),
             result: Some("17".into()),
             error: None,
+            allocation_failure: false,
             displays,
         }
+    }
+
+    #[test]
+    fn guest_error_text_cannot_claim_a_typed_allocation_failure() {
+        let output = response_output(
+            &json!({
+                "ok": false,
+                "stdout": "",
+                "stderr": "",
+                "error": "EVAL_MEMORY_LIMIT: guest supplied text",
+                "allocationFailure": false,
+                "displays": []
+            }),
+            "js",
+            false,
+            1,
+        )
+        .unwrap();
+        assert_eq!(output.details.unwrap()["errorKind"], "exception");
+    }
+
+    #[test]
+    fn typed_allocation_failure_maps_to_memory_limit_and_state_reset() {
+        let output = javascript_response(
+            JsCellResponse {
+                ok: false,
+                console: "bounded receipt\n".into(),
+                result: None,
+                error: Some("Allocation failed while creating object".into()),
+                allocation_failure: true,
+                displays: Vec::new(),
+            },
+            false,
+            2,
+        )
+        .unwrap();
+        let details = output.details.unwrap();
+        assert_eq!(details["errorKind"], "memoryLimit");
+        assert_eq!(details["stateReset"], true);
+        assert!(matches!(
+            &output.content[0],
+            ContentBlock::Text(content) if content.text.contains("bounded receipt")
+        ));
     }
 
     #[test]

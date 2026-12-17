@@ -368,10 +368,17 @@ fn test_review_integration_on_scratch_git_repo() {
         .args(["add", "src.rs"])
         .current_dir(repo_dir)
         .output();
-    let _ = Command::new("git")
-        .args(["commit", "-m", "init"])
+    let commit = Command::new("git")
+        .args(["-c", "commit.gpgsign=false", "commit", "-m", "init"])
         .current_dir(repo_dir)
-        .output();
+        .output()
+        .expect("run scratch repository commit");
+    assert!(
+        commit.status.success(),
+        "scratch repository commit failed with {:?}: {}",
+        commit.status.code(),
+        String::from_utf8_lossy(&commit.stderr)
+    );
 
     // Clean review on unmodified repo
     let options = ReviewOptions::default();

@@ -36,10 +36,19 @@ use tempfile::NamedTempFile;
 /// common is their audience, not their origin.
 pub const USER_DIAGNOSTIC_TARGET: &str = "pi::settings";
 
+pub(crate) const EVAL_JS_MEMORY_LIMIT_DEFAULT_MIB: u64 = 64;
+pub(crate) const EVAL_JS_MEMORY_LIMIT_MIN_MIB: u64 = 8;
+pub(crate) const EVAL_JS_MEMORY_LIMIT_MAX_MIB: u64 = 512;
+pub(crate) const EVAL_JS_MEMORY_LIMIT_DEFAULT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Main configuration structure.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Per-QuickJS-kernel allocation budget for native eval, in MiB.
+    /// Valid values are 8 through 512 MiB; invalid values use the finite default.
+    #[serde(alias = "evalMemoryLimitMb")]
+    pub eval_memory_limit_mb: Option<u64>,
     // Appearance
     pub theme: Option<String>,
     #[serde(alias = "hideThinkingBlock")]
@@ -776,6 +785,31 @@ const fn effective_profile_str(profile: crate::extensions::PolicyProfile) -> &'s
 }
 
 impl Config {
+    /// Finite QuickJS heap budget for each native JavaScript eval kernel.
+    #[must_use]
+    pub fn eval_memory_limit_bytes(&self) -> usize {
+        let mib = match self.eval_memory_limit_mb {
+            Some(value)
+                if (EVAL_JS_MEMORY_LIMIT_MIN_MIB..=EVAL_JS_MEMORY_LIMIT_MAX_MIB)
+                    .contains(&value) =>
+            {
+                value
+            }
+            Some(value) => {
+                tracing::warn!(
+                    target: USER_DIAGNOSTIC_TARGET,
+                    setting = "evalMemoryLimitMb",
+                    configured = value,
+                    fallback_mib = EVAL_JS_MEMORY_LIMIT_DEFAULT_MIB,
+                    "Eval JavaScript memory limit is outside the supported range; using the finite default"
+                );
+                EVAL_JS_MEMORY_LIMIT_DEFAULT_MIB
+            }
+            None => EVAL_JS_MEMORY_LIMIT_DEFAULT_MIB,
+        };
+        usize::try_from(mib * 1024 * 1024).unwrap_or(EVAL_JS_MEMORY_LIMIT_DEFAULT_BYTES)
+    }
+
     /// Load configuration from global and project settings.
     pub fn load() -> Result<Self> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -961,6 +995,7 @@ impl Config {
     /// Merge two configurations, with `other` taking precedence.
     pub fn merge(base: Self, other: Self) -> Self {
         Self {
+            eval_memory_limit_mb: other.eval_memory_limit_mb.or(base.eval_memory_limit_mb),
             // Appearance
             theme: other.theme.or(base.theme),
             hide_thinking_block: other.hide_thinking_block.or(base.hide_thinking_block),
@@ -5543,5 +5578,28 @@ mod tests {
                 .default_timeout_ms,
             Some(60_000u64),
         );
+    }
+
+    #[test]
+    fn eval_memory_limit_is_finite_validated_and_merged() {
+        let mib = |config: &Config| config.eval_memory_limit_bytes() / (1024 * 1024);
+        assert_eq!(mib(&Config::default()), 64);
+        for (raw, expected) in [(0, 64), (7, 64), (8, 8), (256, 256), (512, 512), (513, 64)] {
+            let config: Config = serde_json::from_value(json!({"evalMemoryLimitMb": raw}))
+                .expect("numeric eval limit parses");
+            assert_eq!(mib(&config), expected, "configured value {raw}");
+        }
+        let invalid_type = serde_json::from_str::<Config>(r#"{"evalMemoryLimitMb":"large"}"#);
+        assert!(
+            invalid_type.is_err(),
+            "non-numeric values fail config parsing"
+        );
+        let low = serde_json::from_str::<Config>(r#"{"evalMemoryLimitMb":16}"#).unwrap();
+        let high = serde_json::from_str::<Config>(r#"{"evalMemoryLimitMb":128}"#).unwrap();
+        assert_eq!(mib(&Config::merge(low.clone(), high)), 128);
+        assert_eq!(mib(&Config::merge(low, Config::default())), 16);
+        assert_eq!(mib(&Config::default()) * 4, 256);
+        let maximum: Config = serde_json::from_str(r#"{"evalMemoryLimitMb":512}"#).unwrap();
+        assert_eq!(mib(&maximum) * 4, 2048);
     }
 }

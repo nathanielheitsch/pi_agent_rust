@@ -2802,9 +2802,12 @@ struct MustPassValidationFixture {
 }
 
 fn run_evidence_binding_fixture_git(root: &Path, args: &[&str]) {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(root);
+    if args.contains(&"commit") {
+        command.args(["-c", "commit.gpgsign=false"]);
+    }
+    let output = command
         .args(args)
         .output()
         .expect("run Git for committed-evidence fixture");

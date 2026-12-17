@@ -337,7 +337,16 @@ fn swarm_progress_stdout_does_not_mutate_git_or_beads_files() -> TestResult {
     let marker_path = temp.join("tracked.txt");
     fs::write(&marker_path, "tracked fixture\n")?;
     run_git_in(&temp, &["add", path_str(&marker_path)?])?;
-    run_git_in(&temp, &["commit", "-m", "initial fixture"])?;
+    run_git_in(
+        &temp,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "initial fixture",
+        ],
+    )?;
 
     let git_dir = temp.join(".git");
     let beads_dir = temp.join(".beads");

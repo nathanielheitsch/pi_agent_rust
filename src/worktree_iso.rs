@@ -602,7 +602,11 @@ mod tests {
         git_ok(&dir, &["config", "user.name", "Iso Test"]).expect("config");
         std::fs::write(dir.join("file.txt"), "one\n").expect("write");
         git_ok(&dir, &["add", "."]).expect("add");
-        git_ok(&dir, &["commit", "-m", "init"]).expect("commit");
+        git_ok(
+            &dir,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "init"],
+        )
+        .expect("commit");
         dir
     }
 
@@ -677,7 +681,17 @@ mod tests {
         // the patch's context no longer matches.
         std::fs::write(repo.join("file.txt"), "one\nparent-version\n").expect("parent edit");
         git_ok(&repo, &["add", "."]).expect("add");
-        git_ok(&repo, &["commit", "-m", "parent diverges"]).expect("commit");
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "parent diverges",
+            ],
+        )
+        .expect("commit");
 
         let err = apply_to_parent(&handle, &patch).unwrap_err();
         assert!(

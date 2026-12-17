@@ -852,14 +852,55 @@ mod tests {
         frame.pop();
         client.write_all(&frame).expect("write incomplete frame");
         let deadline = Instant::now() + Duration::from_secs(3);
+        let mut admitted = false;
         loop {
             channel.poll();
-            assert_eq!(channel.connections.len(), 1);
-            assert!(channel.connections[0].output.is_none());
-            if channel.connections[0].input == frame {
-                break;
+
+            if admitted {
+                assert_eq!(
+                    channel.connections.len(),
+                    1,
+                    "admitted connection disappeared before incomplete-frame verification"
+                );
+            } else if !channel.connections.is_empty() {
+                assert_eq!(
+                    channel.connections.len(),
+                    1,
+                    "unexpected connection count during admission"
+                );
+                admitted = true;
             }
-            assert!(Instant::now() < deadline, "partial input did not arrive");
+
+            if admitted {
+                let connection = &channel.connections[0];
+                assert!(
+                    connection.output.is_none(),
+                    "incomplete frame produced a response after {} of {} bytes",
+                    connection.input.len(),
+                    frame.len()
+                );
+                if connection.input == frame {
+                    break;
+                }
+                assert!(
+                    frame.starts_with(&connection.input),
+                    "received input diverged from the incomplete frame: {} of {} bytes",
+                    connection.input.len(),
+                    frame.len()
+                );
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "partial-frame setup did not settle: admitted={admitted}, connections={}, \
+                 frame_bytes={}, received_bytes={}",
+                channel.connections.len(),
+                frame.len(),
+                channel
+                    .connections
+                    .first()
+                    .map_or(0, |connection| connection.input.len())
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
         drop(client);

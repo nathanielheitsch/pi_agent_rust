@@ -53,6 +53,45 @@ fn per_call_never_reads_or_replaces_retained_javascript_bindings() {
 }
 
 #[test]
+fn per_call_allocation_failure_does_not_reset_retained_session_kernel() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tool = EvalTool::new(dir.path());
+    tool.js_memory_limit = 8 * 1024 * 1024;
+    run(async {
+        assert!(
+            !js(&tool, "globalThis.sessionValue = 42", "session")
+                .await
+                .is_error
+        );
+        let failed = js(
+            &tool,
+            "console.log('bounded per-call receipt'); 'x'.repeat(40_000_000)",
+            "per_call",
+        )
+        .await;
+        assert!(
+            failed.is_error,
+            "low-budget private cell should fail allocation"
+        );
+        assert!(text(&failed).contains("bounded per-call receipt"));
+        assert!(
+            text(&failed).to_ascii_lowercase().contains("memory")
+                || text(&failed).contains("EVAL_MEMORY_LIMIT")
+        );
+        assert!(
+            tool.execution.try_lock().is_some(),
+            "OOM must release eval admission"
+        );
+        let session = js(&tool, "sessionValue", "session").await;
+        assert!(!session.is_error);
+        assert!(text(&session).trim().ends_with("42"));
+        let fresh = js(&tool, "typeof sessionValue", "per_call").await;
+        assert!(!fresh.is_error);
+        assert!(text(&fresh).contains("undefined"));
+    });
+}
+
+#[test]
 fn invalid_mode_fails_before_admission_or_reset() {
     let dir = tempfile::tempdir().unwrap();
     let tool = EvalTool::new(dir.path());

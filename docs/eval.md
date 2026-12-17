@@ -73,7 +73,34 @@ response delivery and archive finalization are not a transaction with frontend
 session changes. Eval retains its tool instance's original workspace/interpreter
 configuration: a different workspace should construct appropriately rooted tools.
 Namespaces do not isolate filesystem access, arbitrary Python threads or other
-OS effects. No bound on arbitrary guest memory is added.
+OS effects. Native JavaScript kernels have a finite QuickJS-accounted allocation
+budget configured by host settings `evalMemoryLimitMb` (or
+`eval_memory_limit_mb`). The default is 64 MiB per kernel; accepted values are
+8–512 MiB. Zero, values outside that range, and non-numeric values do not
+provide an unlimited escape hatch: invalid numeric values use the 64 MiB
+default with a settings warning, while a non-numeric setting makes settings
+parsing fail. The host passes its already loaded, merged and trust-filtered
+configuration into the registered eval tool; standalone `EvalTool::new`
+constructors use the finite 64 MiB default unless their host supplies a
+configuration explicitly. The limit is applied to every new or rebuilt
+QuickJS runtime before its Context is created.
+Allocation exceptions can be caught by JavaScript; catching one does not fail
+the cell or raise its cap, and execution can continue within the same finite
+budget. When rquickjs exposes its typed allocation error to the host, Pi returns
+`EVAL_MEMORY_LIMIT`, preserves bounded output already captured for that cell,
+and retires that JavaScript namespace so its next cell starts fresh. QuickJS can
+also surface an allocation failure as an ordinary guest exception, which is not
+reliably distinguishable from a deliberately thrown exception without parsing
+guest-controlled text. In that case Pi preserves the runtime's existing error;
+it does not promise an `EVAL_MEMORY_LIMIT` tag or force a reset unless the
+existing cleanup/deadline paths require one. Allocation handling does not clear
+Python or another retained session.
+
+This is a QuickJS-accounted heap limit, not a total RSS cap: Rust-owned payloads,
+module caches and host allocations are outside it, as is all Python memory.
+Four retained namespaces can each own one JavaScript kernel, so their configured
+limits can multiply (up to 2 GiB at the accepted maximum). Python remains
+unchanged and unbounded by this setting.
 
 Retention is in-process and per tool instance, not saved with the session log.
 It is not a cross-process kernel service, durable notebook checkpoint, managed
@@ -139,7 +166,9 @@ Each cell admits at most 32 displays, 2 MiB per serialized MIME frame, and 4 MiB
 across frames. JSON values are limited to depth 32 and 65,536 nodes. PNG envelope
 checks require header/end markers, dimensions at most 16,384 per axis and at
 most 16,777,216 pixels; neither helper nor host decompresses or certifies the
-raster. These are display limits, not bounds on arbitrary eval memory or stdout.
+raster. These are display limits, not bounds on arbitrary eval stdout or total
+process memory; the separate JavaScript QuickJS allocation budget is described
+above, and Python memory is not bounded by it.
 Limits reject the offending display explicitly; they never silently truncate.
 The Rust host independently validates the complete collection before publishing
 any of it or returning the kernel to its reusable slot.
@@ -384,7 +413,8 @@ The existing reactor retires unawaited timers and requests, and a timeout resets
 the realm. Deliberately invoking a saved function in a later cell uses that
 later cell's sink; this is not Python's originating-task ContextVar contract.
 These are final-cell captures, not live output, artifact spill, detached tasks,
-or a general memory bound on JavaScript or console output. Regression coverage
+or a total process-memory bound on JavaScript or console output. The QuickJS
+heap budget does not cap host-side console buffers. Regression coverage
 is shared in `tests/eval_display.rs`, with native sink/bootstrap tests under
 `src/eval/js_kernel/display.rs`.
 

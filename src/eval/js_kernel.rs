@@ -48,6 +48,10 @@ pub struct JsCellResponse {
     pub console: String,
     pub result: Option<String>,
     pub error: Option<String>,
+    /// Set only when rquickjs returns its typed allocation error. QuickJS may
+    /// also report guest-visible OOM exceptions that cannot be distinguished
+    /// reliably from an ordinary guest exception without parsing guest text.
+    pub allocation_failure: bool,
     /// Detached JSON snapshots, independently validated by the Tool host.
     pub displays: Vec<Value>,
 }
@@ -73,6 +77,15 @@ impl JsKernel {
     }
 
     pub fn spawn_in(cwd: &Path) -> std::io::Result<Self> {
+        Self::spawn_in_with_memory_limit(cwd, crate::config::EVAL_JS_MEMORY_LIMIT_DEFAULT_BYTES)
+    }
+
+    /// Internal constructor for the host's validated setting and small-budget
+    /// tests; user input never reaches this byte-valued path.
+    pub(super) fn spawn_in_with_memory_limit(
+        cwd: &Path,
+        memory_limit: usize,
+    ) -> std::io::Result<Self> {
         // Freeze relative workspace spelling now, not on a later worker poll.
         // Canonicalization and all actual file reads require a cell owner.
         let workspace = std::path::absolute(cwd)?;
@@ -82,7 +95,9 @@ impl JsKernel {
         let worker_stopped = Arc::clone(&stopped);
         std::thread::Builder::new()
             .name("eval-js-kernel".into())
-            .spawn(move || kernel_thread(&req_rx, &bridge_tx, worker_stopped, workspace))?;
+            .spawn(move || {
+                kernel_thread(&req_rx, &bridge_tx, worker_stopped, workspace, memory_limit);
+            })?;
         Ok(Self {
             requests: req_tx,
             bridge: bridge_rx,
@@ -170,6 +185,7 @@ fn kernel_thread(
     bridge_tx: &Sender<JsBridgeRequest>,
     stopped: Arc<AtomicBool>,
     workspace: PathBuf,
+    memory_limit: usize,
 ) {
     // A timed-out realm may still contain promise continuations. Rebuild it
     // before another cell rather than running old work under a new deadline.
@@ -180,6 +196,7 @@ fn kernel_thread(
         let Ok(runtime) = rquickjs::Runtime::new() else {
             return;
         };
+        runtime.set_memory_limit(memory_limit);
         let modules = modules::ModuleFiles::new(workspace.clone(), Arc::clone(&stopped));
         runtime.set_loader(modules.clone(), modules.clone());
         let Ok(context) = rquickjs::Context::full(&runtime) else {
@@ -253,11 +270,14 @@ fn kernel_thread(
                     "EVAL_TIMEOUT: JavaScript cell budget exhausted; {detail}"
                 ));
             }
+            let allocation_failure = response.allocation_failure && !expired;
+            response.allocation_failure = allocation_failure;
             // Cleanup uses captured built-ins only, not arbitrary guest code.
             deadline.clear();
             let cleanup_failed = context.with(|ctx| host.finish(&ctx)).is_err();
             modules.finish();
             rebuild = expired
+                || allocation_failure
                 || console_failed
                 || display_failed
                 || cleanup_failed
@@ -265,6 +285,10 @@ fn kernel_thread(
             if rebuild {
                 response.ok = false;
                 response.result = None;
+                if allocation_failure {
+                    response.error =
+                        Some("EVAL_MEMORY_LIMIT: JavaScript allocation budget exhausted".into());
+                }
                 let error = response.error.get_or_insert_with(|| {
                     "EVAL_ASYNC_INCOMPLETE: unfinished JavaScript work".into()
                 });
@@ -417,6 +441,7 @@ fn run_cell(
                         error: Some(String::from(
                             "EVAL_TIMEOUT: promise still pending at the cell budget",
                         )),
+                        allocation_failure: false,
                         displays: Vec::new(),
                     };
                 }
@@ -456,6 +481,7 @@ fn run_cell(
                 console: String::new(),
                 result: None,
                 error: Some(String::from("EVAL_PROTOCOL: promise restore failed")),
+                allocation_failure: false,
                 displays: Vec::new(),
             };
         };
@@ -467,6 +493,7 @@ fn run_cell(
                 console: String::new(),
                 result: None,
                 error: Some(String::from("EVAL_PROTOCOL: promise never settled")),
+                allocation_failure: false,
                 displays: Vec::new(),
             },
         }
@@ -485,6 +512,7 @@ fn drain_jobs(
                 console: String::new(),
                 result: None,
                 error: Some("EVAL_TIMEOUT: microtasks exceeded the cell budget".into()),
+                allocation_failure: false,
                 displays: Vec::new(),
             });
         }
@@ -516,15 +544,25 @@ fn extract_result<'js>(
 ) -> JsCellResponse {
     let mut completion: Option<rquickjs::Value<'js>> = None;
     if async_grammar && value.is_object() {
-        if let Some(wrapper) = value.as_object()
-            && wrapper.len() == 1
-            && wrapper.contains_key("value").unwrap_or(false)
-        {
-            // A wrapper whose `value` cannot be read — a guest accessor that
-            // throws, for instance — is reported as the wrapper itself rather
-            // than guessed at.
-            if let Ok(inner) = wrapper.get::<_, rquickjs::Value<'js>>("value") {
-                completion = Some(inner);
+        if let Some(wrapper) = value.as_object() {
+            let contains_value = match wrapper.contains_key("value") {
+                Ok(contains_value) => contains_value,
+                Err(error) if is_typed_allocation_error(&error) => {
+                    return error_response(ctx, &error);
+                }
+                Err(_) => false,
+            };
+            if wrapper.len() == 1 && contains_value {
+                // A wrapper whose `value` cannot be read — a guest accessor that
+                // throws, for instance — is reported as the wrapper itself rather
+                // than guessed at.
+                match wrapper.get::<_, rquickjs::Value<'js>>("value") {
+                    Ok(inner) => completion = Some(inner),
+                    Err(error) if is_typed_allocation_error(&error) => {
+                        return error_response(ctx, &error);
+                    }
+                    Err(_) => {}
+                }
             }
         }
     }
@@ -537,27 +575,46 @@ fn extract_result<'js>(
     let result = if value.is_undefined() {
         None
     } else {
-        ctx.json_stringify_replacer_space(
+        let serialized = match ctx.json_stringify_replacer_space(
             value.clone(),
             rquickjs::Value::new_undefined(ctx.clone()),
             rquickjs::Value::new_undefined(ctx.clone()),
-        )
-        .ok()
-        .flatten()
-        .and_then(|s| s.to_string().ok())
-        .or_else(|| {
-            rquickjs::Coerced::<String>::from_js(ctx, value.clone())
-                .ok()
-                .map(|coerced| coerced.0)
-        })
+        ) {
+            Ok(Some(serialized)) => match serialized.to_string() {
+                Ok(serialized) => Some(serialized),
+                Err(error) if is_typed_allocation_error(&error) => {
+                    return error_response(ctx, &error);
+                }
+                Err(_) => None,
+            },
+            Err(error) if is_typed_allocation_error(&error) => {
+                return error_response(ctx, &error);
+            }
+            Ok(None) | Err(_) => None,
+        };
+        match serialized {
+            Some(serialized) => Some(serialized),
+            None => match rquickjs::Coerced::<String>::from_js(ctx, value.clone()) {
+                Ok(coerced) => Some(coerced.0),
+                Err(error) if is_typed_allocation_error(&error) => {
+                    return error_response(ctx, &error);
+                }
+                Err(_) => None,
+            },
+        }
     };
     JsCellResponse {
         ok: true,
         console: String::new(),
         result,
         error: None,
+        allocation_failure: false,
         displays: Vec::new(),
     }
+}
+
+const fn is_typed_allocation_error(error: &rquickjs::Error) -> bool {
+    matches!(error, rquickjs::Error::Allocation)
 }
 
 fn error_response(ctx: &rquickjs::Ctx<'_>, err: &rquickjs::Error) -> JsCellResponse {
@@ -584,6 +641,7 @@ fn error_response(ctx: &rquickjs::Ctx<'_>, err: &rquickjs::Error) -> JsCellRespo
         console: String::new(),
         result: None,
         error: Some(detail),
+        allocation_failure: is_typed_allocation_error(err),
         displays: Vec::new(),
     }
 }

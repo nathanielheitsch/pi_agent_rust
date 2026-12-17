@@ -1461,11 +1461,11 @@ fn rpc_partial_tool_call_arguments_grow_during_stream() {
     let harness = TestHarness::new(test_name);
     let cwd = harness.temp_dir().to_path_buf();
 
-    let expected_progression: [serde_json::Value; 4] = [
+    let expected_cached_snapshots: [serde_json::Value; 4] = [
         json!({"path": "streamed"}),
-        json!({"path": "streamed/demo-fi"}),
+        json!({"path": "streamed"}),
         json!({"path": "streamed/demo-file.txt"}),
-        json!({"path": "streamed/demo-file.txt", "line": 30}),
+        json!({"path": "streamed/demo-file.txt"}),
     ];
 
     let serialized_events = run_async(async move {
@@ -1543,11 +1543,15 @@ fn rpc_partial_tool_call_arguments_grow_during_stream() {
         "expected one message_update per streamed fragment"
     );
 
-    for (idx, (update, expected)) in tool_call_deltas
-        .iter()
-        .zip(expected_progression.iter())
-        .enumerate()
-    {
+    let mut accumulated_raw_delta = String::new();
+    for (idx, update) in tool_call_deltas.iter().enumerate() {
+        let raw_delta = update["assistantMessageEvent"]["delta"]
+            .as_str()
+            .expect("toolcall_delta carries its exact raw fragment");
+        assert_eq!(raw_delta, FRAGMENTS[idx], "delta {idx}: raw bytes");
+        accumulated_raw_delta.push_str(raw_delta);
+
+        let expected = &expected_cached_snapshots[idx];
         for (label, args) in [
             ("message", &update["message"]["content"][0]["arguments"]),
             (
@@ -1562,8 +1566,8 @@ fn rpc_partial_tool_call_arguments_grow_during_stream() {
             );
             assert_eq!(
                 args, expected,
-                "delta {idx}: {label} arguments should be the best-effort \
-                 completion of the accumulated fragment prefix"
+                "delta {idx}: {label} arguments should match the last cached \
+                 snapshot at a geometric refresh boundary"
             );
         }
 
@@ -1589,6 +1593,11 @@ fn rpc_partial_tool_call_arguments_grow_during_stream() {
             );
         }
     }
+    assert_eq!(
+        accumulated_raw_delta,
+        FRAGMENTS.concat(),
+        "raw deltas concatenate to the complete argument document"
+    );
 
     // The terminal event still carries the fully-parsed arguments.
     let tool_call_end = events
@@ -1599,7 +1608,13 @@ fn rpc_partial_tool_call_arguments_grow_during_stream() {
         })
         .expect("toolcall_end message_update present");
     assert_eq!(
-        tool_call_end["message"]["content"][0]["arguments"], expected_progression[3],
+        tool_call_end["assistantMessageEvent"]["toolCall"]["arguments"],
+        json!({"path": "streamed/demo-file.txt", "line": 30}),
+        "toolcall_end payload carries the authoritative final arguments"
+    );
+    assert_eq!(
+        tool_call_end["message"]["content"][0]["arguments"],
+        json!({"path": "streamed/demo-file.txt", "line": 30}),
         "toolcall_end partial carries the final fully-parsed arguments"
     );
 

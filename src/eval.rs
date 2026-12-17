@@ -199,6 +199,7 @@ pub struct EvalTool {
     cwd: PathBuf,
     python_path: std::ffi::OsString,
     python_environment: python_runtime::Environment,
+    js_memory_limit: usize,
     kernel: Mutex<Option<PyKernel>>,
     js: Mutex<Option<js_kernel::JsKernel>>,
     // Registry snapshots share this resolver. The active slots above belong
@@ -221,6 +222,7 @@ impl EvalTool {
             cwd: cwd.to_path_buf(),
             python_path,
             python_environment,
+            js_memory_limit: crate::config::EVAL_JS_MEMORY_LIMIT_DEFAULT_BYTES,
             kernel: Mutex::new(None),
             js: Mutex::new(None),
             session_scope: crate::jobs::JobSessionScope::default(),
@@ -229,6 +231,16 @@ impl EvalTool {
             judge: None,
             completion_artifacts: crate::config::Config::global_dir().join("tool-output-artifacts"),
         }
+    }
+
+    /// Apply the already loaded and trust-filtered host configuration.
+    /// Standalone SDK construction keeps the finite default unless the caller
+    /// explicitly supplies its Config.
+    pub(crate) fn with_eval_config(mut self, config: Option<&crate::config::Config>) -> Self {
+        if let Some(config) = config {
+            self.js_memory_limit = config.eval_memory_limit_bytes();
+        }
+        self
     }
 
     /// Bind eval judgments and completions to a host-owned provider and options.
@@ -264,7 +276,7 @@ impl EvalTool {
             kernel
         } else {
             restarted = true;
-            js_kernel::JsKernel::spawn_in(&self.cwd)
+            js_kernel::JsKernel::spawn_in_with_memory_limit(&self.cwd, self.js_memory_limit)
                 .map_err(|err| Error::tool("eval", format!("EVAL_SPAWN: {err}")))?
         };
         let deadline = Instant::now() + timeout;

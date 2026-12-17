@@ -2892,14 +2892,37 @@ fn tui_state_slash_login_openrouter_shows_generic_api_key_guidance() {
 #[test]
 fn tui_state_slash_theme_lists_and_switches() {
     let harness = TestHarness::new("tui_state_slash_theme_lists_and_switches");
-    let mut app = build_app(&harness, Vec::new());
+    let mut app = build_app_with_session_and_config(
+        &harness,
+        Vec::new(),
+        Session::in_memory(),
+        Config {
+            theme: Some("dark".to_string()),
+            ..Config::default()
+        },
+    );
     log_initial_state(&harness, &app);
 
     type_text(&harness, &mut app, "/theme");
     let step = press_enter(&harness, &mut app);
     assert_after_contains(&harness, &step, "Available themes:");
-    assert_after_contains(&harness, &step, "* dark");
-    assert_after_contains(&harness, &step, "light");
+    let theme_listing = app
+        .conversation_messages_for_test()
+        .last()
+        .expect("theme list message");
+    assert_eq!(theme_listing.role, MessageRole::System);
+    assert!(theme_listing.content.contains("Available themes:"));
+    let listed_names: Vec<_> = theme_listing.content.lines().map(str::trim).collect();
+    assert!(
+        listed_names.contains(&"* dark"),
+        "full theme list should mark the configured active theme: {}",
+        theme_listing.content
+    );
+    assert!(
+        listed_names.contains(&"light"),
+        "full theme list should retain the built-in light theme: {}",
+        theme_listing.content
+    );
 
     type_text(&harness, &mut app, "/theme light");
     let step = press_enter(&harness, &mut app);
@@ -2914,7 +2937,19 @@ fn tui_state_slash_theme_lists_and_switches() {
 
     type_text(&harness, &mut app, "/theme");
     let step = press_enter(&harness, &mut app);
-    assert_after_contains(&harness, &step, "* light");
+    assert_after_contains(&harness, &step, "Available themes:");
+    let theme_listing = app
+        .conversation_messages_for_test()
+        .last()
+        .expect("updated theme list message");
+    assert!(
+        theme_listing
+            .content
+            .lines()
+            .any(|line| line.trim() == "* light"),
+        "full theme list should mark the switched theme: {}",
+        theme_listing.content
+    );
 }
 
 #[test]

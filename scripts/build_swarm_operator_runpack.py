@@ -16648,7 +16648,14 @@ def build_real_dirty_git_source(
     capture_autopilot_e2e_command(
         commands,
         f"{scenario_id}:git_commit_initial",
-        ["git", "commit", "-m", "init autopilot e2e fixture"],
+        [
+            "git",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "init autopilot e2e fixture",
+        ],
         cwd=workspace,
         timeout_seconds=timeout_seconds,
     )
@@ -16713,7 +16720,14 @@ def build_real_clean_git_source(
     capture_autopilot_e2e_command(
         commands,
         f"{scenario_id}:git_commit_initial",
-        ["git", "commit", "-m", "init incident replay e2e fixture"],
+        [
+            "git",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "init incident replay e2e fixture",
+        ],
         cwd=workspace,
         timeout_seconds=timeout_seconds,
     )

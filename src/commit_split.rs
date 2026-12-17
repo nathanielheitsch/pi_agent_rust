@@ -662,6 +662,7 @@ mod tests {
         git(&["init", "-q"]);
         git(&["config", "user.name", "Atomic Commit Test"]);
         git(&["config", "user.email", "atomic@example.invalid"]);
+        git(&["config", "--local", "commit.gpgsign", "false"]);
         std::fs::write(cwd.join("selected.txt"), "initial\n").unwrap();
         std::fs::write(cwd.join("other.txt"), "initial\n").unwrap();
         git(&["add", "."]);

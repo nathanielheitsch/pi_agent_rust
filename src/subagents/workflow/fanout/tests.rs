@@ -578,7 +578,11 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","stopReason":
         let fixture = Fixture::new(json!(["alpha", "beta"]));
         fixture.flag("write");
         let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
+            let mut command = std::process::Command::new("git");
+            if args.first() == Some(&"commit") {
+                command.args(["-c", "commit.gpgsign=false"]);
+            }
+            let output = command
                 .args(args)
                 .current_dir(fixture.root())
                 .output()

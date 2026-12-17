@@ -5864,7 +5864,9 @@ impl ToolRegistry {
                     tools.push(Box::new(crate::security_scan::SecurityScanTool::new(cwd)));
                 }
                 "web_search" => tools.push(Box::new(crate::web_search::WebSearchTool::new())),
-                "eval" => tools.push(Box::new(crate::eval::EvalTool::new(cwd))),
+                "eval" => tools.push(Box::new(
+                    crate::eval::EvalTool::new(cwd).with_eval_config(config),
+                )),
                 "github" => tools.push(Box::new(crate::github::GithubTool::new(
                     cwd,
                     config.and_then(|c| c.gh_path.as_deref()),
@@ -25816,6 +25818,41 @@ exec /bin/sh -c "$8"
             !registry.is_discoverable("current_time"),
             "current_time must be essential-tier (directly callable)"
         );
+    }
+
+    #[test]
+    fn eval_registry_uses_supplied_config_without_reading_project_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_settings = dir.path().join(".pi/settings.json");
+        std::fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
+        std::fs::write(&project_settings, r#"{"evalMemoryLimitMb":512}"#).unwrap();
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "evalMemoryLimitMb": 8
+        }))
+        .unwrap();
+        let registry = ToolRegistry::new(&["eval"], dir.path(), Some(&config));
+        let tool = registry.get("eval").expect("registered eval tool");
+        asupersync::test_utils::run_test(|| async {
+            let output = tool
+                .execute(
+                    "memory-config-test",
+                    serde_json::json!({
+                        "kernel":"js",
+                        "kernel_mode":"per_call",
+                        "code":"'x'.repeat(40_000_000)"
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(output.is_error, "the supplied 8 MiB host config must win");
+            assert_eq!(output.details.as_ref().unwrap()["kernelMode"], "per_call");
+            let message = get_text(&output.content).to_ascii_lowercase();
+            assert!(
+                message.contains("memory") || message.contains("allocation"),
+                "the private cell must fail because of its configured allocation cap"
+            );
+        });
     }
 }
 

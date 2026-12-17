@@ -59,6 +59,37 @@ fn imported_manager(temp: &tempfile::TempDir, config: &Value) -> McpManager {
     McpManager::new(&cwd, &global, discovery)
 }
 
+#[test]
+fn programmatic_server_timeout_requires_explicit_bounded_milliseconds() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let manager = imported_manager(&temp, &json!({"mcpServers":{}}));
+    manager.register_extension_server(
+        "explicit",
+        &json!({"url":"https://explicit.invalid/mcp", "timeout_ms":60_000}),
+    );
+    assert_eq!(
+        manager
+            .entry("explicit")
+            .expect("explicit programmatic server")
+            .config
+            .timeout_ms,
+        Some(60_000)
+    );
+
+    manager.register_extension_server(
+        "ambiguous",
+        &json!({"url":"https://ambiguous.invalid/mcp", "timeout":60}),
+    );
+    // ubs:ignore[rust.panic.assert-macros] -- Ambiguous timeout units must be rejected during registry admission.
+    assert!(manager.entry("ambiguous").is_err());
+    manager.register_extension_server(
+        "unbounded",
+        &json!({"url":"https://unbounded.invalid/mcp", "timeout_ms":0}),
+    );
+    // ubs:ignore[rust.panic.assert-macros] -- A zero timeout is unbounded and must not be admitted.
+    assert!(manager.entry("unbounded").is_err());
+}
+
 #[cfg(unix)]
 #[test]
 fn imported_cwd_and_timeout_reach_trust_setup_tools_and_context() {
@@ -74,7 +105,7 @@ fn imported_cwd_and_timeout_reach_trust_setup_tools_and_context() {
     let manager = imported_manager(
         &temp,
         &json!({"mcpServers":{"fixture":{
-            "command":"./serve", "cwd":"server", "timeout":120000
+            "command":"./serve", "cwd":"server", "timeout_ms":120_000
         }}}),
     );
     let entry = manager.entry("fixture").expect("imported server");

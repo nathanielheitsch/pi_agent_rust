@@ -71,7 +71,10 @@ fn init_repo(harness: &TestHarness, tag: &str) -> PathBuf {
     git(&dir, &["config", "user.name", "Iso Test"]);
     std::fs::write(dir.join("shared.txt"), "base\n").expect("write");
     git(&dir, &["add", "."]);
-    git(&dir, &["commit", "-m", "init"]);
+    git(
+        &dir,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "init"],
+    );
     dir
 }
 

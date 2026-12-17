@@ -90,6 +90,33 @@ fn actual_registry_binding_isolates_and_restores_lexical_javascript_state() {
 }
 
 #[test]
+fn retained_session_kernels_share_host_cap_without_resetting_sibling_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tool, scope) = scoped(dir.path());
+    tool.js_memory_limit = 8 * 1024 * 1024;
+    run(async {
+        select(&scope, "session-a");
+        cell(&tool, "js", "globalThis.sessionMarker = 41").await;
+        select(&scope, "session-b");
+        let failure = tool
+            .execute(
+                "bounded-cell",
+                json!({"kernel":"js","code":"'x'.repeat(40_000_000)"}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(failure.is_error, "session B must receive the finite cap");
+        select(&scope, "session-a");
+        assert_eq!(
+            text(&cell(&tool, "js", "sessionMarker").await).trim_end(),
+            "41",
+            "a memory failure in B must not reset A's retained realm"
+        );
+    });
+}
+
+#[test]
 fn python_namespaces_and_both_languages_survive_switch_back_independently() {
     if !python_available() {
         return;

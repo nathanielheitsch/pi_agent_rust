@@ -4816,14 +4816,14 @@ impl Agent {
         // Track whether we've already emitted `MessageStart` for this streaming response.
         // Avoids cloning the full message on every event just to re-emit a redundant start.
         let mut sent_start = false;
-        // #126: raw accumulated tool-call argument fragments, keyed by content
-        // index, for THIS streaming response. Providers keep their own partial's
-        // `arguments` growing (#124), but the partial that RPC/ACP clients
-        // actually receive is rebuilt here from `StreamEvent`s — so the
-        // accumulation and best-effort JSON completion must happen here too,
-        // uniformly for every provider.
-        let mut tool_call_raw_args: std::collections::HashMap<usize, String> =
-            std::collections::HashMap::new();
+        // Accumulated raw prefixes are needed to complete best-effort parsed
+        // argument snapshots for the Agent-owned message sent to RPC/ACP.
+        // Providers keep their own authoritative argument buffers; this is the
+        // only additional raw copy needed to build the Agent's message.
+        let mut tool_call_raw_args: std::collections::HashMap<
+            usize,
+            (String, crate::providers::openai::PartialJsonSnapshot),
+        > = std::collections::HashMap::new();
         // #148: count distinct streamed calls, including any unfinished call
         // later omitted from the terminal snapshot. Repeated updates at one
         // content index still describe one call.
@@ -5364,22 +5364,21 @@ impl Agent {
                                     thought_signature: None,
                                 }));
                             }
-                            // #126: grow this partial's `arguments` as deltas
-                            // arrive so snapshot-based clients (RPC/ACP IDE
-                            // frontends) render a large tool call streaming in,
-                            // like text, instead of pause-then-pop-in. The #124
-                            // provider-side update mutates the provider's OWN
-                            // partial, which is not the one emitted to clients —
-                            // this one is, so the accumulated prefix must be
-                            // completed here. On an un-completable fragment,
-                            // `complete_partial_json` returns `None` and we keep
-                            // the last good value (never wrong data). The
-                            // terminal `ToolCallEnd` still sets the fully-parsed
-                            // arguments.
-                            let raw = tool_call_raw_args.entry(content_index).or_default();
+                            // Refresh parsed display snapshots at geometric byte
+                            // thresholds. Every delta remains lossless, but a
+                            // parsed snapshot can lag by nearly half the prefix
+                            // near a threshold. Invalid prefixes preserve the
+                            // last good snapshot; ToolCallEnd replaces it with
+                            // the authoritative final arguments.
+                            let (raw, snapshot) =
+                                tool_call_raw_args.entry(content_index).or_insert_with(|| {
+                                    (
+                                        String::new(),
+                                        crate::providers::openai::PartialJsonSnapshot::default(),
+                                    )
+                                });
                             raw.push_str(&delta);
-                            if let Some(partial_args) =
-                                crate::providers::openai::complete_partial_json(raw)
+                            if let Some(partial_args) = snapshot.complete_if_due(raw)
                                 && let Some(ContentBlock::ToolCall(tc)) =
                                     msg.content.get_mut(content_index)
                             {
@@ -5408,6 +5407,9 @@ impl Agent {
                     tool_call,
                     ..
                 } => {
+                    // The terminal tool call is authoritative; release the
+                    // duplicate raw display prefix as soon as it is applied.
+                    tool_call_raw_args.remove(&content_index);
                     streamed_tool_call_indices.insert(content_index);
                     self.seed_partial_message_if_missing(&mut added_partial);
                     if let Some(Message::Assistant(msg_arc)) = self
@@ -9228,6 +9230,104 @@ mod extensions_integration_tests {
     #[derive(Debug)]
     struct NoopProvider;
 
+    #[derive(Debug)]
+    struct ArgumentStreamProvider {
+        events: Vec<StreamEvent>,
+        keep_open: bool,
+        finish_after_first: bool,
+        stream_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    #[allow(clippy::unnecessary_literal_bound)]
+    impl Provider for ArgumentStreamProvider {
+        fn name(&self) -> &str {
+            "argument-stream-test-provider"
+        }
+
+        fn api(&self) -> &str {
+            "test-api"
+        }
+
+        fn model_id(&self) -> &str {
+            "test-model"
+        }
+
+        async fn stream(
+            &self,
+            _context: &Context<'_>,
+            _options: &StreamOptions,
+        ) -> crate::error::Result<
+            Pin<Box<dyn Stream<Item = crate::error::Result<StreamEvent>> + Send>>,
+        > {
+            if self.finish_after_first && self.stream_calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                let message = AssistantMessage {
+                    content: vec![ContentBlock::Text(TextContent::new("done"))],
+                    stop_reason: StopReason::Stop,
+                    ..AssistantMessage::default()
+                };
+                return Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(StreamEvent::Start {
+                        partial: AssistantMessage::default(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: StopReason::Stop,
+                        message,
+                    }),
+                ])));
+            }
+            let events = futures::stream::iter(
+                self.events
+                    .clone()
+                    .into_iter()
+                    .map(Ok::<_, crate::error::Error>),
+            );
+            if self.keep_open {
+                use futures::StreamExt as _;
+                Ok(Box::pin(events.chain(futures::stream::pending::<
+                    crate::error::Result<StreamEvent>,
+                >())))
+            } else {
+                Ok(Box::pin(events))
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct StreamCaptureTool;
+
+    #[async_trait]
+    impl Tool for StreamCaptureTool {
+        fn name(&self) -> &'static str {
+            "stream_capture"
+        }
+
+        fn label(&self) -> &'static str {
+            "stream capture test tool"
+        }
+
+        fn description(&self) -> &'static str {
+            "Captures streamed arguments without accessing the filesystem"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            json!({ "type": "object" })
+        }
+
+        async fn execute(
+            &self,
+            _tool_call_id: &str,
+            _input: serde_json::Value,
+            _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        ) -> Result<ToolOutput> {
+            Ok(ToolOutput {
+                content: vec![ContentBlock::Text(TextContent::new("captured"))],
+                details: None,
+                is_error: false,
+            })
+        }
+    }
+
     #[async_trait]
     #[allow(clippy::unnecessary_literal_bound)]
     impl Provider for NoopProvider {
@@ -9252,6 +9352,428 @@ mod extensions_integration_tests {
         > {
             Ok(Box::pin(futures::stream::empty()))
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn agent_stream_preserves_tool_deltas_coalesces_snapshots_and_keeps_terminal_authority() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let raw_a = r#"{"nested":{"arr":[1,{"text":"雪 \"quoted\" \uD83D\uDE00"}]}}"#;
+            let split = raw_a.find("\\uD83D").expect("unicode escape") + 1;
+            let value_a: serde_json::Value = serde_json::from_str(raw_a).expect("JSON");
+            let raw_b = r#"{"a":tr"#;
+            let raw_b_end = r#"ue,"nested":[{"n":3}]}"#;
+            let value_b: serde_json::Value =
+                serde_json::from_str(&format!("{raw_b}{raw_b_end}")).expect("JSON");
+            let large_value = json!({"content": "x".repeat(1_100_000)});
+            let large_raw = large_value.to_string();
+            let expected_large_raw = large_raw.clone();
+            let large_len = large_raw.len();
+            let final_calls = [
+                ToolCall {
+                    id: "call-a".to_string(),
+                    name: "stream_capture".to_string(),
+                    arguments: value_a.clone(),
+                    thought_signature: None,
+                },
+                ToolCall {
+                    id: "call-b".to_string(),
+                    name: "stream_capture".to_string(),
+                    arguments: value_b.clone(),
+                    thought_signature: None,
+                },
+                ToolCall {
+                    id: "call-large".to_string(),
+                    name: "stream_capture".to_string(),
+                    arguments: large_value.clone(),
+                    thought_signature: None,
+                },
+            ];
+            let terminal = AssistantMessage {
+                content: final_calls
+                    .iter()
+                    .cloned()
+                    .map(ContentBlock::ToolCall)
+                    .collect(),
+                stop_reason: StopReason::Stop,
+                ..AssistantMessage::default()
+            };
+            let events = vec![
+                StreamEvent::Start {
+                    partial: AssistantMessage::default(),
+                },
+                StreamEvent::ToolCallStart {
+                    content_index: 0,
+                    id: "call-a".to_string(),
+                    name: "stream_capture".to_string(),
+                },
+                StreamEvent::ToolCallStart {
+                    content_index: 1,
+                    id: "call-b".to_string(),
+                    name: "stream_capture".to_string(),
+                },
+                StreamEvent::ToolCallStart {
+                    content_index: 2,
+                    id: "call-large".to_string(),
+                    name: "stream_capture".to_string(),
+                },
+                StreamEvent::ToolCallDelta {
+                    content_index: 0,
+                    delta: "{".to_string(),
+                },
+                StreamEvent::ToolCallDelta {
+                    content_index: 1,
+                    delta: raw_b.to_string(),
+                },
+                StreamEvent::ToolCallDelta {
+                    content_index: 0,
+                    delta: raw_a[1..split].to_string(),
+                },
+                StreamEvent::ToolCallDelta {
+                    content_index: 1,
+                    delta: raw_b_end.to_string(),
+                },
+                StreamEvent::ToolCallDelta {
+                    content_index: 0,
+                    delta: raw_a[split..].to_string(),
+                },
+                StreamEvent::ToolCallDelta {
+                    content_index: 2,
+                    delta: large_raw,
+                },
+                StreamEvent::ToolCallEnd {
+                    content_index: 0,
+                    tool_call: final_calls[0].clone(),
+                },
+                StreamEvent::ToolCallEnd {
+                    content_index: 1,
+                    tool_call: final_calls[1].clone(),
+                },
+                StreamEvent::ToolCallEnd {
+                    content_index: 2,
+                    tool_call: final_calls[2].clone(),
+                },
+                StreamEvent::Done {
+                    reason: StopReason::Stop,
+                    message: terminal,
+                },
+            ];
+            let provider = Arc::new(ArgumentStreamProvider {
+                events,
+                keep_open: false,
+                finish_after_first: true,
+                stream_calls: AtomicUsize::new(0),
+            });
+            let agent = Agent::new(
+                provider,
+                ToolRegistry::from_tools(vec![Box::new(StreamCaptureTool)]),
+                AgentConfig::default(),
+            );
+            let mut session = AgentSession::new(
+                agent,
+                Arc::new(Mutex::new(Session::in_memory())),
+                false,
+                ResolvedCompactionSettings::default(),
+            );
+            let deltas = Arc::new(StdMutex::new(
+                std::collections::HashMap::<usize, String>::new(),
+            ));
+            let first_snapshot = Arc::new(StdMutex::new(None));
+            let terminal_snapshots = Arc::new(StdMutex::new(std::collections::HashMap::new()));
+            let malformed_prefix_snapshots = Arc::new(StdMutex::new(Vec::new()));
+            let serialized_delta = Arc::new(StdMutex::new(None));
+            let serialized_end = Arc::new(StdMutex::new(None));
+            let deltas_sink = Arc::clone(&deltas);
+            let first_sink = Arc::clone(&first_snapshot);
+            let terminal_sink = Arc::clone(&terminal_snapshots);
+            let malformed_sink = Arc::clone(&malformed_prefix_snapshots);
+            let delta_wire_sink = Arc::clone(&serialized_delta);
+            let end_wire_sink = Arc::clone(&serialized_end);
+            let result = session
+                .run_text("exercise streamed arguments".to_string(), move |event| {
+                    if let AgentEvent::MessageUpdate {
+                        assistant_message_event,
+                        ..
+                    } = &event
+                    {
+                        if matches!(
+                            assistant_message_event,
+                            AssistantMessageEvent::ToolCallDelta {
+                                content_index: 0,
+                                ..
+                            }
+                        ) {
+                            *delta_wire_sink.lock().unwrap() = // ubs:ignore[rust.async.lock-unwrap] -- This synchronous test callback records serialized events; poison would invalidate the asserted capture.
+                                Some(serde_json::to_value(assistant_message_event).unwrap());
+                        }
+                        if matches!(
+                            assistant_message_event,
+                            AssistantMessageEvent::ToolCallEnd {
+                                content_index: 0,
+                                ..
+                            }
+                        ) {
+                            *end_wire_sink.lock().unwrap() = // ubs:ignore[rust.async.lock-unwrap] -- A poisoned terminal-event capture would make the test evidence incomplete.
+                                Some(serde_json::to_value(assistant_message_event).unwrap());
+                        }
+                    }
+                    if let AgentEvent::MessageUpdate {
+                        assistant_message_event,
+                        ..
+                    } = event
+                    {
+                        match assistant_message_event {
+                            AssistantMessageEvent::ToolCallDelta {
+                                content_index,
+                                delta,
+                                partial,
+                            } => {
+                                deltas_sink // ubs:ignore[rust.async.lock-unwrap] -- Preserve the exact callback deltas; poisoning invalidates the streaming assertion.
+                                    .lock()
+                                    .unwrap()
+                                    .entry(content_index)
+                                    .or_default()
+                                    .push_str(&delta);
+                                if content_index == 1 {
+                                    if let Some(ContentBlock::ToolCall(call)) =
+                                        partial.content.get(content_index)
+                                    {
+                                        malformed_sink.lock().unwrap().push(call.arguments.clone()); // ubs:ignore[rust.async.lock-unwrap] -- Poisoning would invalidate the malformed-prefix snapshot evidence.
+                                    }
+                                }
+                                if content_index == 0 {
+                                    let mut first = first_sink.lock().unwrap(); // ubs:ignore[rust.async.lock-unwrap] -- This synchronous callback stores the first partial snapshot for the test's initial-state assertion.
+                                    if first.is_none() {
+                                        first.clone_from(&partial.content.first().and_then(
+                                            |block| match block {
+                                                ContentBlock::ToolCall(call) => {
+                                                    Some(call.arguments.clone())
+                                                }
+                                                _ => None,
+                                            },
+                                        ));
+                                    }
+                                }
+                            }
+                            AssistantMessageEvent::ToolCallEnd {
+                                content_index,
+                                tool_call,
+                                ..
+                            } => {
+                                terminal_sink // ubs:ignore[rust.async.lock-unwrap] -- The terminal callback snapshot is test evidence; poisoning must fail the test.
+                                    .lock()
+                                    .unwrap()
+                                    .insert(content_index, tool_call.arguments);
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .expect("agent turn");
+
+            assert_eq!(result.stop_reason, StopReason::Stop);
+            let expected_b = format!("{raw_b}{raw_b_end}");
+            let captured_deltas = deltas.lock().unwrap(); // ubs:ignore[rust.async.lock-unwrap] -- Read the captured raw deltas only after the callback completes; poisoning invalidates these exact-byte assertions.
+            assert_eq!(captured_deltas.get(&0).map(String::as_str), Some(raw_a));
+            assert_eq!(
+                captured_deltas.get(&1).map(String::as_str),
+                Some(expected_b.as_str())
+            );
+            assert_eq!(
+                captured_deltas.get(&2).map(String::as_str),
+                Some(expected_large_raw.as_str())
+            );
+            assert_eq!(captured_deltas.get(&2).unwrap().len(), large_len);
+            let expected_first_snapshot = json!({});
+            assert_eq!(
+                first_snapshot.lock().unwrap().as_ref(), // ubs:ignore[rust.async.lock-unwrap] -- The first cached snapshot is test evidence and must not be silently recovered after poisoning.
+                Some(&expected_first_snapshot)
+            );
+            let expected_malformed_snapshots = vec![serde_json::Value::Null, value_b.clone()];
+            assert_eq!(
+                malformed_prefix_snapshots.lock().unwrap().as_slice(), // ubs:ignore[rust.async.lock-unwrap] -- Poisoning makes the captured malformed-prefix sequence untrustworthy.
+                expected_malformed_snapshots.as_slice()
+            );
+            {
+                let snapshots = terminal_snapshots.lock().unwrap(); // ubs:ignore[rust.async.lock-unwrap] -- Terminal argument snapshots are the authoritative test capture; poison must fail.
+                assert_eq!(snapshots.get(&0), Some(&value_a));
+                assert_eq!(snapshots.get(&1), Some(&value_b));
+                assert_eq!(snapshots.get(&2), Some(&large_value));
+            }
+            {
+                let delta_wire_guard = serialized_delta.lock().unwrap(); // ubs:ignore[rust.async.lock-unwrap] -- Serialized delta evidence must remain complete for the wire-format assertions.
+                let delta_wire = delta_wire_guard.as_ref().expect("serialized delta event");
+                assert_eq!(delta_wire["type"], "toolcall_delta");
+                assert_eq!(delta_wire["contentIndex"], 0);
+                assert!(delta_wire.get("delta").is_some());
+                drop(delta_wire_guard);
+            }
+            {
+                let end_wire_guard = serialized_end.lock().unwrap(); // ubs:ignore[rust.async.lock-unwrap] -- Serialized terminal evidence must remain complete for the authority assertions.
+                let end_wire = end_wire_guard.as_ref().expect("serialized terminal event");
+                assert_eq!(end_wire["type"], "toolcall_end");
+                assert_eq!(end_wire["contentIndex"], 0);
+                assert_eq!(end_wire["toolCall"]["arguments"], value_a);
+                drop(end_wire_guard);
+            }
+        });
+    }
+
+    #[test]
+    fn agent_stream_abort_after_argument_delta_keeps_partial_without_fabricating_end() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let provider = Arc::new(ArgumentStreamProvider {
+                events: vec![
+                    StreamEvent::Start {
+                        partial: AssistantMessage::default(),
+                    },
+                    StreamEvent::ToolCallStart {
+                        content_index: 0,
+                        id: "call-abort".to_string(),
+                        name: "write".to_string(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        content_index: 0,
+                        delta: r#"{"path":"partial""#.to_string(),
+                    },
+                ],
+                keep_open: true,
+                finish_after_first: false,
+                stream_calls: AtomicUsize::new(0),
+            });
+            let agent = Agent::new(
+                provider,
+                ToolRegistry::new(&[], Path::new("."), None),
+                AgentConfig::default(),
+            );
+            let mut session = AgentSession::new(
+                agent,
+                Arc::new(Mutex::new(Session::in_memory())),
+                false,
+                ResolvedCompactionSettings::default(),
+            );
+            let (abort_handle, abort_signal) = AbortHandle::new();
+            let delta_seen = Arc::new(AtomicBool::new(false));
+            let end_seen = Arc::new(AtomicBool::new(false));
+            let delta_seen_by_handler = Arc::clone(&delta_seen);
+            let end_seen_by_handler = Arc::clone(&end_seen);
+            let result = session
+                .run_text_with_abort(
+                    "cancel streamed arguments".to_string(),
+                    Some(abort_signal),
+                    move |event| {
+                        if matches!(
+                            &event,
+                            AgentEvent::MessageUpdate {
+                                assistant_message_event: AssistantMessageEvent::ToolCallDelta {
+                                    content_index: 0,
+                                    ..
+                                },
+                                ..
+                            }
+                        ) {
+                            delta_seen_by_handler.store(true, Ordering::SeqCst);
+                            abort_handle.abort();
+                        }
+                        if matches!(
+                            &event,
+                            AgentEvent::MessageUpdate {
+                                assistant_message_event: AssistantMessageEvent::ToolCallEnd { .. },
+                                ..
+                            }
+                        ) {
+                            end_seen_by_handler.store(true, Ordering::SeqCst);
+                        }
+                    },
+                )
+                .await
+                .expect("aborted stream result");
+            assert!(delta_seen.load(Ordering::SeqCst));
+            assert_eq!(result.stop_reason, StopReason::Aborted);
+            assert!(result.content.iter().any(|block| matches!(
+                block,
+                ContentBlock::ToolCall(call)
+                    if call.id == "call-abort" && call.arguments == json!({"path": "partial"})
+            )));
+            assert!(!end_seen.load(Ordering::SeqCst));
+        });
+    }
+
+    #[test]
+    fn dropping_agent_stream_after_argument_delta_stops_before_tool_call_end() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let provider = Arc::new(ArgumentStreamProvider {
+                events: vec![
+                    StreamEvent::Start {
+                        partial: AssistantMessage::default(),
+                    },
+                    StreamEvent::ToolCallStart {
+                        content_index: 0,
+                        id: "call-drop".to_string(),
+                        name: "write".to_string(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        content_index: 0,
+                        delta: r#"{"path":"kept""#.to_string(),
+                    },
+                ],
+                keep_open: true,
+                finish_after_first: false,
+                stream_calls: AtomicUsize::new(0),
+            });
+            let agent = Agent::new(
+                provider,
+                ToolRegistry::new(&[], Path::new("."), None),
+                AgentConfig::default(),
+            );
+            let mut session = AgentSession::new(
+                agent,
+                Arc::new(Mutex::new(Session::in_memory())),
+                false,
+                ResolvedCompactionSettings::default(),
+            );
+            let delta_seen = Arc::new(AtomicBool::new(false));
+            let delta_seen_by_handler = Arc::clone(&delta_seen);
+            let mut turn = Box::pin(session.run_text(
+                "drop streamed arguments".to_string(),
+                move |event| {
+                    if matches!(
+                        &event,
+                        AgentEvent::MessageUpdate {
+                            assistant_message_event: AssistantMessageEvent::ToolCallDelta {
+                                content_index: 0,
+                                ..
+                            },
+                            ..
+                        }
+                    ) {
+                        delta_seen_by_handler.store(true, Ordering::SeqCst);
+                    }
+                },
+            ));
+            std::future::poll_fn(|cx| {
+                use std::future::Future as _;
+                use std::task::Poll;
+                match turn.as_mut().poll(cx) {
+                    Poll::Pending if delta_seen.load(Ordering::SeqCst) => Poll::Ready(()),
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(_) => panic!("open provider stream ended before drop point"),
+                }
+            })
+            .await;
+            drop(turn);
+            assert!(delta_seen.load(Ordering::SeqCst));
+        });
     }
 
     #[derive(Debug)]

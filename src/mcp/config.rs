@@ -34,6 +34,26 @@ const MAX_MCP_CONFIG_BYTES: usize = 1024 * 1024;
 /// Keep every MCP operation bounded, including imported OMP configurations.
 pub(super) const MAX_MCP_TIMEOUT_MS: u64 = 3_600_000;
 
+/// Source contract for the one timeout parser shared by discovery and
+/// programmatic server registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TimeoutFormat {
+    /// Pi and programmatic definitions use the explicit `timeout_ms` field.
+    Native,
+    /// OMP's own `.omp/mcp.json` defines bare `timeout` in milliseconds.
+    Omp,
+}
+
+fn timeout_format_for_path(path: &Path) -> TimeoutFormat {
+    if path.ends_with(Path::new(".omp/mcp.json"))
+        || path.ends_with(Path::new(".omp/agent/mcp.json"))
+    {
+        TimeoutFormat::Omp
+    } else {
+        TimeoutFormat::Native
+    }
+}
+
 /// `HttpTransport` always installs Content-Type + Accept and may add an MCP
 /// session and protocol-version headers after initialize. Leave room for all
 /// four transport-owned headers inside the HTTP
@@ -403,7 +423,7 @@ impl ConfiguredServer {
 pub(super) fn validate_transport_shape(
     config: &ConfiguredServer,
 ) -> std::result::Result<(), String> {
-    validate_timeout(config.timeout_ms)?;
+    validate_timeout("timeout_ms", config.timeout_ms)?;
     if let Some(cwd) = &config.cwd
         && (cwd.as_os_str().is_empty() || cwd.to_string_lossy().chars().any(is_terminal_control))
     {
@@ -712,34 +732,36 @@ struct RawServer {
     disabled: Option<bool>,
     #[serde(default)]
     cwd: Option<String>,
-    #[serde(default, rename = "timeout", alias = "timeoutMs", alias = "timeout_ms")]
+    // The source-aware parser below owns validation and unit normalization.
+    #[serde(skip)]
     timeout_ms: Option<u64>,
 }
 
 /// Parse one server entry; `Err` carries the skip reason.
-fn parse_server(name: &str, raw: &Value) -> std::result::Result<RawServer, String> {
-    for key in [
-        "enabled",
-        "disabled",
-        "cwd",
-        "timeout",
-        "timeoutMs",
-        "timeout_ms",
-    ] {
+fn parse_server(
+    name: &str,
+    raw: &Value,
+    format: TimeoutFormat,
+) -> std::result::Result<RawServer, String> {
+    for key in ["enabled", "disabled", "cwd"] {
         if raw.get(key).is_some_and(Value::is_null) {
             return Err(format!("entry {name:?}: field {key:?} must not be null"));
         }
     }
-    let server: RawServer =
+    let mut server: RawServer =
         serde_json::from_value(raw.clone()).map_err(|err| format!("entry {name:?}: {err}"))?;
-    validate_timeout(server.timeout_ms)?;
+    server.timeout_ms =
+        configured_timeout(raw, format).map_err(|reason| format!("entry {name:?}: {reason}"))?;
     Ok(server)
 }
 
-pub(super) fn validate_timeout(timeout_ms: Option<u64>) -> std::result::Result<(), String> {
+pub(super) fn validate_timeout(
+    field: &str,
+    timeout_ms: Option<u64>,
+) -> std::result::Result<(), String> {
     if timeout_ms.is_some_and(|value| !(1..=MAX_MCP_TIMEOUT_MS).contains(&value)) {
         return Err(format!(
-            "timeout must be an integer from 1 to {MAX_MCP_TIMEOUT_MS} milliseconds; zero/unbounded timeouts are not supported"
+            "field `{field}` must be an integer from 1 to {MAX_MCP_TIMEOUT_MS} milliseconds; zero/unbounded timeouts are not supported"
         ));
     }
     Ok(())
@@ -758,22 +780,44 @@ pub(super) fn configured_enabled(value: &Value) -> Result<bool, String> {
     Ok(flag("enabled")? != Some(false) && flag("disabled")? != Some(true))
 }
 
-pub(super) fn configured_timeout(value: &Value) -> Result<Option<u64>, String> {
-    let mut timeout = None;
-    for key in ["timeout", "timeoutMs", "timeout_ms"] {
-        if let Some(value) = value.get(key) {
-            if timeout.is_some() {
-                return Err("timeout aliases must not be combined".to_string());
-            }
-            timeout = Some(
-                value
-                    .as_u64()
-                    .ok_or_else(|| "timeout must be an integer in milliseconds".to_string())?,
-            );
-        }
+pub(super) fn configured_timeout(
+    value: &Value,
+    format: TimeoutFormat,
+) -> Result<Option<u64>, String> {
+    let timeout_ms = value.get("timeout_ms");
+    let bare_timeout = value.get("timeout");
+    if value.get("timeoutMs").is_some() {
+        return Err(
+            "field `timeoutMs` is ambiguous; use `timeout_ms` for milliseconds".to_string(),
+        );
     }
-    validate_timeout(timeout)?;
-    Ok(timeout)
+    if timeout_ms.is_some() && bare_timeout.is_some() {
+        return Err(
+            "fields `timeout` and `timeout_ms` conflict; keep only `timeout_ms` (milliseconds)"
+                .to_string(),
+        );
+    }
+    let Some(raw) = timeout_ms.or(bare_timeout) else {
+        return Ok(None);
+    };
+    if bare_timeout.is_some() && format != TimeoutFormat::Omp {
+        return Err(
+            "field `timeout` has source-dependent units; use `timeout_ms` in Pi configuration (milliseconds)"
+                .to_string(),
+        );
+    }
+    let field = if timeout_ms.is_some() {
+        "timeout_ms"
+    } else {
+        "timeout"
+    };
+    let timeout = raw.as_u64().ok_or_else(|| {
+        format!(
+            "field `{field}` must be an unsigned integer number of milliseconds (no fractions, negatives, or null)"
+        )
+    })?;
+    validate_timeout(field, Some(timeout))?;
+    Ok(Some(timeout))
 }
 
 /// Expand OMP `${VAR}` / `${VAR:-default}` and VS Code `${env:VAR}`.
@@ -1033,7 +1077,9 @@ fn load_file(
         if !claimed_names.insert(name.clone()) {
             continue;
         }
-        match parse_server(&name, &raw) {
+        // OMP-owned config paths define bare `timeout` as milliseconds. Other
+        // source paths either have different units or no such field.
+        match parse_server(&name, &raw, timeout_format_for_path(path)) {
             Ok(server) => out.push((name, server, provenance, path.to_path_buf())),
             Err(reason) => {
                 // A disabled entry still owns its name when another field is
@@ -2422,11 +2468,15 @@ mod tests {
             serde_json::json!({"enabled":"false"}),
             serde_json::json!({"enabled":null}),
             serde_json::json!({"disabled":"true"}),
-            serde_json::json!({"timeout":0}),
-            serde_json::json!({"timeout":-1}),
-            serde_json::json!({"timeout":1.5}),
-            serde_json::json!({"timeout":3_600_001}),
-            serde_json::json!({"timeout":1000,"timeout_ms":1000}),
+            serde_json::json!({"timeout_ms":0}),
+            serde_json::json!({"timeout_ms":-1}),
+            serde_json::json!({"timeout_ms":1.5}),
+            serde_json::json!({"timeout_ms":3_600_001}),
+            serde_json::json!({"timeout_ms":1000,"timeout":1000}),
+            serde_json::json!({"timeout_ms":null}),
+            serde_json::json!({"timeout_ms":u64::MAX}),
+            serde_json::json!({"timeout_ms":1e100}),
+            serde_json::json!({"timeoutMs":1000}),
             serde_json::json!({"cwd":null}),
         ] {
             write(
@@ -2441,6 +2491,164 @@ mod tests {
             assert!(discovery.servers.is_empty(), "{invalid}");
             assert_eq!(discovery.warnings.len(), 1, "{invalid}");
         }
+    }
+
+    #[test]
+    fn native_and_omp_discovery_apply_their_documented_timeout_units() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let global = temp.path().join("global");
+        let native = temp.path().join(".pi/mcp.json");
+        write(
+            &native,
+            r#"{"mcpServers":{"copied":{"command":"server","timeout":60}}}"#,
+        );
+        let rejected = discover(temp.path(), &global, &[], true);
+        assert!(rejected.servers.is_empty());
+        assert_eq!(rejected.warnings.len(), 1);
+        assert!(
+            rejected.warnings[0]
+                .reason
+                .contains("source-dependent units")
+        );
+        assert!(rejected.warnings[0].reason.contains("timeout_ms"));
+
+        write(
+            &native,
+            r#"{"mcpServers":{"native":{"command":"server","timeout_ms":60000}}}"#,
+        );
+        let native = discover(temp.path(), &global, &[], true);
+        assert_eq!(native.servers[0].timeout_ms, Some(60_000));
+        assert!(native.warnings.is_empty());
+
+        write(
+            &temp.path().join(".omp/mcp.json"),
+            r#"{"mcpServers":{"omp":{"command":"server","timeout":60}}}"#,
+        );
+        let omp = discover(temp.path(), &global, &[], true);
+        assert_eq!(omp.servers.len(), 2);
+        assert_eq!(
+            omp.servers
+                .iter()
+                .find(|server| server.name == "native")
+                .expect("native definition remains")
+                .timeout_ms,
+            Some(60_000)
+        );
+        assert_eq!(
+            omp.servers
+                .iter()
+                .find(|server| server.name == "omp")
+                .expect("OMP definition")
+                .timeout_ms,
+            Some(60)
+        );
+        assert!(omp.warnings.is_empty());
+    }
+
+    #[test]
+    fn explicit_config_paths_determine_timeout_units() {
+        let cli_temp = tempfile::tempdir().expect("CLI tempdir");
+        let cli_dir = cli_temp.path().join("cli-source");
+        let cli_omp = cli_dir.join(".omp/mcp.json");
+        write(
+            &cli_omp,
+            r#"{"mcpServers":{"cli-omp":{"command":"server","timeout":1}}}"#,
+        );
+        let selected_omp = discover(
+            cli_temp.path(),
+            &cli_temp.path().join("global"),
+            std::slice::from_ref(&cli_omp),
+            true,
+        );
+        assert_eq!(selected_omp.servers.len(), 1);
+        assert_eq!(selected_omp.servers[0].timeout_ms, Some(1));
+        assert!(selected_omp.warnings.is_empty());
+
+        let generic_cli = cli_dir.join("mcp.json");
+        write(
+            &generic_cli,
+            r#"{"mcpServers":{"generic":{"command":"server","timeout":60}}}"#,
+        );
+        let selected_generic = discover(
+            cli_temp.path(),
+            &cli_temp.path().join("global"),
+            &[generic_cli],
+            true,
+        );
+        assert!(selected_generic.servers.is_empty());
+        assert!(
+            selected_generic.warnings[0]
+                .reason
+                .contains("source-dependent units")
+        );
+    }
+
+    #[test]
+    fn global_and_portable_configs_reject_ambiguous_bare_timeouts() {
+        let global_temp = tempfile::tempdir().expect("global tempdir");
+        let global_root = global_temp.path().join("global-native");
+        write(
+            &global_root.join("mcp.json"),
+            r#"{"mcpServers":{"global-copy":{"command":"server","timeout":60}}}"#,
+        );
+        let global_rejected = discover(global_temp.path(), &global_root, &[], true);
+        assert!(global_rejected.servers.is_empty());
+        assert!(
+            global_rejected.warnings[0]
+                .reason
+                .contains("source-dependent units")
+        );
+
+        let portable_temp = tempfile::tempdir().expect("portable tempdir");
+        let portable_root = portable_temp.path().join("portable");
+        write(
+            &portable_root.join("mcp.json"),
+            r#"{"mcpServers":{"portable-copy":{"command":"server","timeout":60}}}"#,
+        );
+        let portable = discover(
+            &portable_root,
+            &portable_temp.path().join("elsewhere"),
+            &[],
+            true,
+        );
+        assert!(portable.servers.is_empty());
+        assert!(
+            portable.warnings[0]
+                .reason
+                .contains("source-dependent units")
+        );
+    }
+
+    #[test]
+    fn configured_timeout_accepts_only_bounded_native_milliseconds() {
+        assert_eq!(
+            configured_timeout(&serde_json::json!({"timeout_ms":1}), TimeoutFormat::Native)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            configured_timeout(
+                &serde_json::json!({"timeout_ms":MAX_MCP_TIMEOUT_MS}),
+                TimeoutFormat::Native
+            )
+            .unwrap(),
+            Some(MAX_MCP_TIMEOUT_MS)
+        );
+        assert_eq!(
+            configured_timeout(&serde_json::json!({}), TimeoutFormat::Native).unwrap(),
+            None
+        );
+        assert!(
+            configured_timeout(&serde_json::json!({"timeout_ms":0}), TimeoutFormat::Native)
+                .is_err()
+        );
+        assert!(
+            configured_timeout(
+                &serde_json::json!({"timeout_ms":MAX_MCP_TIMEOUT_MS + 1}),
+                TimeoutFormat::Native
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2483,7 +2691,7 @@ mod tests {
             &cwd.join(".omp/mcp.json"),
             r#"{"mcpServers":{"docs":{
             "command":"./serve","args":["${workspaceFolder}/input"],
-            "cwd":"server","timeout":120000,
+            "cwd":"server","timeout_ms":120000,
             "env":{"TOKEN":"${PI_MCP_DEFERRED_TOKEN}"}
         }}}"#,
         );

@@ -39,6 +39,7 @@ impl EvalTool {
     pub(super) fn isolated_executor(&self) -> Self {
         Self {
             cwd: self.cwd.clone(),
+            js_memory_limit: self.js_memory_limit,
             python_path: self.python_path.clone(),
             python_environment: self.python_environment.clone(),
             kernel: Mutex::new(None),

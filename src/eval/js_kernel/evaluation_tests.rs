@@ -9,10 +9,103 @@ fn cell(kernel: &JsKernel, code: &str) -> JsCellResponse {
         .expect("kernel must answer the cell")
 }
 
+#[test]
+fn caught_allocation_failure_can_continue_within_the_same_finite_cap() {
+    let kernel =
+        JsKernel::spawn_in_with_memory_limit(&std::env::current_dir().unwrap(), 8 * 1024 * 1024) // ubs:ignore[rust.ownership.unwrap-expect] -- This capped test requires a current directory and a successfully created kernel.
+            .unwrap();
+    let response = succeeds(
+        &kernel,
+        "globalThis.kept = 17; let caught = false; try { 'x'.repeat(40_000_000) } catch (_) { caught = true }; [caught, kept]",
+    );
+    assert_eq!(response.result.as_deref(), Some("[true,17]"));
+    assert_eq!(succeeds(&kernel, "kept").result.as_deref(), Some("17"));
+}
+
+#[test]
+fn uncaught_allocation_failure_preserves_receipts_and_next_cell_runs() {
+    let kernel =
+        JsKernel::spawn_in_with_memory_limit(&std::env::current_dir().unwrap(), 8 * 1024 * 1024) // ubs:ignore[rust.ownership.unwrap-expect] -- This capped test requires a current directory and a successfully created kernel.
+            .unwrap();
+    succeeds(&kernel, "globalThis.beforeOom = 17");
+    let response = cell(
+        &kernel,
+        "console.log('oom receipt'); globalThis.partial = 'x'.repeat(40_000_000)",
+    );
+    assert!(!response.ok, "allocation failure must fail the cell");
+    assert!(
+        response.allocation_failure
+            || response
+                .error
+                .as_deref()
+                .is_some_and(|error| error.to_ascii_lowercase().contains("memory")),
+        "failure must come from allocation pressure, not the cell deadline"
+    );
+    assert!(response.console.contains("oom receipt"));
+    let next = succeeds(&kernel, "[typeof beforeOom, typeof partial]");
+    assert!(matches!(
+        next.result.as_deref(),
+        Some("[\"undefined\",\"undefined\"]" | "[\"number\",\"undefined\"]")
+    ));
+}
+
+#[test]
+fn independent_per_call_kernels_have_separate_namespaces_and_each_get_a_cap() {
+    let cwd = std::env::current_dir().unwrap(); // ubs:ignore[rust.ownership.unwrap-expect] -- Both isolated kernels need the same test working directory.
+    let first = JsKernel::spawn_in_with_memory_limit(&cwd, 8 * 1024 * 1024).unwrap(); // ubs:ignore[rust.ownership.unwrap-expect] -- The first capped kernel is required to exercise its private namespace.
+    let second = JsKernel::spawn_in_with_memory_limit(&cwd, 8 * 1024 * 1024).unwrap(); // ubs:ignore[rust.ownership.unwrap-expect] -- The second capped kernel is required to verify namespace isolation.
+    succeeds(
+        &first,
+        "globalThis.privateMarker = 31; 'x'.repeat(2_000_000).length",
+    );
+    assert_eq!(
+        succeeds(&first, "privateMarker").result.as_deref(),
+        Some("31")
+    );
+    let allocation = cell(&first, "'x'.repeat(40_000_000)");
+    assert!(
+        !allocation.ok,
+        "first kernel must remain within its own cap"
+    );
+    assert_eq!(
+        succeeds(&second, "typeof privateMarker").result.as_deref(),
+        Some("\"undefined\"")
+    );
+}
+
 fn succeeds(kernel: &JsKernel, code: &str) -> JsCellResponse {
     let response = cell(kernel, code);
     assert!(response.ok, "cell failed: {:?}", response.error);
     response
+}
+
+#[test]
+fn rquickjs_typed_allocation_error_is_marked_for_host_retirement() {
+    let runtime = rquickjs::Runtime::new().unwrap(); // ubs:ignore[rust.ownership.unwrap-expect] -- This focused test needs a concrete QuickJS runtime to construct the typed allocation error.
+    let context = rquickjs::Context::full(&runtime).unwrap(); // ubs:ignore[rust.ownership.unwrap-expect] -- The allocation error response must be exercised in a valid QuickJS context.
+    context.with(|ctx| {
+        let response = super::error_response(&ctx, &rquickjs::Error::Allocation);
+        assert!(!response.ok);
+        assert!(response.allocation_failure);
+        assert!(response.error.as_deref().unwrap().contains("Allocation")); // ubs:ignore[rust.ownership.unwrap-expect] -- The typed allocation response is required to carry its error payload before this assertion.
+    });
+}
+
+#[test]
+fn serialization_pressure_never_becomes_success_with_a_dropped_result() {
+    let runtime = rquickjs::Runtime::new().unwrap(); // ubs:ignore[rust.ownership.unwrap-expect] -- Serialization pressure requires a concrete QuickJS runtime for this focused test.
+    runtime.set_memory_limit(8 * 1024 * 1024);
+    let context = rquickjs::Context::full(&runtime).unwrap(); // ubs:ignore[rust.ownership.unwrap-expect] -- A valid QuickJS context is required to exercise serialization under the configured memory cap.
+    context.with(|ctx| {
+        let response = match ctx.eval("'x'.repeat(4_000_000)") {
+            Ok(value) => super::extract_result(&ctx, &value, false),
+            Err(error) => super::error_response(&ctx, &error),
+        };
+        assert!(
+            !response.ok || response.result.is_some(),
+            "typed allocation pressure must not become ok:true with result=None"
+        );
+    });
 }
 
 #[test]

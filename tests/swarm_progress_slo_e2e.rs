@@ -126,6 +126,9 @@ fn run_command(mut command: Command, label: &str) -> TestResult<Output> {
 
 fn run_git(workspace: &Path, args: &[&str]) -> TestResult<Output> {
     let mut command = Command::new("git");
+    if args.first() == Some(&"commit") {
+        command.args(["-c", "commit.gpgsign=false"]);
+    }
     command
         .current_dir(workspace)
         .args(args)
@@ -180,7 +183,7 @@ fn init_git_workspace(workspace: &Path) -> TestResult<Vec<String>> {
         "git config user.email pi-e2e@example.invalid".to_string(),
         "git config user.name Pi E2E".to_string(),
         "git add README.md".to_string(),
-        "git commit -m initial".to_string(),
+        "git -c commit.gpgsign=false commit -m initial".to_string(),
     ];
 
     run_git(workspace, &["init", "-b", "main"])?;
@@ -212,7 +215,7 @@ fn add_progress_commit(workspace: &Path, scenario_name: &str) -> TestResult<Vec<
     )?;
     Ok(vec![
         format!("git add {}", path.display()),
-        format!("git commit -m ship progress evidence for {scenario_name}"),
+        format!("git -c commit.gpgsign=false commit -m ship progress evidence for {scenario_name}"),
     ])
 }
 
