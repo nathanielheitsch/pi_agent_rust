@@ -724,6 +724,88 @@ git push                # Push to remote
 
 ---
 
+## Agent-Owned Resources: Lifecycle and Cleanup
+
+**Delegation includes cleanup.** An agent that creates subagents, workers,
+terminals, background jobs, or Git worktrees owns their lifecycle through
+completion, integration, and cleanup. Cleanup is part of the original task,
+not optional follow-up work for the owner or next orchestrator.
+
+### Before creating resources
+
+- Reuse an appropriate existing resource before creating another.
+- Give each worker a bounded task, file ownership, acceptance criteria,
+  completion condition, and cleanup owner.
+- Record the execution host, workspace/worktree path, branch, agent identity,
+  and applicable orchestration Run, Task, and Dispatch IDs in the task notes.
+- Plan required cleanup permissions early. Spawning a resource does not
+  authorize destructive deletion; the irreversible-action rules still apply.
+- Parent agents remain accountable for resources created by their delegates.
+
+### Complete and integrate work
+
+- Review actual diffs and validation evidence before accepting worker output.
+- Distinguish source delivery, validation, integration, and resource cleanup.
+  A successful worker report is not proof that its changes are merged.
+- Once work is integrated and a resource is no longer needed, clean it up
+  promptly. Do not retain every completed child until the entire project ends.
+- Failed, cancelled, superseded, and abandoned assignments also require
+  resource disposition. Preserve their truthful outcome and any unique work.
+
+### Release workers and sessions
+
+For Orca-managed work, load the current `orchestration` and `orca-cli` skills
+and their version-matched guides. Use their supported lifecycle commands.
+
+Keep these states distinct:
+- **Settled:** the Task/Dispatch has a recorded outcome.
+- **Ended:** the agent session is dormant.
+- **Destroyed/released:** the applicable resource cleanup is confirmed.
+
+Task completion, silence, or an idle agent does not prove process exit.
+
+- Use `orchestration worker-show` and `worker-list` to inspect identity,
+  liveness, resource state, and any prescribed next action.
+- Use guarded `orchestration worker-release` for eligible settled workers.
+  Follow its receipt; do not substitute broad terminal closure.
+- Resolve unfinished assignments through the supported report/stop lifecycle.
+  Never mark failed work successful merely to clear a resource.
+- Preserve user-kept-open sessions, active work, and unproven identities.
+  `unverifiable`, `release_pending`, and `release_unknown` are unresolved,
+  not evidence that cleanup succeeded.
+- For other subagent systems, use their corresponding wait/close/release tools
+  and verify the result. Include owned helper terminals and background jobs.
+
+### Remove obsolete worktrees safely
+
+- Inspect committed, staged, unstaged, untracked, and ignored content,
+  plus attached sessions and dependent worktrees.
+- Prove the relevant changes are integrated, or deliberately preserve unique
+  drafts and evidence outside the checkout with verified recovery information.
+  An archive is preservation, not proof of integration.
+- Preserve active workspaces, owner changes, credentials, shared build caches,
+  and branches unless their removal is separately authorized.
+- Use Orca's `worktree rm` for Orca-managed worktrees, with an exact selector.
+  Do not use raw filesystem deletion or `--force` to bypass uncertainty.
+- Follow the existing destructive-action authorization requirements.
+  If deletion is blocked, record the exact remaining command, affected paths,
+  required approval, and responsible owner rather than silently abandoning it.
+
+### Verify and report
+
+Before declaring the task complete:
+- Reconcile Git's worktree inventory with the scoped Orca inventory.
+- Check worker/resource accounting after cleanup.
+- Record what was released or removed and the confirming receipts.
+- List every intentionally retained or unresolved resource with its purpose,
+  owner, unique-work location, and next action.
+
+Do not claim cleanup complete merely because code was merged or a Task closed.
+An explicit, tracked retention or authorization hold is acceptable; an
+unexplained dangling resource is not.
+
+---
+
 ## Landing the Plane (Session Completion)
 
 **When ending a work session**, you MUST complete ALL steps below. Work is NOT complete until `git push` succeeds.
@@ -743,7 +825,10 @@ git push                # Push to remote
    git push
    git status  # MUST show "up to date with origin"
    ```
-5. **Clean up** - Clear stashes, prune remote branches
+5. **Clean up owned resources** - Complete the lifecycle checklist above. Release
+   finished workers and remove authorized obsolete worktrees. Do not
+   indiscriminately clear stashes, prune branches, or disturb other agents'
+   resources.
 6. **Verify** - All changes committed AND pushed
 7. **Hand off** - Provide context for next session
 
