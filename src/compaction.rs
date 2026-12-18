@@ -1670,6 +1670,124 @@ struct ContextUsageEstimate {
     last_usage_index: Option<usize>,
 }
 
+/// Countable-text accumulator shared by the exact estimator and the
+/// cheap byte-upper-bound scan. `RedactedThinking` contributes nothing
+/// (it is never replayed to a model); images/media add flat costs
+/// instead of text.
+struct EstimateAccumulator<'a> {
+    text: String,
+    flat_tokens: u64,
+    assistant_provider: Option<&'a str>,
+}
+
+impl<'a> EstimateAccumulator<'a> {
+    const fn new() -> Self {
+        Self {
+            text: String::new(),
+            flat_tokens: 0,
+            assistant_provider: None,
+        }
+    }
+
+    fn add_message(&mut self, message: &'a SessionMessage) {
+        match message {
+            SessionMessage::User { content, .. } => match content {
+                UserContent::Text(t) => self.text.push_str(t),
+                UserContent::Blocks(blocks) => {
+                    for block in blocks {
+                        self.add_block(block);
+                    }
+                }
+            },
+            SessionMessage::Assistant { message } => {
+                self.assistant_provider = Some(message.provider.as_str());
+                for block in &message.content {
+                    self.add_block(block);
+                }
+            }
+            SessionMessage::ToolResult { content, .. } => {
+                for block in content {
+                    self.add_block(block);
+                }
+            }
+            SessionMessage::Custom { content, .. } => self.text.push_str(content),
+            SessionMessage::BashExecution {
+                command, output, ..
+            } => {
+                self.text.push_str(command);
+                self.text.push('\n');
+                self.text.push_str(output);
+            }
+            SessionMessage::BranchSummary { summary, .. }
+            | SessionMessage::CompactionSummary { summary, .. } => self.text.push_str(summary),
+        }
+    }
+
+    fn add_block(&mut self, block: &'a ContentBlock) {
+        match block {
+            ContentBlock::Text(t) => {
+                self.text.push_str(&t.text);
+                self.text.push('\n');
+            }
+            ContentBlock::Thinking(thinking) => {
+                self.text.push_str(&thinking.thinking);
+                self.text.push('\n');
+            }
+            ContentBlock::Image(_) => {
+                self.flat_tokens = self
+                    .flat_tokens
+                    .saturating_add((IMAGE_CHAR_ESTIMATE / CHARS_PER_TOKEN_ESTIMATE) as u64);
+            }
+            ContentBlock::Media(media) => {
+                self.flat_tokens = self.flat_tokens.saturating_add(media_token_estimate(media));
+            }
+            ContentBlock::ToolCall(call) => {
+                self.text.push_str(&call.name);
+                self.text.push('\n');
+                if let Ok(args) = serde_json::to_string(&call.arguments) {
+                    self.text.push_str(&args);
+                }
+            }
+            // Opaque marker — the data field is never replayed to a model
+            // (see `convert_content_block_to_anthropic`), so it contributes
+            // zero context tokens.
+            ContentBlock::RedactedThinking(_) => {}
+        }
+    }
+
+    /// Exact count via the active counter (BPE when `bpe-tokens` is on,
+    /// chars/4 otherwise). This is the only path that touches the counter.
+    fn exact_tokens(&self) -> u64 {
+        let table = self.assistant_provider.map_or(
+            crate::token_count::TokenTable::O200k,
+            crate::token_count::table_for_provider,
+        );
+        self.flat_tokens
+            .saturating_add(crate::token_count::active_counter().count(&self.text, table))
+    }
+
+    /// Cheap provable upper bound on `exact_tokens` that never touches the
+    /// counter (so it never initializes the BPE tables).
+    ///
+    /// Bound argument (tiktoken-rs 0.12.1, the pinned `bpe-tokens` backend,
+    /// count_ordinary -> encode_ordinary): the input is partitioned by the
+    /// pattern regex into byte pieces; each piece is either one vocabulary
+    /// token (1) or goes through byte-pair merge, whose terminal step
+    /// (`_byte_pair_merge`/`_byte_pair_merge_large`) splits every piece into
+    /// segments of at least one byte, and the merge only ever combines
+    /// adjacent segments. Hence each output token covers at least one input
+    /// byte: tokens <= piece bytes summed <= UTF-8 byte length. Every
+    /// separator/newline this module appends to the counted text is also
+    /// counted because it is part of that byte length. The feature-off
+    /// counter is ceil(bytes/4) <= bytes for all byte lengths. Flat image/
+    /// media costs are added unchanged. u64 saturating addition keeps the
+    /// bound monotone and overflow-safe.
+    fn upper_bound_tokens(&self) -> u64 {
+        self.flat_tokens
+            .saturating_add(u64::try_from(self.text.len()).unwrap_or(u64::MAX))
+    }
+}
+
 fn estimate_context_tokens(messages: &[SessionMessage]) -> ContextUsageEstimate {
     let mut last_usage: Option<(&Usage, usize)> = None;
     for (idx, msg) in messages.iter().enumerate().rev() {
@@ -1738,6 +1856,58 @@ fn estimate_context_tokens(messages: &[SessionMessage]) -> ContextUsageEstimate 
     }
 }
 
+/// Cheap conservative upper bound on `estimate_context_tokens(..).tokens`
+/// for the same message slice. It never invokes the active counter, so it
+/// cannot initialize the BPE tables, and it only supports the
+/// no-compaction decision: when this bound is strictly below the
+/// compaction threshold, the exact estimate is also below it and ordinary
+/// preparation is a no-op. It mirrors the exact estimator's usage
+/// precedence (latest valid measured usage wins; aborted/error assistant
+/// usage and zero usage fall back to a full-history bound) and includes
+/// flat image/media costs, but it is NOT a token estimate and must never
+/// be logged as one or used for calibration.
+fn upper_bound_context_tokens(messages: &[SessionMessage]) -> u64 {
+    let mut last_usage: Option<(&Usage, usize)> = None;
+    for (idx, msg) in messages.iter().enumerate().rev() {
+        if let Some(usage) = get_assistant_usage(msg) {
+            last_usage = Some((usage, idx));
+            break;
+        }
+    }
+
+    let full_history_bound = || {
+        messages
+            .iter()
+            .map(|msg| {
+                let mut acc = EstimateAccumulator::new();
+                acc.add_message(msg);
+                acc.upper_bound_tokens()
+            })
+            .fold(0u64, u64::saturating_add)
+    };
+
+    let Some((usage, usage_index)) = last_usage else {
+        return full_history_bound();
+    };
+
+    let usage_tokens = calculate_context_tokens(usage);
+    if usage_tokens == 0 {
+        return full_history_bound();
+    }
+
+    // usage_index came from enumerating this unchanged slice, so index + 1 <= len.
+    // ubs:ignore[rust.panic.direct-indexing] -- Proven in-bounds suffix of the same slice.
+    let trailing_bound = messages[usage_index + 1..]
+        .iter()
+        .map(|msg| {
+            let mut acc = EstimateAccumulator::new();
+            acc.add_message(msg);
+            acc.upper_bound_tokens()
+        })
+        .fold(0u64, u64::saturating_add);
+    usage_tokens.saturating_add(trailing_bound)
+}
+
 /// Heuristic estimate of the model-context tokens contributed by a slice of
 /// session entries, using the same char-based estimator (`estimate_tokens`) as
 /// the rest of the compaction module.
@@ -1788,86 +1958,15 @@ pub fn should_compact(
     context_tokens >= window.saturating_sub(reserve)
 }
 
-/// Accumulate one content block's countable text into `text`, or add its
-/// flat estimate (images) to `flat_tokens`.
-fn accumulate_block_estimate(block: &ContentBlock, text: &mut String, flat_tokens: &mut u64) {
-    match block {
-        ContentBlock::Text(t) => {
-            text.push_str(&t.text);
-            text.push('\n');
-        }
-        ContentBlock::Thinking(thinking) => {
-            text.push_str(&thinking.thinking);
-            text.push('\n');
-        }
-        ContentBlock::Image(_) => {
-            *flat_tokens =
-                flat_tokens.saturating_add((IMAGE_CHAR_ESTIMATE / CHARS_PER_TOKEN_ESTIMATE) as u64);
-        }
-        ContentBlock::Media(media) => {
-            *flat_tokens = flat_tokens.saturating_add(media_token_estimate(media));
-        }
-        ContentBlock::ToolCall(call) => {
-            text.push_str(&call.name);
-            text.push('\n');
-            if let Ok(args) = serde_json::to_string(&call.arguments) {
-                text.push_str(&args);
-            }
-        }
-        // Opaque marker — the data field is never replayed to a model
-        // (see `convert_content_block_to_anthropic`), so it contributes
-        // zero context tokens.
-        ContentBlock::RedactedThinking(_) => {}
-    }
-}
-
 fn estimate_tokens(message: &SessionMessage) -> u64 {
     // BPE counting (bd-cv653.7.1): accumulate the countable text and count
     // it with the active counter (real O200k/Cl100k-class tables when the
     // `bpe-tokens` feature is on; chars/4 when off). Measured API usage
     // still wins upstream; this replaces only the heuristic path. Images
     // keep their flat estimate.
-    let mut text = String::new();
-    let mut flat_tokens: u64 = 0;
-    let mut assistant_provider: Option<&str> = None;
-
-    match message {
-        SessionMessage::User { content, .. } => match content {
-            UserContent::Text(t) => text.push_str(t),
-            UserContent::Blocks(blocks) => {
-                for block in blocks {
-                    accumulate_block_estimate(block, &mut text, &mut flat_tokens);
-                }
-            }
-        },
-        SessionMessage::Assistant { message } => {
-            assistant_provider = Some(message.provider.as_str());
-            for block in &message.content {
-                accumulate_block_estimate(block, &mut text, &mut flat_tokens);
-            }
-        }
-        SessionMessage::ToolResult { content, .. } => {
-            for block in content {
-                accumulate_block_estimate(block, &mut text, &mut flat_tokens);
-            }
-        }
-        SessionMessage::Custom { content, .. } => text.push_str(content),
-        SessionMessage::BashExecution {
-            command, output, ..
-        } => {
-            text.push_str(command);
-            text.push('\n');
-            text.push_str(output);
-        }
-        SessionMessage::BranchSummary { summary, .. }
-        | SessionMessage::CompactionSummary { summary, .. } => text.push_str(summary),
-    }
-
-    let table = assistant_provider.map_or(
-        crate::token_count::TokenTable::O200k,
-        crate::token_count::table_for_provider,
-    );
-    flat_tokens.saturating_add(crate::token_count::active_counter().count(&text, table))
+    let mut acc = EstimateAccumulator::new();
+    acc.add_message(message);
+    acc.exact_tokens()
 }
 
 // =============================================================================
@@ -2512,7 +2611,7 @@ pub fn prepare_compaction(
     path_entries: &[SessionEntry],
     settings: ResolvedCompactionSettings,
 ) -> Option<CompactionPreparation> {
-    prepare_compaction_impl(path_entries, settings, false)
+    prepare_compaction_impl(path_entries, settings, false, estimate_context_tokens)
 }
 
 /// Provider overflow is stronger evidence than the local threshold estimate.
@@ -2524,7 +2623,7 @@ pub(crate) fn prepare_overflow_compaction(
     path_entries: &[SessionEntry],
     settings: ResolvedCompactionSettings,
 ) -> Option<CompactionPreparation> {
-    prepare_compaction_impl(path_entries, settings, true)
+    prepare_compaction_impl(path_entries, settings, true, estimate_context_tokens)
 }
 
 fn overflow_compaction_user_index<E: Borrow<SessionEntry>>(path_entries: &[E]) -> Option<usize> {
@@ -2561,11 +2660,15 @@ pub(crate) fn overflow_compaction_preserves_current_turn<E: Borrow<SessionEntry>
 }
 
 #[allow(clippy::too_many_lines)]
-fn prepare_compaction_impl(
+fn prepare_compaction_impl<F>(
     path_entries: &[SessionEntry],
     settings: ResolvedCompactionSettings,
     force: bool,
-) -> Option<CompactionPreparation> {
+    exact_estimator: F,
+) -> Option<CompactionPreparation>
+where
+    F: FnOnce(&[SessionMessage]) -> ContextUsageEstimate,
+{
     let settings = settings.with_mode_applied();
     if path_entries.is_empty() {
         return None;
@@ -2600,7 +2703,18 @@ fn prepare_compaction_impl(
     // If the segment includes a previous compaction summary, this counts the *summary* tokens,
     // not the original uncompressed history tokens. This effectively tracks the "compressed size"
     // of the history prior to the new cut point.
-    let tokens_before = estimate_context_tokens(&usage_messages).tokens;
+    //
+    // Ordinary preparation first consults a conservative upper bound. If it is
+    // below the threshold, the unchanged exact decision must also be a no-op.
+    if !force {
+        let bound = upper_bound_context_tokens(&usage_messages);
+        let threshold = u64::from(settings.context_window_tokens)
+            .saturating_sub(u64::from(settings.reserve_tokens));
+        if settings.enabled && bound < threshold {
+            return None;
+        }
+    }
+    let tokens_before = exact_estimator(&usage_messages).tokens;
 
     if !force && !should_compact(tokens_before, settings.context_window_tokens, &settings) {
         return None;
@@ -6264,6 +6378,220 @@ mod tests {
                     assert!(pair[0] <= pair[1]);
                 }
             }
+        }
+    }
+
+    // ── ordinary-preparation conservative-bound seam ────────────────
+    fn settings_window(window: u32, reserve: u32) -> ResolvedCompactionSettings {
+        ResolvedCompactionSettings {
+            enabled: true,
+            context_window_tokens: window,
+            reserve_tokens: reserve,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ordinary_fast_path_skips_the_exact_estimator() {
+        use std::cell::Cell;
+        let entries = vec![
+            user_entry("1", "hello"),
+            assistant_entry("2", "world", 0, 0),
+        ];
+        let calls = Cell::new(0);
+        let result =
+            prepare_compaction_impl(&entries, settings_window(128_000, 10_000), false, |_| {
+                calls.set(calls.get() + 1);
+                panic!("exact estimator must not run below the safe bound");
+            });
+        assert!(result.is_none());
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn bound_at_or_above_threshold_invokes_exact_even_when_no_cut_exists() {
+        use std::cell::Cell;
+        let entries = vec![user_entry("1", "small")];
+        for threshold in [5, 4] {
+            let calls = Cell::new(0);
+            let result =
+                prepare_compaction_impl(&entries, settings_window(threshold, 0), false, |_| {
+                    calls.set(calls.get() + 1);
+                    ContextUsageEstimate {
+                        tokens: 1,
+                        last_usage_index: None,
+                    }
+                });
+            assert!(result.is_none());
+            assert_eq!(calls.get(), 1, "threshold={threshold}");
+        }
+    }
+
+    #[test]
+    fn large_bound_falls_back_without_forcing_compaction() {
+        use std::cell::Cell;
+        let text = "x".repeat(50_000);
+        let entries = vec![user_entry("1", &text)];
+        let calls = Cell::new(0);
+        let result = prepare_compaction_impl(&entries, settings_window(20_000, 0), false, |_| {
+            calls.set(calls.get() + 1);
+            ContextUsageEstimate {
+                tokens: 1,
+                last_usage_index: None,
+            }
+        });
+        assert!(result.is_none());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn bounds_preserve_usage_precedence_and_assistant_delimiters() {
+        let mut prior = make_assistant_text("prior", 5_000, 0);
+        if let SessionMessage::Assistant { message } = &mut prior {
+            message.usage.input = 17;
+        }
+        let latest_zero = make_assistant_text("latest", 0, 0);
+        let messages = vec![prior, make_user_text("tail"), latest_zero];
+        assert_eq!(
+            upper_bound_context_tokens(&messages),
+            "prior\n".len() as u64 + "tail".len() as u64 + "latest\n".len() as u64
+        );
+        let mut error = make_assistant_text("ignored", 900_000, 0);
+        if let SessionMessage::Assistant { message } = &mut error {
+            message.stop_reason = StopReason::Error;
+        }
+        let valid = make_assistant_text("valid", 5_000, 0);
+        assert_eq!(
+            upper_bound_context_tokens(&[valid, error, make_user_text("tail")]),
+            5_000 + "ignored\n".len() as u64 + "tail".len() as u64
+        );
+        let mut aborted = make_assistant_text("aborted", 999_999, 0);
+        if let SessionMessage::Assistant { message } = &mut aborted {
+            message.stop_reason = StopReason::Aborted;
+        }
+        assert_eq!(
+            upper_bound_context_tokens(&[aborted, make_user_text("tail")]),
+            "aborted\n".len() as u64 + "tail".len() as u64
+        );
+    }
+
+    #[test]
+    fn bound_covers_utf8_special_literals_redacted_thinking_and_media() {
+        let utf8 = "工具返回：你好世界 🦀";
+        assert_eq!(
+            upper_bound_context_tokens(&[make_user_text(utf8)]),
+            utf8.len() as u64
+        );
+        let literal = "<|endoftext|>";
+        assert_eq!(
+            upper_bound_context_tokens(&[make_user_text(literal)]),
+            literal.len() as u64
+        );
+        let redacted = SessionMessage::Assistant {
+            message: AssistantMessage {
+                content: vec![ContentBlock::RedactedThinking(
+                    crate::model::RedactedThinkingContent {
+                        data: "secret payload".to_string(),
+                    },
+                )],
+                ..match make_assistant_text("", 0, 0) {
+                    SessionMessage::Assistant { message } => message,
+                    // ubs:ignore[rust.ownership.unreachable-macro] -- The helper always returns Assistant.
+                    _ => unreachable!(),
+                }
+            },
+        };
+        assert_eq!(upper_bound_context_tokens(&[redacted]), 0);
+        let image = SessionMessage::User {
+            content: UserContent::Blocks(vec![ContentBlock::Image(crate::model::ImageContent {
+                data: "aGk=".to_string(),
+                mime_type: "image/png".to_string(),
+            })]),
+            timestamp: None,
+        };
+        assert_eq!(upper_bound_context_tokens(&[image]), 1_200);
+        let media = SessionMessage::User {
+            content: UserContent::Blocks(vec![ContentBlock::Media(movie_media_fixture(
+                180_000, 8,
+            ))]),
+            timestamp: None,
+        };
+        assert_eq!(upper_bound_context_tokens(&[media]), 54_000);
+    }
+
+    #[test]
+    fn forced_disabled_and_mode_adjusted_paths_have_expected_counter_behavior() {
+        use std::cell::Cell;
+        let entries = vec![
+            user_entry("1", "earlier task"),
+            assistant_entry("2", "done", 0, 0),
+            user_entry("3", "current task"),
+        ];
+        let calls = Cell::new(0);
+        let forced_settings = ResolvedCompactionSettings {
+            keep_recent_tokens: 1,
+            ..settings_window(128_000, 0)
+        };
+        let forced = prepare_compaction_impl(&entries, forced_settings, true, |_| {
+            calls.set(calls.get() + 1);
+            ContextUsageEstimate {
+                tokens: 0,
+                last_usage_index: None,
+            }
+        });
+        assert!(forced.is_some());
+        assert_eq!(calls.get(), 1);
+
+        let disabled = ResolvedCompactionSettings {
+            enabled: false,
+            ..Default::default()
+        };
+        let calls = Cell::new(0);
+        assert!(
+            prepare_compaction_impl(&entries, disabled, false, |_| {
+                calls.set(calls.get() + 1);
+                ContextUsageEstimate {
+                    tokens: 0,
+                    last_usage_index: None,
+                }
+            })
+            .is_none()
+        );
+        assert_eq!(calls.get(), 1);
+
+        let aggressive = ResolvedCompactionSettings {
+            mode: AutoCompactionMode::Aggressive,
+            context_window_tokens: 100,
+            reserve_tokens: 99,
+            ..Default::default()
+        };
+        let calls = Cell::new(0);
+        assert!(
+            prepare_compaction_impl(&entries, aggressive, false, |_| {
+                calls.set(calls.get() + 1);
+                ContextUsageEstimate {
+                    tokens: 0,
+                    last_usage_index: None,
+                }
+            })
+            .is_none()
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn upper_bound_dominates_exact_for_mixed_messages() {
+        let samples = vec![
+            make_user_text("hello world"),
+            make_assistant_text("fn main() {}", 0, 0),
+            make_tool_result("file contents here"),
+            make_user_text("工具返回：你好世界 🦀"),
+            make_user_text("<|endoftext|>"),
+        ];
+        for message in &samples {
+            let mut accumulator = EstimateAccumulator::new();
+            accumulator.add_message(message);
+            assert!(accumulator.upper_bound_tokens() >= accumulator.exact_tokens());
         }
     }
 }
