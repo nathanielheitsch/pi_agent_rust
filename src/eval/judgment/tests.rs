@@ -5,7 +5,7 @@ use crate::model::{
     AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, TextContent, UserContent,
 };
 use crate::provider::{Context, Provider};
-use crate::tools::Tool;
+use crate::tools::{Tool, ToolInvocationHost, ToolOutput};
 use futures::Stream;
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -15,6 +15,22 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 const ANSWER: &str = r#"{"q":0.8}"#;
+
+struct ReservationHost;
+
+#[async_trait::async_trait]
+impl ToolInvocationHost for ReservationHost {
+    async fn call_tool(
+        &self,
+        _call: crate::model::ToolCall,
+        _expected_session: &str,
+    ) -> Result<ToolOutput> {
+        Err(crate::error::Error::tool(
+            "eval",
+            "reservation-only fixture",
+        ))
+    }
+}
 
 enum Reply {
     Answer(&'static str),
@@ -420,4 +436,317 @@ fn cell_deadline_drops_an_admitted_judgment_and_reports_unknown_usage() {
         .unwrap();
     assert!(!fresh.is_error);
     assert_eq!(fresh.details.unwrap()["cell"], 1);
+}
+
+#[test]
+fn native_host_reservation_rejects_malformed_input_before_counting_attempts() {
+    let host = ReservationHost;
+    let mut invocation = Invocation::new(None, &json!({}), None)
+        .unwrap()
+        .with_host(Some(&host));
+    invocation.bind_host_session("reservation-owner");
+    assert!(
+        invocation
+            .reserve_js_host_call("__pi_tool_result".into(), json!({}))
+            .is_err()
+    );
+    assert!(invocation.native_receipt_snapshot().is_empty());
+
+    for index in 0..MAX_TOOL_CALLS {
+        // The name is deliberately unregistered: well-formed denied host
+        // attempts still consume the bounded per-cell admission budget.
+        let JsHostReservation::Native(reserved) = invocation
+            .reserve_js_host_call("not_registered".into(), json!({"index": index}))
+            .unwrap()
+        else {
+            panic!("well-formed mounted host call gets a receipt"); // ubs:ignore[rust.ownership.panic-macro] -- A well-formed mounted attempt must reserve a real native receipt even when the tool name is denied.
+        };
+        assert_eq!(reserved.receipt_index(), index);
+    }
+    assert_eq!(invocation.native_receipt_snapshot().len(), MAX_TOOL_CALLS);
+    assert!(
+        invocation
+            .reserve_js_host_call("not_registered".into(), json!({"index": 64}))
+            .is_err()
+    );
+    assert_eq!(invocation.native_receipt_snapshot().len(), MAX_TOOL_CALLS);
+}
+
+#[test]
+fn bridge_projection_failure_preserves_the_actual_native_receipt_outcome() {
+    let host = ReservationHost;
+    let invocation = Invocation::new(None, &json!({}), None)
+        .unwrap()
+        .with_host(Some(&host));
+    let JsHostReservation::Native(reserved) = invocation
+        .reserve_js_host_call("read".into(), json!({"path":"fixture"}))
+        .unwrap()
+    else {
+        panic!("mounted host call should reserve natively"); // ubs:ignore[rust.ownership.panic-macro] -- The mounted read fixture requires a native reservation before checking completion projection.
+    };
+    let mut completion = HostCallCompletion {
+        index: reserved.receipt_index(),
+        reply: Ok("native success".into()),
+        tool_error: false,
+    };
+    completion.reject_result_budget();
+    assert!(invocation.complete_host_call(completion).is_err());
+    assert_eq!(
+        invocation.native_receipt_snapshot()[0]["status"],
+        "completed"
+    );
+    assert_eq!(invocation.native_receipt_snapshot()[0]["isError"], false);
+}
+
+#[test]
+fn mixed_mode_refusal_is_a_failed_correlated_native_attempt() {
+    let host = ReservationHost;
+    let invocation = Invocation::new(None, &json!({}), None)
+        .unwrap()
+        .with_host(Some(&host));
+    let JsHostReservation::Native(reserved) = invocation
+        .reserve_js_host_call("read".into(), json!({"path":"fixture"}))
+        .unwrap()
+    else {
+        panic!("mounted host call should reserve natively"); // ubs:ignore[rust.ownership.panic-macro] -- The mounted read fixture requires a native reservation before checking its mixed-mode refusal row.
+    };
+    let failure = HostCallCompletion::refusal(reserved.receipt_index(), "mixed mode".into());
+    assert!(invocation.complete_host_call(failure).is_err());
+    assert_eq!(invocation.native_receipt_snapshot()[0]["status"], "failed");
+    assert_eq!(invocation.native_receipt_snapshot()[0]["isError"], true);
+}
+
+#[test]
+fn mixed_mode_validation_rejects_malformed_wrappers_without_classifying_internal_calls() {
+    assert!(validate_js_host_call("__pi_tool_result", &json!({}), true).is_err());
+    assert_eq!(
+        validate_js_host_call("__pi_tool_catalog", &json!({"action":"list"}), true),
+        Ok(false)
+    );
+    assert_eq!(
+        validate_js_host_call("read", &json!({"path":"fixture"}), true),
+        Ok(true)
+    );
+}
+
+#[test]
+fn scheduler_flush_updates_real_native_receipt_without_losing_native_reply() {
+    let host = ReservationHost;
+    let invocation = Invocation::new(None, &json!({}), None)
+        .unwrap()
+        .with_host(Some(&host));
+    let JsHostReservation::Native(reserved) = invocation
+        .reserve_js_host_call("read".into(), json!({"path":"fixture"}))
+        .unwrap()
+    else {
+        panic!("mounted read reserves natively"); // ubs:ignore[rust.ownership.panic-macro] -- This real mounted-read fixture must reserve a native row before checking flush and reply preservation.
+    };
+    let index = reserved.receipt_index();
+    let completion = HostCallCompletion {
+        index,
+        reply: Ok("native success".into()),
+        tool_error: false,
+    };
+    let (reply, receiver) = std::sync::mpsc::channel();
+    let mut slots = std::collections::VecDeque::from([crate::eval::JsBridgeReplySlot {
+        id: 1,
+        reply,
+        delivery_ack: None,
+        input_bytes: 0,
+        result_budgeted: true,
+        pending_call: None,
+        outcome: Some(crate::eval::JsBridgeOutcome::Native(completion)),
+        native_read: true,
+        native_settled: true,
+        sent: false,
+        delivery_done: false,
+        delivery_discarded: false,
+        retained_bytes: 0,
+        error_reserve_bytes: 0,
+        accounted: false,
+        receipt_applied: false,
+    }]);
+    let mut result_bytes = 0;
+    let mut input_bytes = 0;
+    assert!(!crate::eval::flush_js_bridge_replies(
+        &mut slots,
+        &invocation,
+        &mut result_bytes,
+        &mut input_bytes,
+    ));
+    assert_eq!(receiver.try_recv().unwrap(), Ok("native success".into()));
+    assert_eq!(
+        invocation.native_receipt_snapshot()[0]["status"],
+        "completed"
+    );
+    assert_eq!(invocation.native_receipt_snapshot()[0]["isError"], false);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep reservation, revocation, send, receive, ACK and credit-retirement checks together."
+)]
+fn reserved_queued_native_revocation_keeps_one_failed_row_until_delivery_ack() {
+    struct CountingHost(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::tools::ToolInvocationHost for CountingHost {
+        async fn call_tool(
+            &self,
+            _call: crate::model::ToolCall,
+            _expected_session: &str,
+        ) -> Result<crate::tools::ToolOutput> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(crate::error::Error::tool(
+                "eval",
+                "unexpected host execution",
+            ))
+        }
+
+        async fn call_tool_for_eval(
+            &self,
+            _admission: crate::tools::EvalReadAdmission,
+        ) -> Result<crate::tools::ToolOutput> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(crate::error::Error::tool(
+                "eval",
+                "unexpected read execution",
+            ))
+        }
+    }
+
+    let host = CountingHost(std::sync::atomic::AtomicUsize::new(0));
+    let mut invocation = Invocation::new(None, &json!({}), None)
+        .unwrap()
+        .with_host(Some(&host));
+    invocation.bind_host_session("reserved-control-owner");
+    let input = json!({"path":"fixture"});
+    let input_bytes = serde_json::to_vec(&input).unwrap().len();
+    let JsHostReservation::Native(reserved) = invocation
+        .reserve_js_host_call("read".into(), input)
+        .unwrap()
+    else {
+        panic!("host-backed read must make a real native reservation"); // ubs:ignore[rust.ownership.panic-macro] -- The revocation control must begin with its actual native reservation and original receipt ID.
+    };
+    let index = reserved.receipt_index();
+    let initial = invocation.native_receipt_snapshot();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[index]["status"], "incomplete");
+    let native_id = initial[index]["toolCallId"]
+        .as_str()
+        .expect("real reservation's native ID")
+        .to_owned();
+
+    let assert_failed_row = || {
+        let receipts = invocation.native_receipt_snapshot();
+        assert_eq!(receipts.len(), 1, "one correlated reserved-native row");
+        assert_eq!(
+            receipts[index]["toolCallId"].as_str(),
+            Some(native_id.as_str())
+        );
+        assert_eq!(receipts[index]["tool"], "read");
+        assert_eq!(receipts[index]["status"], "failed");
+        assert_eq!(receipts[index]["isError"], true);
+        assert_eq!(host.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    };
+    let error = "EVAL_BRIDGE_LIMIT: queued native work was revoked";
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+    let (reply, receiver) = std::sync::mpsc::channel();
+    let mut slots = std::collections::VecDeque::from([crate::eval::JsBridgeReplySlot {
+        id: 7, // Transport slot ID, not a fabricated native tool-call ID.
+        reply,
+        delivery_ack: Some(ack_rx),
+        input_bytes,
+        result_budgeted: true,
+        pending_call: Some(JsHostReservation::Native(reserved)),
+        outcome: None,
+        native_read: false,
+        native_settled: false,
+        sent: false,
+        delivery_done: false,
+        delivery_discarded: false,
+        retained_bytes: 0,
+        error_reserve_bytes: 0,
+        accounted: false,
+        receipt_applied: false,
+    }]);
+    // Model the scheduler's existing input charge at slot construction.
+    // No native output body exists; the later error reply still costs bytes.
+    let mut retained_input_bytes = input_bytes;
+    let mut retained_result_bytes = 0;
+    assert!(retained_input_bytes > 0);
+
+    crate::eval::revoke_queued_bridge_operations(&mut slots, &invocation);
+    assert!(slots[0].pending_call.is_none());
+    assert!(slots[0].native_settled);
+    assert!(matches!(
+        &slots[0].outcome,
+        Some(crate::eval::JsBridgeOutcome::Failed { receipt_index, reason })
+            if *receipt_index == index && reason.as_str() == error
+    ));
+    assert_failed_row();
+    assert!(!slots[0].sent);
+    assert_eq!(retained_input_bytes, input_bytes);
+    assert_eq!(retained_result_bytes, 0);
+
+    // Revoke the same actual reservation again: no second native row or ID.
+    crate::eval::revoke_queued_bridge_operations(&mut slots, &invocation);
+    assert!(slots[0].pending_call.is_none());
+    assert_failed_row();
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+
+    assert!(!crate::eval::flush_js_bridge_replies(
+        &mut slots,
+        &invocation,
+        &mut retained_result_bytes,
+        &mut retained_input_bytes,
+    ));
+    assert_eq!(receiver.try_recv().unwrap(), Err(error.to_owned()));
+    assert_eq!(slots.len(), 1);
+    assert!(slots[0].sent);
+    assert!(!slots[0].delivery_done);
+    assert_eq!(slots[0].retained_bytes, error.len());
+    assert_eq!(retained_result_bytes, error.len());
+    assert_eq!(retained_input_bytes, input_bytes);
+    assert_failed_row();
+
+    // Receiving the error is not its delivery ACK: both charges remain live.
+    assert!(!crate::eval::flush_js_bridge_replies(
+        &mut slots,
+        &invocation,
+        &mut retained_result_bytes,
+        &mut retained_input_bytes,
+    ));
+    assert_eq!(slots.len(), 1);
+    assert!(!slots[0].delivery_done);
+    assert_eq!(retained_result_bytes, error.len());
+    assert_eq!(retained_input_bytes, input_bytes);
+
+    ack_tx.send(()).unwrap();
+    assert!(!crate::eval::flush_js_bridge_replies(
+        &mut slots,
+        &invocation,
+        &mut retained_result_bytes,
+        &mut retained_input_bytes,
+    ));
+    // The real ACK plus native settlement pops the prefix; do not index it.
+    assert!(slots.is_empty());
+    assert_eq!(retained_input_bytes, 0);
+    assert_eq!(retained_result_bytes, 0);
+    assert_failed_row();
+    crate::eval::revoke_queued_bridge_operations(&mut slots, &invocation);
+    assert!(!crate::eval::flush_js_bridge_replies(
+        &mut slots,
+        &invocation,
+        &mut retained_result_bytes,
+        &mut retained_input_bytes,
+    ));
+    assert_failed_row();
+
+    // This observes one correlated terminal row, not an exact count of
+    // internal ledger-method writes: revoke and flush may update the same row.
 }

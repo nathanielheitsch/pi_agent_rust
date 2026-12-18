@@ -824,8 +824,68 @@ async def _finish_bridge_calls(output):
     return "EVAL_BRIDGE_PENDING: cell ended with unawaited tool work; queued calls were cancelled and dispatched replies drained. Effects are not rolled back."
 
 
+_CATALOG_OPTIONS_UNSET = object()
+
+
 class _PiTools:
     """`tool` object exposed to cells: whitelisted re-entry into pi tools."""
+
+    @staticmethod
+    async def _catalog(request):
+        encoded = await _bridge_call_async("__pi_tool_catalog", request)
+        if len(encoded.encode("utf-8")) > 16 * 1024:
+            raise ToolBridgeError("EVAL_TOOL_CATALOG_LIMIT: metadata response exceeds 16 KiB")
+
+        def reject_constant(_value):
+            raise ValueError("non-JSON number")
+
+        try:
+            result = json.loads(encoded, parse_constant=reject_constant)
+        except (ValueError, RecursionError):
+            raise ToolBridgeError("EVAL_TOOL_CATALOG_PROTOCOL: invalid metadata response") from None
+        if type(result) is not dict or result.get("status") not in {
+                "list", "described", "not_available", "schema_too_large"}:
+            raise ToolBridgeError("EVAL_TOOL_CATALOG_PROTOCOL: invalid metadata response")
+        return result
+
+    @staticmethod
+    async def discover(options=_CATALOG_OPTIONS_UNSET):
+        """List bounded current tool metadata; this does not authorize calls."""
+        if options is _CATALOG_OPTIONS_UNSET:
+            options = {}
+        if type(options) is not dict or any(key not in {"query", "limit", "after"}
+                                             for key in options):
+            raise TypeError("EVAL_TOOL_CATALOG_INPUT: discover expects query, limit, and after options")
+        request = {"action": "list"}
+        for key in ("query", "after"):
+            if key in options:
+                value = options[key]
+                try:
+                    byte_length = len(value.encode("utf-8")) if type(value) is str else 129
+                except UnicodeEncodeError:
+                    byte_length = 129
+                if (type(value) is not str or byte_length > 128
+                        or any(ord(char) < 32 or 0x7f <= ord(char) <= 0x9f for char in value)):
+                    raise TypeError(f"EVAL_TOOL_CATALOG_INPUT: {key} must be a control-free string of at most 128 UTF-8 bytes")
+                request[key] = value
+        if "limit" in options:
+            limit = options["limit"]
+            if type(limit) is not int or limit <= 0:
+                raise TypeError("EVAL_TOOL_CATALOG_INPUT: limit must be a positive integer")
+            request["limit"] = min(limit, 32)
+        return await _PiTools._catalog(request)
+
+    @staticmethod
+    async def describe(name):
+        """Return one exact registered schema as descriptive metadata only."""
+        try:
+            byte_length = len(name.encode("utf-8")) if type(name) is str else 129
+        except UnicodeEncodeError:
+            byte_length = 129
+        if (type(name) is not str or not name or byte_length > 128
+                or any(ord(char) < 32 or 0x7f <= ord(char) <= 0x9f for char in name)):
+            raise TypeError("EVAL_TOOL_CATALOG_INPUT: name must be a control-free string of at most 128 UTF-8 bytes")
+        return await _PiTools._catalog({"action": "describe", "name": name})
 
     @staticmethod
     async def call(name, arguments):

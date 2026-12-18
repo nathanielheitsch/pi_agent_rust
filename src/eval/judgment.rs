@@ -5,7 +5,9 @@
 //! a provider handle. Explicit background starts transfer only prepared,
 //! tool-free requests into the native session-owned jobs registry.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -25,8 +27,280 @@ mod completion;
 mod images;
 
 pub(super) const BRIDGE_NAME: &str = "__pi_judge";
+pub(super) const TOOL_CATALOG_BRIDGE_NAME: &str = "__pi_tool_catalog";
 const MAX_CALLS: usize = 16;
 const MAX_TOOL_CALLS: usize = 64;
+const MAX_HOST_BRIDGE_ERROR_BYTES: usize = 1024 * 1024;
+
+pub(super) struct ReservedHostCall {
+    index: usize,
+    call: crate::model::ToolCall,
+    session: Option<String>,
+    structured: bool,
+}
+
+pub(super) enum JsHostReservation {
+    Native(ReservedHostCall),
+    Dispatch { tool: String, input: Value },
+}
+
+/// Reserve through the invocation's shared metadata ledger without borrowing
+/// Invocation. The JS scheduler uses this while a serial dispatch future owns
+/// its mutable borrow.
+pub(super) fn reserve_js_host_call(
+    ledger: &NativeReceiptLedger,
+    session: Option<&str>,
+    has_host: bool,
+    name: String,
+    input: Value,
+) -> std::result::Result<JsHostReservation, String> {
+    if background::Operation::for_bridge(&name).is_some()
+        || name == BRIDGE_NAME
+        || name == batch::BRIDGE_NAME
+        || name == completion::BRIDGE_NAME
+        || (name.starts_with("__pi_") && name != "__pi_tool_result")
+        || !has_host
+    {
+        return Ok(JsHostReservation::Dispatch { tool: name, input });
+    }
+    let request = super::bridge_result::Request::parse(&name, input)?;
+    if request.name.starts_with("__pi_") {
+        return Err(
+            "EVAL_BRIDGE_RECURSION: internal eval bridges cannot be nested as host tools".into(),
+        );
+    }
+    ledger
+        .reserve(
+            request.name,
+            request.args,
+            request.structured,
+            session.map(str::to_owned),
+        )
+        .map(JsHostReservation::Native)
+}
+
+/// Validate the bridge envelope before a synchronous mixed-mode refusal can
+/// bypass the ordinary ordered reservation path. This grants no authority and
+/// mutates no receipt state.
+pub(super) fn validate_js_host_call(
+    name: &str,
+    input: &Value,
+    has_host: bool,
+) -> std::result::Result<bool, String> {
+    if background::Operation::for_bridge(name).is_some()
+        || name == BRIDGE_NAME
+        || name == batch::BRIDGE_NAME
+        || name == completion::BRIDGE_NAME
+        || (name.starts_with("__pi_") && name != "__pi_tool_result")
+        || !has_host
+    {
+        return Ok(false);
+    }
+    let request = super::bridge_result::Request::parse(name, input.clone())?;
+    if request.name.starts_with("__pi_") {
+        return Err(
+            "EVAL_BRIDGE_RECURSION: internal eval bridges cannot be nested as host tools".into(),
+        );
+    }
+    if request.name.is_empty()
+        || request.name.len() > 128
+        || request.name.chars().any(char::is_control)
+        || !request.args.is_object()
+    {
+        return Err("EVAL_BRIDGE_INPUT: expected a bounded tool name and object arguments".into());
+    }
+    Ok(true)
+}
+
+pub(super) enum HostCallAdmission {
+    Read {
+        reserved: ReservedHostCall,
+        admission: crate::tools::EvalReadAdmission,
+    },
+    Barrier(ReservedHostCall),
+}
+
+pub(super) enum HostCallAdmissionResult {
+    Ready(Box<HostCallAdmission>),
+    Failed(HostCallCompletion),
+}
+
+pub(super) struct HostCallCompletion {
+    index: usize,
+    reply: std::result::Result<String, String>,
+    tool_error: bool,
+}
+
+/// Cell-owned receipt metadata shared with the scheduler while it owns a
+/// mutable Invocation borrow. It contains no host capability and never crosses
+/// an await while locked.
+#[derive(Clone, Default)]
+pub(super) struct NativeReceiptLedger(Arc<Mutex<Vec<Value>>>);
+
+impl NativeReceiptLedger {
+    pub(super) fn reserve(
+        &self,
+        name: String,
+        args: Value,
+        structured: bool,
+        session: Option<String>,
+    ) -> std::result::Result<ReservedHostCall, String> {
+        if name.is_empty()
+            || name.len() > 128
+            || name.chars().any(char::is_control)
+            || !args.is_object()
+        {
+            return Err(
+                "EVAL_BRIDGE_INPUT: expected a bounded tool name and object arguments".into(),
+            );
+        }
+        let call = crate::model::ToolCall {
+            id: format!("eval-{}", uuid::Uuid::new_v4().simple()),
+            name,
+            arguments: args,
+            thought_signature: None,
+        };
+        let index = {
+            let mut receipts = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if receipts.len() >= MAX_TOOL_CALLS {
+                return Err("EVAL_BRIDGE_LIMIT: at most 64 host tool calls per cell".into());
+            }
+            let index = receipts.len();
+            receipts.push(json!({
+                "toolCallId": call.id,
+                "tool": call.name,
+                "status": "incomplete",
+            }));
+            drop(receipts);
+            index
+        };
+        Ok(ReservedHostCall {
+            index,
+            call,
+            session,
+            structured,
+        })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    pub(super) fn snapshot(&self) -> Vec<Value> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn complete(
+        &self,
+        completion: HostCallCompletion,
+    ) -> std::result::Result<String, String> {
+        {
+            let mut receipts = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let receipt = receipts
+                .get_mut(completion.index)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| {
+                    "EVAL_TOOL_RECEIPT: native call receipt was unavailable".to_string()
+                })?;
+            receipt.insert(
+                "status".into(),
+                json!(if completion.tool_error {
+                    "failed"
+                } else {
+                    "completed"
+                }),
+            );
+            receipt.insert("isError".into(), json!(completion.tool_error));
+            drop(receipts);
+        }
+        completion.reply
+    }
+
+    fn fail(&self, index: usize, reason: &str) {
+        let mut receipts = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(receipt) = receipts.get_mut(index).and_then(Value::as_object_mut) {
+            receipt.insert("status".into(), json!("failed"));
+            receipt.insert("isError".into(), json!(true));
+            receipt.insert(
+                "admissionError".into(),
+                json!(bounded_host_error(reason.to_owned())),
+            );
+        }
+    }
+
+    fn finish_output(&self, index: usize, outcome: &Result<ToolOutput>) {
+        let mut receipts = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(receipt) = receipts.get_mut(index).and_then(Value::as_object_mut) {
+            if let Ok(output) = outcome {
+                receipt.insert(
+                    "status".into(),
+                    json!(if output.is_error {
+                        "failed"
+                    } else {
+                        "completed"
+                    }),
+                );
+                receipt.insert("isError".into(), json!(output.is_error));
+            } else {
+                receipt.insert("status".into(), json!("failed"));
+                receipt.insert("isError".into(), json!(true));
+            }
+        }
+    }
+}
+
+impl HostCallCompletion {
+    pub(super) fn reply_bytes(&self) -> usize {
+        self.reply.as_ref().map_or_else(String::len, String::len)
+    }
+
+    pub(super) fn reject_result_budget(&mut self) {
+        self.reply = Err("EVAL_BRIDGE_LIMIT: concurrent result byte budget exceeded".into());
+    }
+
+    pub(super) fn refusal(index: usize, message: String) -> Self {
+        Self {
+            index,
+            reply: Err(bounded_host_error(message)),
+            tool_error: true,
+        }
+    }
+}
+
+fn bounded_host_error(message: String) -> String {
+    if message.len() <= MAX_HOST_BRIDGE_ERROR_BYTES {
+        return message;
+    }
+    let mut end = MAX_HOST_BRIDGE_ERROR_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message[..end].to_owned() // ubs:ignore[rust.panic.direct-indexing] -- The preceding length check bounds end, and the character-boundary loop makes the UTF-8 slice valid.
+}
+
+impl ReservedHostCall {
+    pub(super) const fn receipt_index(&self) -> usize {
+        self.index
+    }
+}
 
 pub(super) type SnapshotPrivacy<'a> =
     dyn Fn() -> crate::text_completion::AuxiliaryPrivacySnapshot + Send + Sync + 'a;
@@ -166,7 +440,7 @@ pub(super) struct Invocation<'p> {
     receipts: Vec<Value>,
     host: Option<&'p dyn ToolInvocationHost>,
     host_session: Option<String>,
-    tool_receipts: Vec<Value>,
+    native_receipts: NativeReceiptLedger,
     snapshot_privacy: Option<&'p SnapshotPrivacy<'p>>,
 }
 
@@ -190,7 +464,7 @@ impl<'p> Invocation<'p> {
             receipts: Vec::new(),
             host: None,
             host_session: None,
-            tool_receipts: Vec::new(),
+            native_receipts: NativeReceiptLedger::default(),
             snapshot_privacy: None,
         })
     }
@@ -212,13 +486,159 @@ impl<'p> Invocation<'p> {
         self.host_session = Some(session.to_owned());
     }
 
+    pub(super) fn host(&self) -> Option<&'p dyn ToolInvocationHost> {
+        self.host
+    }
+
+    pub(super) fn native_receipt_ledger(&self) -> NativeReceiptLedger {
+        self.native_receipts.clone()
+    }
+
+    pub(super) fn native_receipt_snapshot(&self) -> Vec<Value> {
+        self.native_receipts.snapshot()
+    }
+
+    pub(super) fn native_session(&self) -> Option<String> {
+        self.host_session.clone()
+    }
+
+    /// Reserve an ordinary mounted-host call without awaiting or exposing a
+    /// mutable receipt borrow. Internal judgment/completion/background bridges
+    /// and standalone fallback retain their existing dispatch path.
+    pub(super) fn reserve_js_host_call(
+        &self,
+        name: String,
+        input: Value,
+    ) -> std::result::Result<JsHostReservation, String> {
+        reserve_js_host_call(
+            &self.native_receipts,
+            self.host_session.as_deref(),
+            self.host.is_some(),
+            name,
+            input,
+        )
+    }
+
+    fn reserve_host_call(
+        &self,
+        name: String,
+        args: Value,
+        structured: bool,
+    ) -> std::result::Result<ReservedHostCall, String> {
+        self.native_receipts
+            .reserve(name, args, structured, self.host_session.clone())
+    }
+
+    /// Async classification is separate from serial execution: `None` is
+    /// returned to the ordered dispatcher as a barrier decision, never run
+    /// inline while earlier reads may still be active.
+    pub(super) async fn admit_host_call(
+        reserved: ReservedHostCall,
+        host: &dyn ToolInvocationHost,
+    ) -> HostCallAdmissionResult {
+        let Some(session) = reserved.session.as_deref() else {
+            return HostCallAdmissionResult::Failed(HostCallCompletion {
+                index: reserved.index,
+                reply: Err("EVAL_SESSION_UNAVAILABLE: native cell owner was not captured".into()),
+                tool_error: true,
+            });
+        };
+        match host.reserve_eval_read(&reserved.call, session).await {
+            Ok(Some(admission)) => {
+                HostCallAdmissionResult::Ready(Box::new(HostCallAdmission::Read {
+                    reserved,
+                    admission,
+                }))
+            }
+            Ok(None) => {
+                HostCallAdmissionResult::Ready(Box::new(HostCallAdmission::Barrier(reserved)))
+            }
+            Err(error) => HostCallAdmissionResult::Failed(HostCallCompletion {
+                index: reserved.index,
+                reply: Err(bounded_host_error(error.to_string())),
+                tool_error: true,
+            }),
+        }
+    }
+
+    pub(super) async fn run_admitted_host_call(
+        reserved: ReservedHostCall,
+        admission: crate::tools::EvalReadAdmission,
+        host: &dyn ToolInvocationHost,
+    ) -> HostCallCompletion {
+        let ReservedHostCall {
+            index, structured, ..
+        } = reserved;
+        let outcome = host.call_tool_for_eval(admission).await;
+        Self::encode_host_completion(index, structured, outcome)
+    }
+
+    pub(super) async fn run_barrier_host_call(
+        reserved: ReservedHostCall,
+        host: &dyn ToolInvocationHost,
+    ) -> HostCallCompletion {
+        let ReservedHostCall {
+            index,
+            call,
+            session,
+            structured,
+        } = reserved;
+        let outcome = match session.as_deref() {
+            Some(session) => host.call_tool(call, session).await,
+            None => Err(crate::error::Error::tool(
+                "eval",
+                "EVAL_SESSION_UNAVAILABLE: native cell owner was not captured",
+            )),
+        };
+        Self::encode_host_completion(index, structured, outcome)
+    }
+
+    fn encode_host_completion(
+        index: usize,
+        structured: bool,
+        outcome: crate::error::Result<ToolOutput>,
+    ) -> HostCallCompletion {
+        let (reply, tool_error) = match outcome {
+            Ok(output) => {
+                let is_error = output.is_error;
+                let encoded = if structured {
+                    super::bridge_result::structured(&output)
+                } else {
+                    super::bridge_result::text(&output)
+                };
+                (encoded, is_error)
+            }
+            Err(error) => (Err(bounded_host_error(error.to_string())), true),
+        };
+        HostCallCompletion {
+            index,
+            reply,
+            tool_error,
+        }
+    }
+
+    /// Apply a detached completion only on the owning event loop, in original
+    /// receipt order. No child future ever borrows `Invocation` mutably.
+    pub(super) fn complete_host_call(
+        &self,
+        completion: HostCallCompletion,
+    ) -> std::result::Result<String, String> {
+        self.native_receipts.complete(completion)
+    }
+
+    pub(super) fn fail_host_call(&self, index: usize, reason: &str) {
+        self.native_receipts.fail(index, reason);
+    }
+
     pub(super) async fn dispatch(
         &mut self,
         tool: &super::EvalTool,
         name: &str,
         input: Value,
     ) -> std::result::Result<String, String> {
-        if let Some(operation) = background::Operation::for_bridge(name) {
+        if name == TOOL_CATALOG_BRIDGE_NAME {
+            self.discover_tools(input).await
+        } else if let Some(operation) = background::Operation::for_bridge(name) {
             self.start_background(tool, operation, input).await
         } else if name == BRIDGE_NAME {
             self.evaluate(&tool.cwd, input).await
@@ -233,6 +653,86 @@ impl<'p> Invocation<'p> {
             // Nested tool.result calls cannot expand the normal tool whitelist.
             tool.run_bridge_call_parts(name, input).await
         }
+    }
+
+    /// Metadata-only registry lookup. This reserved bridge operation is not a
+    /// native tool call: it creates no invocation receipt and cannot execute a
+    /// registered tool.
+    async fn discover_tools(&self, input: Value) -> std::result::Result<String, String> {
+        if input.get("action").and_then(Value::as_str) == Some("list")
+            && ["query", "limit", "after"].into_iter().any(|field| {
+                input
+                    .as_object()
+                    .is_some_and(|object| object.get(field).is_some_and(Value::is_null))
+            })
+        {
+            return Err(
+                "EVAL_TOOL_CATALOG_INPUT: optional list fields must be omitted or have valid values"
+                    .to_string(),
+            );
+        }
+        let request: crate::tools::ToolDiscoveryRequest =
+            serde_json::from_value(input).map_err(|_| {
+                "EVAL_TOOL_CATALOG_INPUT: expected a list or describe request".to_string()
+            })?;
+        let request = match request {
+            crate::tools::ToolDiscoveryRequest::List {
+                query,
+                limit,
+                after,
+            } => {
+                for (field, value) in [("query", query.as_deref()), ("after", after.as_deref())] {
+                    if value
+                        .is_some_and(|text| text.len() > 128 || text.chars().any(char::is_control))
+                    {
+                        return Err(format!(
+                            "EVAL_TOOL_CATALOG_INPUT: {field} must be a control-free string of at most 128 UTF-8 bytes"
+                        ));
+                    }
+                }
+                if limit == Some(0) {
+                    return Err(
+                        "EVAL_TOOL_CATALOG_INPUT: limit must be a positive integer".to_string()
+                    );
+                }
+                crate::tools::ToolDiscoveryRequest::List {
+                    query,
+                    limit: limit.map(|value| value.min(32)),
+                    after,
+                }
+            }
+            crate::tools::ToolDiscoveryRequest::Describe { name } => {
+                if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+                    return Err("EVAL_TOOL_CATALOG_INPUT: name must be a nonempty control-free string of at most 128 UTF-8 bytes".to_string());
+                }
+                crate::tools::ToolDiscoveryRequest::Describe { name }
+            }
+        };
+        let host = self.host.ok_or_else(|| {
+            "EVAL_TOOL_CATALOG_UNAVAILABLE: metadata lookup requires an Agent host".to_string()
+        })?;
+        let session = self.host_session.as_deref().ok_or_else(|| {
+            "EVAL_SESSION_UNAVAILABLE: native cell owner was not captured".to_string()
+        })?;
+        let result = host
+            .discover_tools(session, request)
+            .await
+            .map_err(|error| error.to_string())?;
+        match crate::tools::discovery_json_size(&result, 16 * 1024) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err("EVAL_TOOL_CATALOG_LIMIT: metadata response exceeds 16 KiB".to_string());
+            }
+            Err(_) => {
+                return Err("EVAL_TOOL_CATALOG_RESPONSE: could not encode metadata".to_string());
+            }
+        }
+        let encoded = serde_json::to_string(&result)
+            .map_err(|_| "EVAL_TOOL_CATALOG_RESPONSE: could not encode metadata".to_string())?;
+        if encoded.len() > 16 * 1024 {
+            return Err("EVAL_TOOL_CATALOG_LIMIT: metadata response exceeds 16 KiB".to_string());
+        }
+        Ok(encoded)
     }
 
     async fn call_host(
@@ -261,60 +761,24 @@ impl<'p> Invocation<'p> {
         name: String,
         args: Value,
     ) -> std::result::Result<ToolOutput, String> {
-        if name.is_empty()
-            || name.len() > 128
-            || name.chars().any(char::is_control)
-            || !args.is_object()
-        {
-            return Err(
-                "EVAL_BRIDGE_INPUT: expected a bounded tool name and object arguments".into(),
-            );
-        }
-        if self.tool_receipts.len() >= MAX_TOOL_CALLS {
-            return Err("EVAL_BRIDGE_LIMIT: at most 64 host tool calls per cell".into());
-        }
-        let call = crate::model::ToolCall {
-            id: format!("eval-{}", uuid::Uuid::new_v4().simple()),
-            name,
-            arguments: args,
-            thought_signature: None,
+        let reserved =
+            self.native_receipts
+                .reserve(name, args, false, self.host_session.clone())?;
+        let ReservedHostCall {
+            index,
+            call,
+            session,
+            ..
+        } = reserved;
+        let outcome = match session.as_deref() {
+            Some(session) => host.call_tool(call, session).await,
+            None => Err(Error::tool(
+                "eval",
+                "EVAL_SESSION_UNAVAILABLE: native cell owner was not captured",
+            )),
         };
-        let index = self.tool_receipts.len();
-        // Native receipts survive a caught guest error and partial evaluation.
-        // No arguments, output bodies, credentials or host handles are retained.
-        self.tool_receipts.push(json!({
-            "toolCallId": call.id,
-            "tool": call.name,
-            "status": "incomplete",
-        }));
-        let session = self.host_session.as_deref().ok_or_else(|| {
-            "EVAL_SESSION_UNAVAILABLE: native cell owner was not captured".to_string()
-        })?;
-        let outcome = host.call_tool(call, session).await;
-        let receipt = self
-            .tool_receipts
-            .get_mut(index)
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| "EVAL_TOOL_RECEIPT: native call receipt was unavailable".to_string())?;
-        match outcome {
-            Ok(output) => {
-                receipt.insert(
-                    "status".into(),
-                    json!(if output.is_error {
-                        "failed"
-                    } else {
-                        "completed"
-                    }),
-                );
-                receipt.insert("isError".into(), json!(output.is_error));
-                Ok(output)
-            }
-            Err(error) => {
-                receipt.insert("status".into(), json!("failed"));
-                receipt.insert("isError".into(), json!(true));
-                Err(error.to_string())
-            }
-        }
+        self.native_receipts.finish_output(index, &outcome);
+        outcome.map_err(|error| error.to_string())
     }
 
     pub(super) async fn evaluate(
@@ -418,11 +882,13 @@ impl<'p> Invocation<'p> {
     /// catch its error; neither should conceal the auxiliary request. Failed
     /// and cancelled calls have unknown usage, never an invented zero bill.
     pub(super) fn finish(&self, outcome: Result<ToolOutput>) -> Result<ToolOutput> {
-        if self.receipts.is_empty() && self.tool_receipts.is_empty() {
+        let tool_receipts = self.native_receipts.snapshot();
+        if self.receipts.is_empty() && tool_receipts.is_empty() {
             return outcome;
         }
         let receipts = json!({"schema":"pi.eval.judgments.v1", "attempts":self.receipts});
-        let tool_receipts = json!({"schema":"pi.eval.tool_calls.v1", "calls":self.tool_receipts});
+        let has_tool_receipts = !tool_receipts.is_empty();
+        let tool_receipts_json = json!({"schema":"pi.eval.tool_calls.v1", "calls":tool_receipts});
         match outcome {
             Ok(mut output) => {
                 let details = output.details.get_or_insert_with(|| json!({}));
@@ -435,8 +901,8 @@ impl<'p> Invocation<'p> {
                 if !self.receipts.is_empty() {
                     details.insert("judgments".into(), receipts);
                 }
-                if !self.tool_receipts.is_empty() {
-                    details.insert("toolCalls".into(), tool_receipts);
+                if has_tool_receipts {
+                    details.insert("toolCalls".into(), tool_receipts_json);
                 }
                 Ok(output)
             }
@@ -445,8 +911,8 @@ impl<'p> Invocation<'p> {
                 if !self.receipts.is_empty() {
                     message.push_str(&format!("; EVAL_JUDGMENTS: {receipts}"));
                 }
-                if !self.tool_receipts.is_empty() {
-                    message.push_str(&format!("; EVAL_TOOL_CALLS: {tool_receipts}"));
+                if has_tool_receipts {
+                    let _ = write!(message, "; EVAL_TOOL_CALLS: {tool_receipts_json}");
                 }
                 Err(Error::tool("eval", message))
             }

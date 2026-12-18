@@ -107,8 +107,8 @@ It is not a cross-process kernel service, durable notebook checkpoint, managed
 background-job system, or implicit sharing across separately constructed
 subagents. For live console output and optional create-only archives, see
 [eval output](tools/eval-output.md). Session regression coverage is in
-`src/eval/session/tests.rs` and the lifecycle tests; authored tests require the
-DSR quality workflow below before runtime acceptance can be claimed.
+`src/eval/session/tests.rs` and the lifecycle tests. The authoritative local
+compile and test workflow is `scripts/verify_local.sh`.
 
 ## Exclusive execution and reset
 
@@ -218,10 +218,82 @@ launch native background subagents and retain handles across cells.
 `agent(..., keep_alive=True)` retains one child conversation for queued
 `send()` follow-ups; [reusable workpools](eval-structured-results.md#reusable-workpools)
 distribute prompts across bounded native workers. Await each pool command and
-close workers when finished. Bridge exchanges are serialized even when
-wrapped in `asyncio.gather`; admitted background jobs and worker queues run
-independently. Host errors are raised back into the cell.
+close workers when finished. Python bridge exchanges remain serialized even
+when wrapped in `asyncio.gather`; JavaScript Agent-hosted cells may overlap up
+to four admitted native reads. Writes and other barriers wait for prior reads.
+A synchronous JavaScript helper used while asynchronous Agent-hosted bridge
+work is outstanding fails with `EVAL_BRIDGE_MIXED_MODE`; await the outstanding
+calls before using synchronous helpers. That transport refusal can arrive
+before earlier results to release the blocked sync call; ordinary results and
+receipts remain ordered. Standalone fallback semantics are unchanged. Admitted
+background jobs and worker queues run independently. Host errors are raised
+back into the cell.
 The eval tool itself executes arbitrary code and is not a sandbox.
+
+## Compact tool metadata discovery
+
+Agent-hosted JavaScript and Python cells can inspect bounded metadata for
+currently mounted native and MCP tools:
+
+```javascript
+const page = await tool.discover({query: "read", limit: 16});
+const schema = await tool.describe("read");
+```
+
+Python uses the same request and result shapes:
+
+```python
+page = await tool.discover({"query": "read", "limit": 16})
+schema = await tool.describe("read")
+```
+
+`discover` accepts literal `query`, positive integral `limit`, and exact-name
+`after` cursor fields. It returns at most 32 entries (default 16), sorted by
+name; `next_after` continues a truncated listing. `describe` returns the exact
+registered JSON Schema for one name. Requests cap names, query text, and cursor
+at 128 UTF-8 bytes, descriptions at 160 bytes, complete schemas at 8 KiB, and
+each serialized response at 16 KiB. Oversized schemas are reported without
+partial or rewritten JSON Schema; bounded object and boolean schemas pass
+through unchanged. Each result carries a registry version. If it changes
+between pages, restart enumeration; separate requests do not share a catalogue
+snapshot. Serialization caps bound returned bytes, not the prior construction
+of a tool schema via `Tool::parameters()` or total process memory.
+
+Results describe current registry membership and provider-schema exposure only.
+They do not grant invocation, plan, or policy permission, and calls still pass
+through the existing Agent execution path. The helper does not alter provider
+tool schemas or automatically defer MCP schemas. Standalone eval has no Agent
+catalogue and reports metadata lookup as unavailable; its existing local file
+helpers remain available. The advertised eval description stays within 1,200
+UTF-8 bytes; this page and the guides below hold the full helper contract.
+
+## Helper and behavior reference
+
+The short tool description names the supported entry points; use these guides
+for complete fields, examples, ownership, and limits:
+
+- [One-shot completion, typed JSON Schema extraction, and judgment batches](judgment.md)
+- [Structured native tool results, retained jobs, and workpools](eval-structured-results.md)
+- [Fresh per-call kernels](eval-per-call.md) and [recoverable Python soft timeouts](eval-soft-timeout.md)
+- [Python interpreter selection](eval-python-environments.md) and [managed packages](eval-managed-packages.md)
+- [Workspace JavaScript modules and imports](eval-modules.md), [package export maps](eval-package-maps.md), and [JavaScript file loading](tools/eval-javascript-files.md)
+- [Console archives](tools/eval-console-archive.md), [output limits](tools/eval-output.md), [live displays](eval-live-displays.md), and [rich objects](eval-rich-objects.md)
+- [Background completion jobs](eval-background-completions.md) and [image-aware judgments](eval-vision-completions.md)
+- [Bridge ownership and cancellation](eval-bridge-ownership.md)
+
+An Agent-hosted cell can use these executable helpers:
+
+```javascript
+const contents = await tool.call('read', {path: 'README.md'});
+const structured = await tool.result('read', {path: 'README.md'});
+const page = await tool.discover({query: 'read', limit: 16});
+const schema = await tool.describe('read');
+```
+
+One-shot completion and judgment calls use `tool.call('__pi_complete',
+request)`, `tool.call('__pi_judge', request)`, and
+`tool.call('__pi_judge_batch', request)`; their model binding, schemas, privacy
+rules, budgets, and result shapes are in [`judgment.md`](judgment.md).
 
 ## Reusable Python scripts with `%load`
 
@@ -315,7 +387,7 @@ when that command later fails validation or installation.
 Offline integration regressions are in `tests/eval_python_packages.rs`; their
 inert wheel installs use private temporary targets, never the test interpreter's
 global package directory. Python-only subprocess probes establish kernel behavior,
-not Rust-host, cross-platform or DSR acceptance.
+not Rust-host or cross-platform acceptance.
 
 ## Async JavaScript cells
 
@@ -334,8 +406,21 @@ by the existing synchronous helpers. It accepts object arguments. Agent-owned
 calls use the Agent's current tool availability and execution policy;
 standalone calls expose only `read`, `grep`, `find`, and `ls`. Rejected calls
 reject an `Error` that can be caught with `try`/`catch` or `.catch()`.
-`Promise.all` can compose calls, but the asynchronous bridge dispatches them
-one at a time. Native background subagents keep running after launch returns;
+`Promise.all` can overlap up to four positively classified native read calls
+through the Agent host. Writes, process/network/MCP or unknown tools, internal
+eval operations, and any host call that cannot obtain a read admission remain
+ordered barriers. The host revalidates the original registration and final
+arguments before execution; guest metadata such as `readOnlyHint` is not
+authority. Results and receipts return in input order. Standalone calls keep
+the `read`, `grep`, `find`, and `ls` bridge.
+
+The four-call window includes completed results waiting for earlier calls.
+Input limits remain 256 KiB per call and 1 MiB queued; retained concurrent
+result envelopes are capped at 4 MiB, with existing 1 MiB text and 4 MiB
+structured-result ceilings. These limits account for scheduler-owned encoded
+bytes, not tool allocation or process RSS. Native calls remain subject to the
+cell's original session and deadline. Native background subagents keep running
+after launch returns;
 see [retained agent jobs](eval-structured-results.md#retained-background-agent-jobs).
 `agent(prompt, {keepAlive: true})` keeps a child conversation available for
 `send()` follow-ups. [Reusable workpools](eval-structured-results.md#reusable-workpools)
@@ -373,7 +458,7 @@ boundaries, not hard real-time guarantees or rollback of completed work.
 
 Kernel regressions live under `src/eval/js_kernel/`; `tests/eval_async_js.rs`
 exercises these helpers through the actual Rust `EvalTool`. JavaScript-bootstrap
-probes under Node do not establish QuickJS, Rust-host, or DSR acceptance.
+probes under Node do not establish QuickJS or Rust-host acceptance.
 
 ## JavaScript rich displays
 
@@ -429,6 +514,6 @@ Python and JavaScript rich-output
 coverage is in `tests/eval_display.rs` and `src/eval/display.rs`.
 
 Regression coverage is in `tests/eval.rs`, through the actual Rust `EvalTool`.
-Use the repository's authoritative `dsr quality --tool pi_agent_rust` workflow.
+The repository's local quality authority is `scripts/verify_local.sh`.
 Standalone Python subprocess probes exercise the kernel protocol, but do not
-establish Rust integration, platform parity, or a passing DSR gate.
+establish Rust integration, platform parity, or a passing local gate.

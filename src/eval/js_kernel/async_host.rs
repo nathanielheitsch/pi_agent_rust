@@ -19,6 +19,7 @@ const MAX_OPERATIONS: usize = 4096;
 const MAX_PAYLOAD: usize = 256 * 1024;
 const MAX_QUEUED_BYTES: usize = 1024 * 1024;
 const MAX_EVENTS: usize = 65_536;
+const MAX_CALLS_IN_FLIGHT: usize = 4;
 
 struct Timer {
     due: Instant,
@@ -28,14 +29,16 @@ struct Timer {
 struct Call {
     id: u32,
     input: Option<(String, serde_json::Value)>,
+    input_bytes: usize,
     receiver: Option<Receiver<Result<String, String>>>,
+    delivery_ack: Option<Sender<()>>,
     bytes: usize,
 }
 
 #[derive(Debug)]
 enum Event {
     Timer(u32, bool),
-    Reply(u32, Result<String, String>),
+    Reply(u32, Result<String, String>, Option<Sender<()>>, usize),
 }
 
 struct State {
@@ -128,7 +131,9 @@ impl State {
         self.calls.push_back(Call {
             id,
             input: Some((tool, input)),
+            input_bytes: payload.len(),
             receiver: None,
+            delivery_ack: None,
             bytes: payload.len(),
         });
         Ok(id)
@@ -142,10 +147,15 @@ impl State {
         Ok(())
     }
 
+    const fn release_delivery(&mut self, bytes: usize) {
+        self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
+    }
+
     fn poll(&mut self, bridge: &Sender<JsBridgeRequest>) -> Result<Option<Event>, &'static str> {
         self.admit()?;
-        // At most one asynchronous tool exchange is in flight. The Rust host
-        // still owns policy, paths and execution; Promise.all is not a bypass.
+        // The JS reactor may submit a small window so the host can overlap
+        // approved native reads. Host admission remains authoritative and
+        // serial barriers are enforced by the owning dispatcher.
         let reply = self
             .calls
             .front()
@@ -160,17 +170,46 @@ impl State {
         if let Some(reply) = reply {
             self.charge_event()?;
             let call = self.calls.pop_front().expect("reply belongs to front call");
-            self.queued_bytes -= call.bytes;
-            return Ok(Some(Event::Reply(call.id, reply)));
+            return Ok(Some(Event::Reply(
+                call.id,
+                reply,
+                call.delivery_ack,
+                call.bytes,
+            )));
         }
-        if let Some(call) = self.calls.front_mut()
-            && let Some((tool, input)) = call.input.take()
+        let in_flight = self
+            .calls
+            .iter()
+            .filter(|call| call.receiver.is_some())
+            .count();
+        let available = MAX_CALLS_IN_FLIGHT.saturating_sub(in_flight);
+        for call in self
+            .calls
+            .iter_mut()
+            .filter(|call| call.input.is_some())
+            .take(available)
         {
+            let Some((tool, input)) = call.input.take() else {
+                continue;
+            };
             let (reply, receiver) = std::sync::mpsc::channel();
-            bridge
-                .send(JsBridgeRequest { tool, input, reply })
-                .map_err(|_| "EVAL_BRIDGE_CLOSED: host disconnected")?;
+            let (delivery_ack, acknowledgement) = std::sync::mpsc::channel();
+            if bridge
+                .send(JsBridgeRequest {
+                    tool,
+                    input,
+                    input_valid: true,
+                    input_bytes: call.input_bytes,
+                    reply,
+                    delivery_ack: Some(acknowledgement),
+                })
+                .is_err()
+            {
+                call.input = None;
+                return Err("EVAL_BRIDGE_CLOSED: host disconnected");
+            }
             call.receiver = Some(receiver);
+            call.delivery_ack = Some(delivery_ack);
         }
         let next = self
             .timers
@@ -283,10 +322,24 @@ impl AsyncHost {
         let dispatch = self.dispatch.clone().restore(ctx)?;
         match event {
             Event::Timer(id, repeat) => dispatch.call::<_, ()>((id, true, repeat, ""))?,
-            Event::Reply(id, result) => {
+            Event::Reply(id, result, delivery_ack, bytes) => {
                 let ok = result.is_ok();
                 let content = result.unwrap_or_else(|error| error);
-                dispatch.call::<_, ()>((id, false, ok, content))?;
+                let delivered = dispatch.call::<_, ()>((id, false, ok, content));
+                if delivered.is_ok() {
+                    // The captured callback returned after consuming the body.
+                    if let Some(acknowledgement) = delivery_ack {
+                        let _ = acknowledgement.send(());
+                    }
+                } else {
+                    // Failed dispatch is discard, not successful delivery; drop
+                    // the body before disconnecting the last sender.
+                    drop(delivery_ack);
+                }
+                let mut state = self.state.borrow_mut();
+                state.release_delivery(bytes);
+                drop(state);
+                delivered?;
             }
         }
         Ok(true)

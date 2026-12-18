@@ -1171,7 +1171,7 @@ fn background_budget_and_snapshot_authority_fail_before_host_side_effects() -> R
         let error = invocation.start_background(&harness.tool, Operation::Batch, input).await.expect_err("shared attempt budget exhausted"); // ubs:ignore -- Background batches share the launch cell's remaining attempt budget.
         assert!(error.contains("PI_MODEL_JOB_LIMIT")); // ubs:ignore -- A valid request must reach the shared attempt-budget gate.
         assert_eq!(harness.host.reads.load(Ordering::Acquire), 0); // ubs:ignore -- Exhausted attempt admission cannot read a prefix attachment.
-        assert!(invocation.tool_receipts.is_empty()); // ubs:ignore -- Budget refusal precedes the jobs policy host call.
+        assert!(invocation.native_receipt_snapshot().is_empty()); // ubs:ignore -- Budget refusal precedes the jobs policy host call.
         assert_eq!(harness.provider.calls.load(Ordering::Acquire), 0); // ubs:ignore -- Refused admission must perform no provider work.
         Ok(())
     })

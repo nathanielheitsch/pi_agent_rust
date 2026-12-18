@@ -8866,6 +8866,17 @@ impl SurfaceProbe {
     }
 }
 
+fn surface_sample_diagnostics(surface: &str, probe: &SurfaceProbe) -> serde_json::Value {
+    const SAMPLE_LIMIT: usize = 32;
+    json!({
+        "surface": surface,
+        "view_samples_us": &probe.view_samples_us[..probe.view_samples_us.len().min(SAMPLE_LIMIT)],
+        "update_samples_us": &probe.update_samples_us[..probe.update_samples_us.len().min(SAMPLE_LIMIT)],
+        "truncated": probe.view_samples_us.len() > SAMPLE_LIMIT
+            || probe.update_samples_us.len() > SAMPLE_LIMIT,
+    })
+}
+
 fn max_line_width(view: &str) -> usize {
     view.lines()
         .map(|line| line.chars().count())
@@ -9022,6 +9033,125 @@ fn write_runtime_large_session_perf_json_artifact(value: &serde_json::Value) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/artifacts/perf/large_session_tui_frame_budget.json");
     write_verified_perf_artifact(&path, &payload);
+}
+
+fn finish_large_session_perf_evidence(
+    evidence: &serde_json::Value,
+    emit: impl FnOnce(&serde_json::Value),
+    write_success: impl FnOnce(&serde_json::Value),
+) {
+    // These are observations, not an acceptance/success event. Keep them even
+    // when the first surface fails; success artifact publication stays last.
+    emit(evidence);
+    for surface in evidence["surfaces"].as_array().expect("surfaces array") {
+        let name = surface["surface"].as_str().expect("surface name");
+        let view_p99_us = surface["timing_us"]["view_p99"].as_u64().expect("view p99");
+        let update_p99_us = surface["timing_us"]["update_p99"]
+            .as_u64()
+            .expect("update p99");
+        assert!(
+            view_p99_us < 250_000,
+            "{name} view p99 should stay under 250ms, got {view_p99_us}us"
+        );
+        assert!(
+            update_p99_us < 100_000,
+            "{name} update p99 should stay under 100ms, got {update_p99_us}us"
+        );
+    }
+    write_success(evidence);
+}
+
+#[test]
+fn large_session_perf_failure_emits_metrics_without_success_artifact() {
+    let names = [
+        "conversation_viewport_and_tool_preview",
+        "model_selector_large_filtered_empty",
+        "model_selector_empty_inventory",
+        "tree_session_navigation",
+    ];
+    for (failed_surface, failed_name) in names.iter().enumerate() {
+        for (view_us, update_us, accepted) in [
+            (249_999, 99_999, true),
+            (250_000, 99_999, false),
+            (250_001, 99_999, false),
+            (249_999, 100_000, false),
+            (249_999, 107_410, false),
+        ] {
+            let surfaces = names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    let probe = SurfaceProbe {
+                        view_samples_us: vec![if index == failed_surface { view_us } else { 1 }],
+                        update_samples_us: vec![if index == failed_surface {
+                            update_us
+                        } else {
+                            1
+                        }],
+                        ..SurfaceProbe::default()
+                    };
+                    probe.evidence_json(name, &json!({"synthetic": true}))
+                })
+                .collect::<Vec<_>>();
+            let evidence = json!({"surfaces": surfaces});
+            let temp = tempfile::tempdir().expect("synthetic artifact directory");
+            let artifact = temp.path().join("success.json");
+            let events = std::cell::RefCell::new(Vec::new());
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                finish_large_session_perf_evidence(
+                    &evidence,
+                    |metrics| {
+                        assert_eq!(
+                            metrics["surfaces"].as_array().expect("all surfaces").len(),
+                            4
+                        );
+                        events.borrow_mut().push("metrics");
+                    },
+                    |metrics| {
+                        events.borrow_mut().push("artifact");
+                        write_verified_perf_artifact(
+                            &artifact,
+                            &serialize_and_validate_perf_json(metrics),
+                        );
+                    },
+                );
+            }));
+            assert_eq!(outcome.is_ok(), accepted);
+            if accepted {
+                assert_eq!(events.borrow().as_slice(), ["metrics", "artifact"]);
+                assert!(artifact.is_file());
+            } else {
+                assert_eq!(events.borrow().as_slice(), ["metrics"]);
+                assert!(
+                    !artifact.exists(),
+                    "failed evidence must not publish success"
+                );
+                let panic = outcome.expect_err("threshold must panic");
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .expect("threshold panic message");
+                assert!(message.contains(*failed_name));
+            }
+        }
+    }
+}
+
+#[test]
+fn large_session_raw_diagnostics_are_bounded_and_numeric() {
+    let probe = SurfaceProbe {
+        view_samples_us: (0..80).collect(),
+        update_samples_us: (0..80).collect(),
+        ..SurfaceProbe::default()
+    };
+    let diagnostics = surface_sample_diagnostics("synthetic", &probe);
+    for field in ["view_samples_us", "update_samples_us"] {
+        let samples = diagnostics[field].as_array().expect("numeric samples");
+        assert_eq!(samples.len(), 32);
+        assert!(samples.iter().all(|sample| sample.as_u64().is_some()));
+    }
+    assert_eq!(diagnostics["truncated"], true);
 }
 
 #[test]
@@ -9276,27 +9406,30 @@ fn tui_perf_large_session_frame_budget_surfaces_emit_evidence() {
         ],
     });
 
-    for surface in evidence["surfaces"].as_array().expect("surfaces array") {
-        let name = surface["surface"].as_str().expect("surface name");
-        let view_p99_us = surface["timing_us"]["view_p99"].as_u64().expect("view p99");
-        let update_p99_us = surface["timing_us"]["update_p99"]
-            .as_u64()
-            .expect("update p99");
-        assert!(
-            view_p99_us < 250_000,
-            "{name} view p99 should stay under 250ms, got {view_p99_us}us"
-        );
-        assert!(
-            update_p99_us < 100_000,
-            "{name} update p99 should stay under 100ms, got {update_p99_us}us"
-        );
-    }
-
-    write_runtime_large_session_perf_json_artifact(&evidence);
     log_perf_test_event(
         "tui_perf_large_session_frame_budget_surfaces_emit_evidence",
-        "large_session_tui_frame_budget",
-        evidence,
+        "large_session_tui_raw_samples",
+        json!({
+            "schema": "pi.test.large_session_tui_samples.v1",
+            "redaction": {"payloads_included": false},
+            "surfaces": [
+                surface_sample_diagnostics("conversation_viewport_and_tool_preview", &conversation_probe),
+                surface_sample_diagnostics("model_selector_large_filtered_empty", &model_probe),
+                surface_sample_diagnostics("model_selector_empty_inventory", &empty_model_probe),
+                surface_sample_diagnostics("tree_session_navigation", &tree_probe),
+            ],
+        }),
+    );
+    finish_large_session_perf_evidence(
+        &evidence,
+        |metrics| {
+            log_perf_test_event(
+                "tui_perf_large_session_frame_budget_surfaces_emit_evidence",
+                "large_session_tui_frame_budget",
+                metrics.clone(),
+            );
+        },
+        write_runtime_large_session_perf_json_artifact,
     );
 }
 

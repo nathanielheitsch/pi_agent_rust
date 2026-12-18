@@ -294,7 +294,7 @@ impl Invocation<'_> {
         // One policy-checked jobs admission plus all image reads must fit before
         // entering any host. No prefix read occurs on an over-budget request.
         if request.path_count().saturating_add(1)
-            > MAX_TOOL_CALLS.saturating_sub(self.tool_receipts.len())
+            > MAX_TOOL_CALLS.saturating_sub(self.native_receipts.len())
         {
             return Err("PI_MODEL_JOB_CALL_LIMIT: jobs admission and image reads exceed this cell's host-call budget".into());
         }

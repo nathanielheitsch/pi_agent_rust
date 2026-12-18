@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 #[cfg(test)]
 use crate::model::ContentBlock;
 use crate::tools::{ProcessCleanupMode, ProcessGuard, Tool, ToolEffects, ToolOutput, ToolUpdate};
+use futures::StreamExt;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Stdio};
@@ -40,6 +41,358 @@ const DEFAULT_CELL_TIMEOUT_SECS: u64 = 30;
 
 /// Bound outstanding native console frames independently of capture storage.
 const JS_OUTPUT_QUEUE: usize = 8;
+const MAX_JS_NATIVE_READS_IN_FLIGHT: usize = 4;
+// A cell can retain at most64 correlated native attempts plus four async-host
+// requests in flight; this transport window leaves headroom to observe sync
+// refusals without gating on the four-read capacity.
+const MAX_JS_BRIDGE_SLOTS: usize = 128;
+const MAX_JS_BRIDGE_INPUT_BYTES: usize = 256 * 1024;
+const MAX_JS_RETAINED_BRIDGE_INPUT_BYTES: usize = 1024 * 1024;
+const JS_MAX_RETAINED_BRIDGE_RESULTS: usize = 4 * 1024 * 1024;
+const JS_MAX_BRIDGE_ERROR_BYTES: usize = 1024 * 1024;
+const JS_LIMIT_REPLY: &str = "EVAL_BRIDGE_LIMIT: concurrent result byte budget exceeded";
+const JS_MIXED_MODE_REFUSAL: &str = "EVAL_BRIDGE_MIXED_MODE: await outstanding asynchronous tool calls before using synchronous helpers";
+
+enum JsBridgeOutcome {
+    Plain(std::result::Result<String, String>),
+    Native(judgment::HostCallCompletion),
+    Failed {
+        receipt_index: usize,
+        reason: String,
+    },
+    LimitExceeded,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Track distinct native-settlement, consumer-delivery/ACK/discard, receipt-application and result-credit facts without conflating their lifetimes."
+)]
+/// State ownership: `sent` is NOT consumer acknowledgement; `delivery_discarded` is NOT
+/// native settlement; prefix retirement releases retained credits. These flags control
+/// resource/credit ownership and must never be conflated.
+struct JsBridgeReplySlot {
+    id: u64,
+    reply: std::sync::mpsc::Sender<std::result::Result<String, String>>,
+    delivery_ack: Option<std::sync::mpsc::Receiver<()>>,
+    input_bytes: usize,
+    result_budgeted: bool,
+    pending_call: Option<judgment::JsHostReservation>,
+    outcome: Option<JsBridgeOutcome>,
+    native_read: bool,
+    native_settled: bool,
+    sent: bool,
+    delivery_done: bool,
+    delivery_discarded: bool,
+    retained_bytes: usize,
+    error_reserve_bytes: usize,
+    accounted: bool,
+    receipt_applied: bool,
+}
+
+enum JsSchedulerEvent {
+    Admission {
+        id: u64,
+        result: judgment::HostCallAdmissionResult,
+    },
+    ReadComplete {
+        id: u64,
+        completion: judgment::HostCallCompletion,
+    },
+    BarrierHostComplete {
+        id: u64,
+        completion: judgment::HostCallCompletion,
+    },
+    SessionCheck(std::result::Result<(), Error>),
+    DispatchSessionCheck(std::result::Result<(), Error>),
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep receipt projection, prefix-budgeted delivery, ACK observation and prefix retirement together in this non-awaiting accounting pass."
+)]
+fn flush_js_bridge_replies(
+    slots: &mut std::collections::VecDeque<JsBridgeReplySlot>,
+    judgments: &judgment::Invocation<'_>,
+    retained_result_bytes: &mut usize,
+    retained_input_bytes: &mut usize,
+) -> bool {
+    let mut overflowed = false;
+    for index in 0..slots.len() {
+        if slots[index].accounted {
+            continue;
+        }
+        let Some(outcome) = slots[index].outcome.take() else {
+            continue;
+        };
+        if slots[index].delivery_discarded {
+            match outcome {
+                JsBridgeOutcome::Native(completion) => {
+                    let _ = judgments.complete_host_call(completion);
+                }
+                JsBridgeOutcome::Failed {
+                    receipt_index,
+                    reason,
+                } => {
+                    judgments.fail_host_call(receipt_index, &reason);
+                }
+                JsBridgeOutcome::Plain(_) | JsBridgeOutcome::LimitExceeded => {}
+            }
+            slots[index].accounted = true;
+            slots[index].receipt_applied = true;
+            continue;
+        }
+        if matches!(&outcome, JsBridgeOutcome::LimitExceeded) {
+            slots[index].outcome = Some(JsBridgeOutcome::LimitExceeded);
+            continue;
+        }
+        let reserved_before = slots
+            .iter()
+            .map(|slot| slot.error_reserve_bytes)
+            .sum::<usize>();
+        let newly_reserved = if slots[index].result_budgeted {
+            let mut bytes = 0_usize;
+            for earlier in slots.iter_mut().take(index) {
+                if !earlier.sent && !earlier.accounted && earlier.error_reserve_bytes == 0 {
+                    earlier.error_reserve_bytes = JS_LIMIT_REPLY.len();
+                    bytes = bytes.saturating_add(JS_LIMIT_REPLY.len());
+                }
+            }
+            bytes
+        } else {
+            0
+        };
+        let slot = &mut slots[index];
+        let mut defer_limit_error = false;
+        let result = match outcome {
+            JsBridgeOutcome::Native(completion) => {
+                slot.receipt_applied = true;
+                judgments.complete_host_call(completion)
+            }
+            JsBridgeOutcome::Failed {
+                receipt_index,
+                reason,
+            } => {
+                judgments.fail_host_call(receipt_index, &reason);
+                Err(reason)
+            }
+            JsBridgeOutcome::Plain(result) => result,
+            JsBridgeOutcome::LimitExceeded => {
+                unreachable!("limit marker handled before projection") // ubs:ignore[rust.ownership.unreachable-macro] -- The earlier LimitExceeded guard stores the marker and continues before this projection match.
+            }
+        };
+        let mut result = result;
+        if slot.result_budgeted
+            && let Err(error) = &mut result
+            && error.len() > JS_MAX_BRIDGE_ERROR_BYTES
+        {
+            let mut end = JS_MAX_BRIDGE_ERROR_BYTES;
+            while !error.is_char_boundary(end) {
+                end -= 1;
+            }
+            error.truncate(end);
+        }
+        if slot.result_budgeted {
+            let bytes = result.as_ref().map_or_else(String::len, String::len);
+            let own_reserve = slot.error_reserve_bytes;
+            let reserve = reserved_before
+                .saturating_sub(own_reserve)
+                .saturating_add(newly_reserved);
+            defer_limit_error = retained_result_bytes
+                .saturating_add(reserve)
+                .saturating_add(bytes)
+                > JS_MAX_RETAINED_BRIDGE_RESULTS;
+            overflowed |= defer_limit_error;
+        }
+        if defer_limit_error {
+            drop(result);
+            slot.error_reserve_bytes = 0;
+            slot.outcome = Some(JsBridgeOutcome::LimitExceeded);
+            slot.accounted = true;
+            slot.receipt_applied = true;
+            continue;
+        }
+        let bytes = result.as_ref().map_or_else(String::len, String::len);
+        slot.error_reserve_bytes = 0;
+        *retained_result_bytes = retained_result_bytes.saturating_add(bytes);
+        slot.retained_bytes = bytes;
+        slot.accounted = true;
+        slot.receipt_applied = true;
+        slot.outcome = Some(JsBridgeOutcome::Plain(result));
+    }
+    for index in 0..slots.len() {
+        let reserved = slots
+            .iter()
+            .map(|item| item.error_reserve_bytes)
+            .sum::<usize>();
+        let slot = &mut slots[index];
+        if slot.sent {
+            continue;
+        }
+        if matches!(&slot.outcome, Some(JsBridgeOutcome::LimitExceeded)) {
+            let message = JS_LIMIT_REPLY;
+            if slot.result_budgeted
+                && retained_result_bytes
+                    .saturating_add(reserved)
+                    .saturating_add(message.len())
+                    > JS_MAX_RETAINED_BRIDGE_RESULTS
+            {
+                break;
+            }
+            if slot.error_reserve_bytes > 0 {
+                slot.error_reserve_bytes = 0;
+            }
+            slot.retained_bytes = message.len();
+            *retained_result_bytes = retained_result_bytes.saturating_add(message.len());
+            slot.outcome = Some(JsBridgeOutcome::Plain(Err(message.to_owned())));
+        }
+        if slot.outcome.is_none() {
+            break;
+        }
+        {
+            let outcome = slot.outcome.take().expect("ready slot outcome was checked");
+            let result = match outcome {
+                JsBridgeOutcome::Plain(result) => result,
+                JsBridgeOutcome::Native(_)
+                | JsBridgeOutcome::Failed { .. }
+                | JsBridgeOutcome::LimitExceeded => {
+                    unreachable!("native receipt outcomes are projected before send") // ubs:ignore[rust.ownership.unreachable-macro] -- The earlier projection or deferred-limit pass leaves only Plain outcomes eligible for this send.
+                }
+            };
+            match slot.reply.send(result) {
+                Ok(()) => slot.sent = true,
+                Err(error) => {
+                    slot.delivery_done = true;
+                    slot.delivery_discarded = true;
+                    slot.sent = true;
+                    overflowed = true;
+                    *retained_result_bytes =
+                        retained_result_bytes.saturating_sub(slot.retained_bytes);
+                    slot.retained_bytes = 0;
+                    drop(error.0);
+                }
+            }
+        }
+        if slot.sent && slot.delivery_ack.is_none() {
+            // A synchronous JS producer cannot issue its next bridge call
+            // until this response is consumed from its private receiver.
+            slot.delivery_done = true;
+        }
+    }
+    for slot in slots.iter_mut() {
+        if !slot.delivery_done
+            && let Some(ack) = &slot.delivery_ack
+        {
+            match ack.try_recv() {
+                Ok(()) => {
+                    slot.delivery_done = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    slot.delivery_done = true;
+                    slot.delivery_discarded = true;
+                    overflowed = true;
+                    *retained_result_bytes =
+                        retained_result_bytes.saturating_sub(slot.retained_bytes);
+                    slot.retained_bytes = 0;
+                    if !slot.sent {
+                        slot.sent = true;
+                        slot.outcome = None;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+    while slots
+        .front()
+        .is_some_and(|slot| slot.sent && slot.delivery_done && slot.native_settled)
+    {
+        let slot = slots.pop_front().expect("front delivery slot exists");
+        *retained_result_bytes = retained_result_bytes.saturating_sub(slot.retained_bytes);
+        *retained_input_bytes = retained_input_bytes.saturating_sub(slot.input_bytes);
+    }
+    overflowed
+}
+
+fn revoke_queued_bridge_operations(
+    slots: &mut std::collections::VecDeque<JsBridgeReplySlot>,
+    judgments: &judgment::Invocation<'_>,
+) {
+    for slot in slots {
+        if slot.pending_call.is_none() {
+            continue;
+        }
+        match slot.pending_call.take().expect("queued call exists") {
+            judgment::JsHostReservation::Native(reserved) => {
+                let index = reserved.receipt_index();
+                let reason = "EVAL_BRIDGE_LIMIT: queued native work was revoked";
+                judgments.fail_host_call(index, reason);
+                if !slot.delivery_discarded && !slot.sent {
+                    slot.outcome = Some(JsBridgeOutcome::Failed {
+                        receipt_index: index,
+                        reason: reason.into(),
+                    });
+                }
+                slot.receipt_applied = true;
+            }
+            judgment::JsHostReservation::Dispatch { .. } => {
+                if !slot.delivery_discarded && !slot.sent {
+                    slot.outcome = Some(JsBridgeOutcome::Plain(Err(
+                        "EVAL_BRIDGE_LIMIT: queued bridge work was revoked".into(),
+                    )));
+                }
+            }
+        }
+        slot.native_settled = true;
+    }
+}
+
+fn refuse_mixed_mode_call(
+    bridge: js_kernel::JsBridgeRequest,
+    ledger: &judgment::NativeReceiptLedger,
+    session: Option<&str>,
+) {
+    if !bridge.input_valid {
+        let _ = bridge.reply.send(Err(
+            "EVAL_BRIDGE_INPUT: expected JSON object arguments".into()
+        ));
+        return;
+    }
+    let native_attempt = match judgment::validate_js_host_call(&bridge.tool, &bridge.input, true) {
+        Ok(native_attempt) => native_attempt,
+        Err(error) => {
+            let _ = bridge.reply.send(Err(error));
+            return;
+        }
+    };
+    if !native_attempt {
+        let _ = bridge.reply.send(Err(JS_MIXED_MODE_REFUSAL.to_owned()));
+        return;
+    }
+    if bridge.input_bytes > MAX_JS_BRIDGE_INPUT_BYTES {
+        let _ = bridge.reply.send(Err(
+            "EVAL_BRIDGE_LIMIT: bridge input exceeds its byte budget".into(),
+        ));
+        return;
+    }
+    let reserved =
+        match judgment::reserve_js_host_call(ledger, session, true, bridge.tool, bridge.input) {
+            Ok(judgment::JsHostReservation::Native(reserved)) => reserved,
+            Ok(judgment::JsHostReservation::Dispatch { .. }) => {
+                let _ = bridge.reply.send(Err(JS_MIXED_MODE_REFUSAL.to_owned()));
+                return;
+            }
+            Err(error) => {
+                let _ = bridge.reply.send(Err(error));
+                return;
+            }
+        };
+    let completion = judgment::HostCallCompletion::refusal(
+        reserved.receipt_index(),
+        JS_MIXED_MODE_REFUSAL.to_owned(),
+    );
+    let _ = ledger.complete(completion);
+    let _ = bridge.reply.send(Err(JS_MIXED_MODE_REFUSAL.to_owned()));
+}
 
 struct PyKernel {
     child: ProcessGuard,
@@ -281,6 +634,8 @@ impl EvalTool {
         };
         let deadline = Instant::now() + timeout;
         let owner = crate::agent_cx::AgentCx::for_current_or_request();
+        let native_ledger = judgments.native_receipt_ledger();
+        let native_session = judgments.native_session();
         let (output_tx, output_rx) = std::sync::mpsc::sync_channel(JS_OUTPUT_QUEUE);
         let reply_rx = kernel
             .submit_source_with_output(
@@ -291,88 +646,687 @@ impl EvalTool {
             )
             .map_err(|err| Error::tool("eval", format!("EVAL_IO: {err}")))?;
 
+        let mut reply_slots: std::collections::VecDeque<JsBridgeReplySlot> =
+            std::collections::VecDeque::new();
+        let mut next_bridge_id = 0_u64;
+        let mut work = futures::stream::FuturesUnordered::<
+            std::pin::Pin<Box<dyn std::future::Future<Output = JsSchedulerEvent> + Send + '_>>,
+        >::new();
+        work.push(Box::pin(async {
+            asupersync::time::sleep(asupersync::time::wall_now(), Duration::from_millis(15)).await;
+            JsSchedulerEvent::SessionCheck(session_guard.check_tool().await)
+        }));
+        let mut session_watch_active = true;
+        let mut session_error: Option<Error> = None;
+        let mut cancellation_error: Option<Error> = None;
+        let mut deferred_event: Option<JsSchedulerEvent> = None;
+        let mut ready_burst = 0_usize;
+        let mut admission_pending = false;
+        let mut barrier_pending = false;
+        let mut barrier_session_check_pending = false;
+        let mut barrier_session_checked = false;
+        let mut barrier_host: Option<(u64, judgment::ReservedHostCall)> = None;
+        let mut barrier_bridge: Option<(u64, String, Value)> = None;
+        let mut stop_read_admission = false;
+        let mut retained_result_bytes = 0_usize;
+        let mut retained_input_bytes = 0_usize;
+        let mut pending_response: Option<js_kernel::JsCellResponse> = None;
         let mut response = loop {
-            owner.checkpoint().map_err(|_| {
-                Error::tool(
-                    "eval",
-                    "EVAL_CANCELLED; EVAL_STATE_RESET: JavaScript kernel discarded",
-                )
-            })?;
-            session_guard.check_tool().await?;
-            let received = drain_js_console(&output_rx, capture)?;
-            capture.publish(false);
-            // Callbacks may cancel or switch sessions. Observe both before
-            // admitting a bridge, even with a continuously ready producer.
-            owner.checkpoint().map_err(|_| {
-                Error::tool(
-                    "eval",
-                    "EVAL_CANCELLED; EVAL_STATE_RESET: JavaScript kernel discarded",
-                )
-            })?;
-            session_guard.check_tool().await?;
-            if let Ok(bridge) = kernel.bridge.try_recv() {
-                // At most one queue's worth of frames can precede this bridge.
-                // Publish them before entering a potentially slow native tool.
-                drain_js_console(&output_rx, capture)?;
-                capture.publish(true);
-                owner.checkpoint().map_err(|_| {
+            if owner.checkpoint().is_err() {
+                cancellation_error.get_or_insert_with(|| {
                     Error::tool(
                         "eval",
                         "EVAL_CANCELLED; EVAL_STATE_RESET: JavaScript kernel discarded",
                     )
-                })?;
-                session_guard.check_tool().await?;
-                let mut pending = Box::pin(judgments.dispatch(self, &bridge.tool, bridge.input));
-                let reply = loop {
-                    // An async JS timer can print while its tool request is in
-                    // flight. Keep draining instead of blocking that producer.
-                    session_guard.check_tool().await?;
-                    drain_js_console(&output_rx, capture)?;
-                    capture.publish(false);
-                    owner.checkpoint().map_err(|_| {
+                });
+                stop_read_admission = true;
+            }
+            stop_read_admission |= flush_js_bridge_replies(
+                &mut reply_slots,
+                judgments,
+                &mut retained_result_bytes,
+                &mut retained_input_bytes,
+            );
+            if stop_read_admission {
+                revoke_queued_bridge_operations(&mut reply_slots, judgments);
+            }
+            let received = drain_js_console(&output_rx, capture)?;
+            capture.publish(false);
+
+            // Always observe transport before checking read capacity or a
+            // barrier. A synchronous Agent call can otherwise sit behind the
+            // very acknowledgments it blocks the JS thread from pumping.
+            while reply_slots.len() < MAX_JS_BRIDGE_SLOTS {
+                let Ok(bridge) = kernel.bridge.try_recv() else {
+                    break;
+                };
+                stop_read_admission |= flush_js_bridge_replies(
+                    &mut reply_slots,
+                    judgments,
+                    &mut retained_result_bytes,
+                    &mut retained_input_bytes,
+                );
+                next_bridge_id = next_bridge_id.wrapping_add(1);
+                let id = next_bridge_id;
+                let input_bytes = bridge.input_bytes;
+                let agent_host = judgments.host().is_some();
+                if agent_host && !bridge.input_valid {
+                    let _ = bridge.reply.send(Err(
+                        "EVAL_BRIDGE_INPUT: expected JSON object arguments".into(),
+                    ));
+                    continue;
+                }
+                if agent_host
+                    && (input_bytes > MAX_JS_BRIDGE_INPUT_BYTES
+                        || retained_input_bytes.saturating_add(input_bytes)
+                            > MAX_JS_RETAINED_BRIDGE_INPUT_BYTES)
+                {
+                    let _ = bridge.reply.send(Err(
+                        "EVAL_BRIDGE_LIMIT: bridge input exceeds its byte budget".into(),
+                    ));
+                    continue;
+                }
+                let async_work_outstanding = reply_slots
+                    .iter()
+                    .any(|slot| slot.delivery_ack.is_some() && !slot.delivery_done);
+                if bridge.delivery_ack.is_none()
+                    && judgments.host().is_some()
+                    && async_work_outstanding
+                {
+                    refuse_mixed_mode_call(bridge, &native_ledger, native_session.as_deref());
+                    continue;
+                }
+                if stop_read_admission {
+                    let _ = bridge.reply.send(Err(
+                        "EVAL_BRIDGE_LIMIT: queued bridge operations were revoked".into(),
+                    ));
+                    continue;
+                }
+                let input_charge = if agent_host { input_bytes } else { 0 };
+                retained_input_bytes = retained_input_bytes.saturating_add(input_charge);
+                let reservation = judgment::reserve_js_host_call(
+                    &native_ledger,
+                    native_session.as_deref(),
+                    agent_host,
+                    bridge.tool,
+                    bridge.input,
+                );
+                let (pending_call, outcome, native_settled) = match reservation {
+                    Ok(call) => (Some(call), None, false),
+                    Err(error) => (None, Some(JsBridgeOutcome::Plain(Err(error))), true),
+                };
+                reply_slots.push_back(JsBridgeReplySlot {
+                    id,
+                    reply: bridge.reply,
+                    delivery_ack: bridge.delivery_ack,
+                    input_bytes: input_charge,
+                    result_budgeted: agent_host,
+                    pending_call,
+                    outcome,
+                    native_read: false,
+                    native_settled,
+                    sent: false,
+                    delivery_done: false,
+                    delivery_discarded: false,
+                    retained_bytes: 0,
+                    error_reserve_bytes: 0,
+                    accounted: false,
+                    receipt_applied: false,
+                });
+            }
+
+            let event = if let Some(event) = deferred_event.take() {
+                Some(event)
+            } else if work.is_empty() {
+                None
+            } else {
+                match futures::poll!(work.next()) {
+                    std::task::Poll::Ready(event) => event,
+                    std::task::Poll::Pending => None,
+                }
+            };
+            if let Some(event) = event {
+                ready_burst = ready_burst.saturating_add(1);
+                match event {
+                    JsSchedulerEvent::SessionCheck(Ok(())) => {
+                        if cancellation_error.is_none() && session_error.is_none() {
+                            work.push(Box::pin(async {
+                                asupersync::time::sleep(
+                                    asupersync::time::wall_now(),
+                                    Duration::from_millis(15),
+                                )
+                                .await;
+                                JsSchedulerEvent::SessionCheck(session_guard.check_tool().await)
+                            }));
+                        } else {
+                            session_watch_active = false;
+                        }
+                    }
+                    JsSchedulerEvent::SessionCheck(Err(error)) => {
+                        session_watch_active = false;
+                        session_error = Some(error);
+                        stop_read_admission = true;
+                    }
+                    JsSchedulerEvent::DispatchSessionCheck(Ok(())) => {
+                        barrier_session_check_pending = false;
+                        barrier_session_checked = true;
+                    }
+                    JsSchedulerEvent::DispatchSessionCheck(Err(error)) => {
+                        barrier_session_check_pending = false;
+                        session_error = Some(error);
+                        stop_read_admission = true;
+                        if let Some((id, _, _)) = barrier_bridge.take()
+                            && let Some(slot) = reply_slots.iter_mut().find(|slot| slot.id == id)
+                        {
+                            slot.outcome = Some(JsBridgeOutcome::Plain(Err(
+                                "EVAL_SESSION_CHANGED: original eval session is no longer active"
+                                    .into(),
+                            )));
+                            slot.native_settled = true;
+                        }
+                        barrier_pending = false;
+                    }
+                    JsSchedulerEvent::Admission { id, result } => {
+                        admission_pending = false;
+                        match result {
+                            judgment::HostCallAdmissionResult::Ready(ready) => match *ready {
+                                judgment::HostCallAdmission::Read {
+                                    reserved,
+                                    admission,
+                                } => {
+                                    if pending_response.is_some() || stop_read_admission {
+                                        if let Some(slot) =
+                                            reply_slots.iter_mut().find(|slot| slot.id == id)
+                                        {
+                                            slot.native_read = false;
+                                            slot.outcome = Some(JsBridgeOutcome::Failed {
+                                                receipt_index: reserved.receipt_index(),
+                                                reason: "EVAL_BRIDGE_CANCELLED: native read was not started after admission closed".into(),
+                                            });
+                                            slot.native_settled = true;
+                                        }
+                                    } else {
+                                        let host = judgments
+                                            .host()
+                                            .expect("reserved native call has its captured host");
+                                        let runner = async move {
+                                            JsSchedulerEvent::ReadComplete {
+                                                id,
+                                                completion:
+                                                    judgment::Invocation::run_admitted_host_call(
+                                                        reserved, admission, host,
+                                                    )
+                                                    .await,
+                                            }
+                                        };
+                                        work.push(Box::pin(owner.with_current(runner)));
+                                    }
+                                }
+                                judgment::HostCallAdmission::Barrier(reserved) => {
+                                    if let Some(slot) =
+                                        reply_slots.iter_mut().find(|slot| slot.id == id)
+                                    {
+                                        slot.native_read = false;
+                                        if pending_response.is_some() || stop_read_admission {
+                                            slot.outcome = Some(JsBridgeOutcome::Failed {
+                                                receipt_index: reserved.receipt_index(),
+                                                reason: "EVAL_BRIDGE_CANCELLED: barrier was not started after admission closed".into(),
+                                            });
+                                            slot.native_settled = true;
+                                        }
+                                    }
+                                    if pending_response.is_some() || stop_read_admission {
+                                        // A released admission token is never allowed to
+                                        // become a delayed serial call after cell return.
+                                    } else {
+                                        barrier_pending = true;
+                                        barrier_host = Some((id, reserved));
+                                    }
+                                }
+                            },
+                            judgment::HostCallAdmissionResult::Failed(completion) => {
+                                if let Some(slot) =
+                                    reply_slots.iter_mut().find(|slot| slot.id == id)
+                                {
+                                    slot.native_read = false;
+                                    slot.outcome = Some(JsBridgeOutcome::Native(completion));
+                                    slot.native_settled = true;
+                                }
+                            }
+                        }
+                    }
+                    JsSchedulerEvent::ReadComplete { id, completion } => {
+                        if let Some(slot) = reply_slots.iter_mut().find(|slot| slot.id == id) {
+                            slot.outcome = Some(JsBridgeOutcome::Native(completion));
+                            slot.native_settled = true;
+                        }
+                    }
+                    JsSchedulerEvent::BarrierHostComplete { id, completion } => {
+                        if let Some(slot) = reply_slots.iter_mut().find(|slot| slot.id == id) {
+                            slot.outcome = Some(JsBridgeOutcome::Native(completion));
+                            slot.native_settled = true;
+                        }
+                        barrier_pending = false;
+                    }
+                }
+            }
+            stop_read_admission |= flush_js_bridge_replies(
+                &mut reply_slots,
+                judgments,
+                &mut retained_result_bytes,
+                &mut retained_input_bytes,
+            );
+            if stop_read_admission {
+                revoke_queued_bridge_operations(&mut reply_slots, judgments);
+            }
+
+            if pending_response.is_some() {
+                stop_read_admission = true;
+                if let Some((id, reserved)) = barrier_host.take() {
+                    if let Some(slot) = reply_slots.iter_mut().find(|slot| slot.id == id) {
+                        slot.outcome = Some(JsBridgeOutcome::Failed {
+                            receipt_index: reserved.receipt_index(),
+                            reason:
+                                "EVAL_BRIDGE_CANCELLED: cell completed before queued call admission"
+                                    .into(),
+                        });
+                        slot.native_settled = true;
+                    }
+                    barrier_pending = false;
+                }
+                if let Some((id, _, _)) = barrier_bridge.take() {
+                    if let Some(slot) = reply_slots.iter_mut().find(|slot| slot.id == id) {
+                        slot.outcome = Some(JsBridgeOutcome::Plain(Err(
+                            "EVAL_BRIDGE_CANCELLED: cell completed before queued bridge dispatch"
+                                .into(),
+                        )));
+                        slot.native_settled = true;
+                    }
+                    barrier_pending = false;
+                }
+                for slot in &mut reply_slots {
+                    if let Some(pending_call) = slot.pending_call.take() {
+                        match pending_call {
+                            judgment::JsHostReservation::Native(reserved) => {
+                                slot.outcome = Some(JsBridgeOutcome::Failed {
+                                    receipt_index: reserved.receipt_index(),
+                                    reason: "EVAL_BRIDGE_CANCELLED: cell completed before queued host call admission".into(),
+                                });
+                            }
+                            judgment::JsHostReservation::Dispatch { .. } => {
+                                slot.outcome = Some(JsBridgeOutcome::Plain(Err(
+                                    "EVAL_BRIDGE_CANCELLED: cell completed before queued bridge dispatch".into(),
+                                )));
+                            }
+                        }
+                        slot.native_settled = true;
+                    }
+                }
+                stop_read_admission |= flush_js_bridge_replies(
+                    &mut reply_slots,
+                    judgments,
+                    &mut retained_result_bytes,
+                    &mut retained_input_bytes,
+                );
+            }
+
+            let active_read_slots = reply_slots.iter().filter(|slot| slot.native_read).count();
+            if active_read_slots == 0
+                && stop_read_admission
+                && let Some((id, _, _)) = barrier_bridge.take()
+            {
+                if let Some(slot) = reply_slots.iter_mut().find(|slot| slot.id == id) {
+                    slot.outcome = Some(JsBridgeOutcome::Plain(Err(
+                        "EVAL_BRIDGE_LIMIT: queued bridge operations were revoked".into(),
+                    )));
+                    slot.native_settled = true;
+                }
+                barrier_pending = false;
+            }
+            if active_read_slots == 0
+                && let Some((id, reserved)) = barrier_host.take()
+            {
+                if stop_read_admission || pending_response.is_some() {
+                    if let Some(slot) = reply_slots.iter_mut().find(|slot| slot.id == id) {
+                        slot.outcome = Some(JsBridgeOutcome::Failed {
+                            receipt_index: reserved.receipt_index(),
+                            reason: "EVAL_BRIDGE_CANCELLED: queued barrier was revoked".into(),
+                        });
+                        slot.native_settled = true;
+                    }
+                    barrier_pending = false;
+                } else {
+                    let host = judgments
+                        .host()
+                        .expect("reserved barrier has its captured host");
+                    let runner = async move {
+                        JsSchedulerEvent::BarrierHostComplete {
+                            id,
+                            completion: judgment::Invocation::run_barrier_host_call(reserved, host)
+                                .await,
+                        }
+                    };
+                    work.push(Box::pin(owner.with_current(runner)));
+                }
+            }
+
+            if !barrier_pending
+                && barrier_host.is_none()
+                && !admission_pending
+                && active_read_slots < MAX_JS_NATIVE_READS_IN_FLIGHT
+                && !stop_read_admission
+                && let Some(index) = reply_slots
+                    .iter()
+                    .position(|slot| slot.pending_call.is_some())
+            {
+                let id = reply_slots[index].id;
+                let pending_call = reply_slots[index]
+                    .pending_call
+                    .take()
+                    .expect("selected bridge call was reserved at intake");
+                // Publish output before a barrier can enter a slow native tool.
+                drain_js_console(&output_rx, capture)?;
+                capture.publish(true);
+                if owner.checkpoint().is_err() {
+                    cancellation_error.get_or_insert_with(|| {
                         Error::tool(
                             "eval",
                             "EVAL_CANCELLED; EVAL_STATE_RESET: JavaScript kernel discarded",
                         )
-                    })?;
-                    session_guard.check_tool().await?;
+                    });
+                    stop_read_admission = true;
+                }
+                match pending_call {
+                    judgment::JsHostReservation::Native(reserved) => {
+                        let receipt_index = reserved.receipt_index();
+                        if stop_read_admission || pending_response.is_some() {
+                            reply_slots[index].outcome = Some(JsBridgeOutcome::Failed {
+                                receipt_index,
+                                reason: "EVAL_BRIDGE_LIMIT: queued native reads were cancelled after result budget exhaustion".into(),
+                            });
+                            reply_slots[index].native_settled = true;
+                        } else if let Some(host) = judgments.host() {
+                            reply_slots[index].native_read = true;
+                            admission_pending = true;
+                            let runner = async move {
+                                JsSchedulerEvent::Admission {
+                                    id,
+                                    result: judgment::Invocation::admit_host_call(reserved, host)
+                                        .await,
+                                }
+                            };
+                            work.push(Box::pin(owner.with_current(runner)));
+                        } else {
+                            reply_slots[index].outcome = Some(JsBridgeOutcome::Failed {
+                                receipt_index,
+                                reason: "EVAL_BRIDGE_UNAVAILABLE: native host disappeared".into(),
+                            });
+                            reply_slots[index].native_settled = true;
+                        }
+                    }
+                    judgment::JsHostReservation::Dispatch { tool, input } => {
+                        if stop_read_admission || pending_response.is_some() {
+                            reply_slots[index].outcome = Some(JsBridgeOutcome::Plain(Err(
+                                "EVAL_BRIDGE_LIMIT: queued bridge operations were revoked".into(),
+                            )));
+                            reply_slots[index].native_settled = true;
+                        } else {
+                            barrier_pending = true;
+                            barrier_bridge = Some((id, tool, input));
+                        }
+                    }
+                }
+            }
+
+            let active_read_slots = reply_slots.iter().filter(|slot| slot.native_read).count();
+            if active_read_slots == 0
+                && barrier_bridge.is_some()
+                && !barrier_session_check_pending
+                && !barrier_session_checked
+                && !stop_read_admission
+            {
+                drain_js_console(&output_rx, capture)?;
+                capture.publish(true);
+                if owner.checkpoint().is_err() {
+                    cancellation_error.get_or_insert_with(|| {
+                        Error::tool(
+                            "eval",
+                            "EVAL_CANCELLED; EVAL_STATE_RESET: JavaScript kernel discarded",
+                        )
+                    });
+                    stop_read_admission = true;
+                }
+                if !stop_read_admission {
+                    barrier_session_check_pending = true;
+                    let runner = async {
+                        JsSchedulerEvent::DispatchSessionCheck(session_guard.check_tool().await)
+                    };
+                    work.push(Box::pin(owner.with_current(runner)));
+                }
+            }
+            if active_read_slots == 0
+                && barrier_session_checked
+                && let Some((id, tool, input)) = barrier_bridge.take()
+            {
+                barrier_session_checked = false;
+                if stop_read_admission {
+                    if let Some(slot) = reply_slots.iter_mut().find(|slot| slot.id == id) {
+                        slot.outcome = Some(JsBridgeOutcome::Plain(Err(
+                            "EVAL_BRIDGE_LIMIT: queued bridge operations were revoked".into(),
+                        )));
+                        slot.native_settled = true;
+                    }
+                    barrier_pending = false;
+                    continue;
+                }
+                let agent_host = judgments.host().is_some();
+                let dispatch = judgments.dispatch(self, &tool, input);
+                let mut pending = Box::pin(lifecycle::wait_in_session(
+                    &owner,
+                    deadline,
+                    session_guard,
+                    dispatch,
+                ));
+                let reply = loop {
+                    drain_js_console(&output_rx, capture)?;
+                    capture.publish(false);
+                    if owner.checkpoint().is_err() {
+                        cancellation_error.get_or_insert_with(|| {
+                            Error::tool(
+                                "eval",
+                                "EVAL_CANCELLED; EVAL_STATE_RESET: JavaScript kernel discarded",
+                            )
+                        });
+                        stop_read_admission = true;
+                    }
                     let sleeper = Box::pin(asupersync::time::sleep(
                         asupersync::time::wall_now(),
-                        Duration::from_millis(15),
+                        Duration::from_millis(1),
                     ));
                     match futures::future::select(pending, sleeper).await {
-                        futures::future::Either::Left((reply, _)) => break reply,
-                        futures::future::Either::Right(((), operation)) => pending = operation,
+                        futures::future::Either::Left((reply, _)) => {
+                            break match reply {
+                                Ok(reply) => reply,
+                                Err(stop) => Err(format!(
+                                    "{}: original eval session is no longer active",
+                                    stop.code()
+                                )),
+                            };
+                        }
+                        futures::future::Either::Right(((), operation)) => {
+                            pending = operation;
+                            if let std::task::Poll::Ready(Some(event)) = futures::poll!(work.next())
+                            {
+                                match event {
+                                    JsSchedulerEvent::SessionCheck(Ok(())) => {
+                                        work.push(Box::pin(async {
+                                            asupersync::time::sleep(
+                                                asupersync::time::wall_now(),
+                                                Duration::from_millis(15),
+                                            )
+                                            .await;
+                                            JsSchedulerEvent::SessionCheck(
+                                                session_guard.check_tool().await,
+                                            )
+                                        }));
+                                    }
+                                    JsSchedulerEvent::SessionCheck(Err(error)) => {
+                                        session_watch_active = false;
+                                        session_error = Some(error);
+                                        stop_read_admission = true;
+                                    }
+                                    other => deferred_event = Some(other),
+                                }
+                            }
+                            while let Ok(bridge) = kernel.bridge.try_recv() {
+                                if bridge.delivery_ack.is_none() && agent_host {
+                                    refuse_mixed_mode_call(
+                                        bridge,
+                                        &native_ledger,
+                                        native_session.as_deref(),
+                                    );
+                                } else if stop_read_admission {
+                                    let _ = bridge.reply.send(Err(
+                                        "EVAL_BRIDGE_LIMIT: queued bridge operations were revoked"
+                                            .into(),
+                                    ));
+                                } else {
+                                    next_bridge_id = next_bridge_id.wrapping_add(1);
+                                    let input_bytes =
+                                        if agent_host { bridge.input_bytes } else { 0 };
+                                    if agent_host && !bridge.input_valid {
+                                        let _ = bridge.reply.send(Err(
+                                            "EVAL_BRIDGE_INPUT: expected JSON object arguments"
+                                                .into(),
+                                        ));
+                                        continue;
+                                    }
+                                    if agent_host
+                                        && (bridge.input_bytes > MAX_JS_BRIDGE_INPUT_BYTES
+                                            || retained_input_bytes.saturating_add(input_bytes)
+                                                > MAX_JS_RETAINED_BRIDGE_INPUT_BYTES)
+                                    {
+                                        let _ = bridge.reply.send(Err(
+                                            "EVAL_BRIDGE_LIMIT: bridge input exceeds its byte budget".into(),
+                                        ));
+                                        continue;
+                                    }
+                                    retained_input_bytes =
+                                        retained_input_bytes.saturating_add(input_bytes);
+                                    let reservation = judgment::reserve_js_host_call(
+                                        &native_ledger,
+                                        native_session.as_deref(),
+                                        agent_host,
+                                        bridge.tool,
+                                        bridge.input,
+                                    );
+                                    let (pending_call, outcome, native_settled) = match reservation
+                                    {
+                                        Ok(call) => (Some(call), None, false),
+                                        Err(error) => {
+                                            (None, Some(JsBridgeOutcome::Plain(Err(error))), true)
+                                        }
+                                    };
+                                    reply_slots.push_back(JsBridgeReplySlot {
+                                        id: next_bridge_id,
+                                        reply: bridge.reply,
+                                        delivery_ack: bridge.delivery_ack,
+                                        input_bytes,
+                                        result_budgeted: agent_host,
+                                        pending_call,
+                                        outcome,
+                                        native_read: false,
+                                        native_settled,
+                                        sent: false,
+                                        delivery_done: false,
+                                        delivery_discarded: false,
+                                        retained_bytes: 0,
+                                        error_reserve_bytes: 0,
+                                        accounted: false,
+                                        receipt_applied: false,
+                                    });
+                                }
+                            }
+                        }
                     }
                 };
-                session_guard.check_tool().await?;
-                let _ = bridge.reply.send(reply);
+                if let Some(slot) = reply_slots.iter_mut().find(|slot| slot.id == id) {
+                    slot.outcome = Some(JsBridgeOutcome::Plain(reply));
+                    slot.native_settled = true;
+                }
+                barrier_pending = false;
             }
-            match reply_rx.try_recv() {
-                Ok(response) => break response,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    if Instant::now() > deadline + Duration::from_secs(5) {
-                        return Err(Error::tool(
-                            "eval",
-                            "EVAL_TIMEOUT: js kernel wedged past its budget; kernel \
-                             discarded — state was lost, next cell starts fresh",
-                        ));
+            stop_read_admission |= flush_js_bridge_replies(
+                &mut reply_slots,
+                judgments,
+                &mut retained_result_bytes,
+                &mut retained_input_bytes,
+            );
+
+            if pending_response.is_none() {
+                match reply_rx.try_recv() {
+                    Ok(value) => pending_response = Some(value),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        pending_response = Some(js_kernel::JsCellResponse {
+                            ok: false,
+                            console: String::new(),
+                            result: None,
+                            error: Some("EVAL_KERNEL_CRASH: the js kernel exited mid-cell — state was lost, next cell starts fresh".into()),
+                            allocation_failure: false,
+                            displays: Vec::new(),
+                        });
                     }
-                    // Bound each drain batch and yield even under continuous
-                    // output/fast bridges so the whole-cell watchdog can run.
-                    asupersync::time::sleep(
-                        asupersync::time::wall_now(),
-                        Duration::from_millis(if received == 0 { 15 } else { 1 }),
-                    )
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if pending_response.is_some()
+                && work.len() == usize::from(session_watch_active)
+                && reply_slots.is_empty()
+                && barrier_bridge.is_none()
+                && barrier_host.is_none()
+            {
+                if let Some(error) = session_error.take() {
+                    return Err(error);
+                }
+                break pending_response
+                    .take()
+                    .expect("completed JS response exists");
+            }
+            if (session_error.is_some() || cancellation_error.is_some())
+                && work.len() == usize::from(session_watch_active)
+                && reply_slots.is_empty()
+                && barrier_bridge.is_none()
+                && barrier_host.is_none()
+                && let Some(error) = session_error.take().or_else(|| cancellation_error.take())
+            {
+                return Err(error);
+            }
+            if Instant::now() > deadline + Duration::from_secs(5) {
+                return Err(Error::tool(
+                    "eval",
+                    "EVAL_TIMEOUT: js kernel wedged past its budget; kernel discarded — state was lost, next cell starts fresh",
+                ));
+            }
+            // Poll all borrowed host futures regularly while timers and console
+            // output remain live. No host task is detached from this cell.
+            if ready_burst >= 8 {
+                asupersync::time::sleep(asupersync::time::wall_now(), Duration::from_millis(1))
                     .await;
+                ready_burst = 0;
+            } else if !work.is_empty() {
+                let next = Box::pin(work.next());
+                let tick = Box::pin(asupersync::time::sleep(
+                    asupersync::time::wall_now(),
+                    Duration::from_millis(15),
+                ));
+                if let futures::future::Either::Left((event, _)) =
+                    futures::future::select(next, tick).await
+                {
+                    deferred_event = event;
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return Err(Error::tool(
-                        "eval",
-                        "EVAL_KERNEL_CRASH: the js kernel exited mid-cell — state was \
-                         lost, next cell starts fresh",
-                    ));
-                }
+            } else if received == 0 {
+                asupersync::time::sleep(asupersync::time::wall_now(), Duration::from_millis(15))
+                    .await;
             }
         };
         // The native sink closes before this reply. Drain all remaining frames
@@ -685,128 +1639,15 @@ impl Tool for EvalTool {
     }
 
     fn description(&self) -> &str {
-        "Run a Python or JavaScript cell in a persistent kernel. Cells execute \
-         one at a time within this session and return the final expression. \
-         Set kernel_mode=per_call for a fresh private kernel, retired after \
-         this call without reading or resetting either session kernel. \
-         Set reset=true to discard the selected language's state before this \
-         cell; the other language is unaffected. Timeouts or crashes report \
-         state loss explicitly. POSIX Python may set soft_timeout_secs below \
-         timeout_secs to attempt interruption while retaining variables. The \
-         hard deadline remains unchanged; unsafe or wedged kernels are discarded. \
-         Python discovers active and project virtual environments before PATH; \
-         PI_EVAL_PYTHON explicitly selects an interpreter. Selection is retained \
-         with the kernel and reported in pythonRuntime result details. \
-         Rich output: Python display(value, mime=...) \
-         or JS display(value, mimeType) returns JSON, text, Markdown or PNG. \
-         PNG input is bytes/base64 (JS Uint8Array/base64), never a path or URL. \
-         Both kernels stream stdout/stderr live; large console output retains a \
-         labelled bounded head/tail rather than filling session memory. \
-         Python %pip install --managed <packages> installs into private \
-         kernel-local storage without losing variables or changing system \
-         Python. Reset discards managed packages; installation time counts \
-         against timeout_secs. Plain %pip install keeps normal pip behavior. \
-         Set output_path to a new workspace-relative .jsonl file to retain \
-         complete received console frames on disk (64 MiB encoded limit). \
-         JavaScript can await import('./helper.js') for local .js/.mjs ES modules \
-         inside this workspace; imports in %load scripts resolve beside the script. \
-         Module state is cached until reset. No package, network or Node imports. \
-         In either language await tool.call(name, args) calls an enabled Agent \
-         tool and returns text; await tool.result(name, args) preserves native \
-         content blocks, details and isError. Every nested call uses the current \
-         approval, plan, extension-hook and secrets policies. At most 64 host \
-         calls per cell, all within this cell's deadline; eval and xdev cannot \
-         be called recursively. Call discoverable tools by their actual names. \
-         Standalone embeddings retain only the local read/grep/find/ls bridge. \
-         When subagent and jobs are enabled, await agent(prompt, options) in JS \
-         or await agent(prompt, **options) in Python starts a native background \
-         subagent. Retain its handle across cells to check status, read output, \
-         wait or cancel; await wait(handles) returns ordered native results. \
-         Set keepAlive:true in JS or keep_alive=True in Python to retain one \
-         live child conversation; await worker.send(prompt) queues a follow-up \
-         and returns a handle pinned to that turn. await worker.close() cancels \
-         its running and queued turns. await workpool({agent,concurrency}) in JS \
-         or await workpool(agent=...,concurrency=...) in Python creates a lazy \
-         native pool; await pool.push([prompts]) atomically admits a batch and \
-         returns fixed item handles. One session job owns 1-8 reusable workers. \
-         pool.items retains handles; await pool.peek() or pool.status() returns \
-         one bounded summary manifest. Use item.output() or item.wait() for full \
-         results. await pool.finish() seals admission and returns the aggregate \
-         job; await pool.wait() seals and waits for all accepted work to drain. \
-         await pool.close() cancels running and queued work. Pools admit at most \
-         32 items with fixed total lifetimes; split pushes above 256 KiB encoded. \
-         Native results survive kernel reset; jobs list exposes recovery IDs. \
-         Await every pool command. Each operation \
-         uses the current cell's host and policy. JS handles can be retained on \
-         globalThis; all waits remain within the current cell's deadline. \
-         Native call receipts are included in result details. For typed judgments, \
-         set judge_model={provider,model} for this cell, then call \
-         __pi_judge through tool.call with {state,questions,images?} and parse its JSON. \
-         Questions use bool/choice/score rubrics. images is an array of local paths \
-         or {type:'image',data:base64,mimeType}; detail may only be omitted or auto. \
-         PNG/JPEG/GIF/WebP require host/catalog-declared image support, at most \
-         4 images, 4.5 MiB decoded per image and 8 MiB encoded per request. Paths \
-         use the current Agent's enabled read tool, policy and host-call budget; \
-         standalone bindings must embed images. Text privacy excludes image \
-         pixels and metadata. For independent states call __pi_judge_batch through \
-         tool.call with {states,questions,concurrency?,images?}. Batch images is \
-         a map of exact state keys or zero-based array index strings to image \
-         arrays, with a 16 MiB encoded total. All attachments are prepared before \
-         any model request. \
-         states is an array or keyed object of 1-16 states; concurrency is 1-8 \
-         (default 4). Parse the JSON and check allOk or each items entry's ok \
-         before using its verdict; ordinary item failures retain successful peers. \
-         Single judgments and batch items share 16 reserved attempts per cell; \
-         ordinary batches keep the original cell deadline. \
-         No model fallback or tools within a judgment request. \
-         General text-only one-shot completion uses __pi_complete through tool.call \
-         with {prompt,system?,max_tokens?,schema?}, returning JSON with text and \
-         usage. Optional schema is a bounded object/boolean JSON Schema; valid \
-         terminal JSON also returns data and schemaValid=true. Use data for \
-         typed extraction. Invalid schemas fail before model admission; bad \
-         output, duplicate keys and prose wrappers fail without repair/retry. \
-         External schema resources are refused; privacy must preserve the schema. \
-         It uses the same judge_model/host binding, privacy and original cell \
-         deadline; max_tokens may only lower the host ceiling (at most 4096). \
-         Completions and judgments share the 16-attempt allowance. No history \
-         or tools are passed to these completions. For retained model work use \
-         await completion(prompt, options), await judge(state, questions, options), \
-         or await judgeBatch(states, questions, options) in JS; Python uses \
-         keyword options and judge_batch. Retain the returned handle, then use \
-         wait(timeoutSeconds), output(), status(), done() or cancel() in a later \
-         cell. Completion wait returns text or schema data; judge wait returns \
-         answers; batch wait returns the aggregate. Mixed global wait accepts \
-         these handles too. Use output() or wait(timeout,false) in JS / \
-         wait(timeout,raise_errors=False) in Python to inspect failures. \
-         Batch handles also provide progress(): ordered completed verdicts, \
-         per-item errors, queued/running states and counts. Cancellation or \
-         task timeout retains the last screened progress with complete=false; \
-         it never turns unfinished items into verdicts or retries them. \
-         completion.attach(id), judge.attach(id) and judgeBatch.attach(id) / \
-         judge_batch.attach(id) recover known native jobs after reset. JS options \
-         use maxTokens/timeoutSeconds; Python uses max_tokens/timeout_seconds. \
-         No helper model tiers, retries, minOk or consuming result drains. The native \
-         bridge for explicitly retained work is available through tool.call: \
-         call __pi_model_complete_start, __pi_judge_start or __pi_judge_batch_start with \
-         the same fields and optional timeout_secs (1-600; default 60 for single \
-         calls and 300 for batches). These require the current Agent host and \
-         enabled jobs controls. All attachments, schemas and text privacy are \
-         prepared in the launching cell before any model request. The JSON \
-         acknowledgment contains jobId, operation and timeoutSeconds. Use jobs \
-         wait/cancel with jobId; completed results and attempt receipts are in \
-         the job's result.details. A mixed failed batch keeps ordered peer \
-         results with allOk=false. Running batches expose explicit progress \
-         wrappers; interrupted batches retain accepted partial evidence under \
-         an error wrapper, separate from the final model-result schema. \
-         Accepted jobs retain their selected model, \
-         prepared inputs and fixed deadline across cell completion or kernel \
-         reset; they never retain a tool host or replay failed work. Native \
-         attempt/usage receipts are included in result details. The separate \
-         __pi_complete_start operation accepts ordinary completion fields and \
-         returns a pi.completion.background.v1 acknowledgment with a jobId and \
-         fixed 60-second budget. Its settled job contains the plain completion \
-         envelope; use jobs directly for those handles. All admitted jobs \
-         survive kernel reset and stop during session shutdown."
+        "Run Python or JavaScript in a retained session or fresh per-call kernel. \
+         Call Agent tools with await tool.call(name,args), or await tool.result(name,args) \
+         for structured output; Agent-hosted calls keep current execution authority. \
+         Discover metadata with await tool.discover({query:'read',limit:16}) and \
+         await tool.describe('read'); discovery grants no permission and does not alter \
+         provider schema exposure. One-shot model work uses __pi_complete, __pi_judge or \
+         __pi_judge_batch through tool.call. Cells also support rich output, Python \
+         package installs and native jobs/workpools. Standalone kernels have no Agent \
+         catalogue. See docs/eval.md for APIs, bounds and detailed guides."
     }
 
     fn parameters(&self) -> Value {
@@ -933,6 +1774,539 @@ impl Tool for EvalTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reply_slot(
+        id: u64,
+        outcome: JsBridgeOutcome,
+        delivery_ack: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> (
+        JsBridgeReplySlot,
+        std::sync::mpsc::Receiver<std::result::Result<String, String>>,
+    ) {
+        let (reply, receiver) = std::sync::mpsc::channel();
+        (
+            JsBridgeReplySlot {
+                id,
+                reply,
+                delivery_ack,
+                input_bytes: 0,
+                result_budgeted: false,
+                pending_call: None,
+                outcome: Some(outcome),
+                native_read: false,
+                native_settled: true,
+                sent: false,
+                delivery_done: false,
+                delivery_discarded: false,
+                retained_bytes: 0,
+                error_reserve_bytes: 0,
+                accounted: false,
+                receipt_applied: false,
+            },
+            receiver,
+        )
+    }
+
+    #[test]
+    fn reply_flush_preserves_plain_failed_and_native_outcomes_until_delivery() {
+        let invocation = judgment::Invocation::new(None, &json!({}), None).unwrap();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let (first, first_rx) =
+            reply_slot(1, JsBridgeOutcome::Plain(Ok("plain".into())), Some(ack_rx));
+        let (second, second_rx) =
+            reply_slot(2, JsBridgeOutcome::Plain(Err("barrier error".into())), None);
+        let (third, third_rx) = reply_slot(
+            3,
+            JsBridgeOutcome::Failed {
+                receipt_index: 0,
+                reason: "admission failed".into(),
+            },
+            None,
+        );
+        let (fourth, fourth_rx) = reply_slot(
+            4,
+            JsBridgeOutcome::Native(judgment::HostCallCompletion::refusal(
+                0,
+                "native refusal".into(),
+            )),
+            None,
+        );
+        let mut slots = std::collections::VecDeque::from([first, second, third, fourth]);
+        let mut result_bytes = 0;
+        let mut input_bytes = 0;
+        assert!(!flush_js_bridge_replies(
+            &mut slots,
+            &invocation,
+            &mut result_bytes,
+            &mut input_bytes,
+        ));
+        assert_eq!(
+            slots.len(),
+            4,
+            "the first async body waits for consumer ack"
+        );
+        assert_eq!(first_rx.try_recv().unwrap(), Ok("plain".into()));
+        assert_eq!(second_rx.try_recv().unwrap(), Err("barrier error".into()));
+        assert_eq!(third_rx.try_recv().unwrap(), Err("admission failed".into()));
+        assert_eq!(
+            fourth_rx.try_recv().unwrap(),
+            Err("EVAL_TOOL_RECEIPT: native call receipt was unavailable".into())
+        );
+        ack_tx.send(()).unwrap();
+        flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes);
+        assert!(slots.is_empty());
+    }
+
+    #[test]
+    fn result_budget_accepts_exact_ceiling_and_defers_overflow_error_until_credit_returns() {
+        let invocation = judgment::Invocation::new(None, &json!({}), None).unwrap();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let (first, first_rx) = reply_slot(
+            1,
+            JsBridgeOutcome::Plain(Ok("x".repeat(JS_MAX_RETAINED_BRIDGE_RESULTS))),
+            Some(ack_rx),
+        );
+        let (second_ack_tx, second_ack_rx) = std::sync::mpsc::channel();
+        let (second, second_rx) = reply_slot(
+            2,
+            JsBridgeOutcome::Plain(Ok("next".into())),
+            Some(second_ack_rx),
+        );
+        let mut slots = std::collections::VecDeque::from([first, second]);
+        slots[0].result_budgeted = true;
+        slots[1].result_budgeted = true;
+        let mut result_bytes = 0;
+        let mut input_bytes = 0;
+        assert!(flush_js_bridge_replies(
+            &mut slots,
+            &invocation,
+            &mut result_bytes,
+            &mut input_bytes,
+        ));
+        assert_eq!(result_bytes, JS_MAX_RETAINED_BRIDGE_RESULTS);
+        assert_eq!(
+            first_rx.try_recv().unwrap().unwrap().len(),
+            JS_MAX_RETAINED_BRIDGE_RESULTS
+        );
+        assert!(
+            second_rx.try_recv().is_err(),
+            "overflow response waits for available result credit"
+        );
+        ack_tx.send(()).unwrap();
+        // The ACK sweep and the subsequent limit-reply delivery are separate
+        // flush passes, so the first pass after the ack releases the first body
+        // and the second pass delivers the deferred limit reply.
+        flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes);
+        assert_eq!(result_bytes, 0, "first body credit is released once acked");
+        flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes);
+        assert_eq!(
+            result_bytes,
+            "EVAL_BRIDGE_LIMIT: concurrent result byte budget exceeded".len(),
+            "limit-reply charge is retained while the deferred recipient has not acked"
+        );
+        // The deferred recipient consumes the limit reply while its charge is
+        // still retained, before acknowledging it.
+        assert_eq!(
+            second_rx.try_recv().unwrap(),
+            Err("EVAL_BRIDGE_LIMIT: concurrent result byte budget exceeded".into())
+        );
+        assert_eq!(
+            result_bytes,
+            "EVAL_BRIDGE_LIMIT: concurrent result byte budget exceeded".len(),
+            "charge stays retained until the recipient acknowledges the reply"
+        );
+        assert_eq!(
+            slots.len(),
+            1,
+            "unacknowledged slot still owns the queue before its ack"
+        );
+        // Explicit no-new-overflow check while waiting on the second ack:
+        // a flush with no new completions must not report overflow again.
+        assert!(
+            !flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes),
+            "no new overflow signal while the deferred slot awaits its ack"
+        );
+        second_ack_tx.send(()).unwrap();
+        flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes);
+        assert_eq!(
+            result_bytes, 0,
+            "prefix retirement releases every credit after ack"
+        );
+        assert!(
+            slots.is_empty(),
+            "prefix retirement empties the settled queue"
+        );
+    }
+
+    #[test]
+    fn mixed_success_and_error_results_fill_budget_without_retaining_overflow_body() {
+        let invocation = judgment::Invocation::new(None, &json!({}), None).unwrap();
+        let (first_ack_tx, first_ack_rx) = std::sync::mpsc::channel();
+        let (second_ack_tx, second_ack_rx) = std::sync::mpsc::channel();
+        let (first, first_rx) = reply_slot(
+            1,
+            JsBridgeOutcome::Plain(Ok("s".repeat(3 * 1024 * 1024))),
+            Some(first_ack_rx),
+        );
+        let (second, second_rx) = reply_slot(
+            2,
+            JsBridgeOutcome::Plain(Err("e".repeat(1024 * 1024))),
+            Some(second_ack_rx),
+        );
+        let (third_ack_tx, third_ack_rx) = std::sync::mpsc::channel();
+        let (third, third_rx) = reply_slot(
+            3,
+            JsBridgeOutcome::Plain(Ok("overflow body".into())),
+            Some(third_ack_rx),
+        );
+        let mut slots = std::collections::VecDeque::from([first, second, third]);
+        for slot in &mut slots {
+            slot.result_budgeted = true;
+        }
+        let mut result_bytes = 0;
+        let mut input_bytes = 0;
+        assert!(flush_js_bridge_replies(
+            &mut slots,
+            &invocation,
+            &mut result_bytes,
+            &mut input_bytes,
+        ));
+        assert_eq!(result_bytes, JS_MAX_RETAINED_BRIDGE_RESULTS);
+        assert_eq!(first_rx.try_recv().unwrap().unwrap().len(), 3 * 1024 * 1024);
+        assert_eq!(
+            second_rx.try_recv().unwrap().unwrap_err().len(),
+            1024 * 1024
+        );
+        assert!(third_rx.try_recv().is_err());
+        first_ack_tx.send(()).unwrap();
+        second_ack_tx.send(()).unwrap();
+        flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes);
+        assert_eq!(
+            result_bytes, 0,
+            "first two bodies release their credits after ack"
+        );
+        // The ACK sweep and the subsequent limit-reply delivery are separate
+        // flush passes, so the deferred charge is still unacknowledged here.
+        flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes);
+        assert_eq!(
+            result_bytes,
+            "EVAL_BRIDGE_LIMIT: concurrent result byte budget exceeded".len(),
+            "limit-reply charge is retained while the overflow recipient has not acked"
+        );
+        // The overflow recipient consumes the limit reply while its charge
+        // is still retained, before acknowledging it.
+        assert_eq!(
+            third_rx.try_recv().unwrap(),
+            Err("EVAL_BRIDGE_LIMIT: concurrent result byte budget exceeded".into())
+        );
+        assert_eq!(
+            result_bytes,
+            "EVAL_BRIDGE_LIMIT: concurrent result byte budget exceeded".len(),
+            "charge stays retained until the overflow recipient acknowledges"
+        );
+        third_ack_tx.send(()).unwrap();
+        flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes);
+        assert_eq!(
+            result_bytes, 0,
+            "prefix retirement releases every credit after ack"
+        );
+        assert!(
+            slots.is_empty(),
+            "prefix retirement empties the settled queue"
+        );
+    }
+
+    #[test]
+    fn reverse_completion_reserves_head_error_credit_at_full_budget() {
+        let invocation = judgment::Invocation::new(None, &json!({}), None).unwrap();
+        let (head_ack_tx, head_ack_rx) = std::sync::mpsc::channel();
+        let (head, head_rx) = reply_slot(
+            1,
+            JsBridgeOutcome::Plain(Ok("head".into())),
+            Some(head_ack_rx),
+        );
+        let mut head = head;
+        head.outcome = None;
+        let (later, later_rx) = reply_slot(
+            2,
+            JsBridgeOutcome::Plain(Ok("x".repeat(JS_MAX_RETAINED_BRIDGE_RESULTS))),
+            None,
+        );
+        let mut slots = std::collections::VecDeque::from([head, later]);
+        for slot in &mut slots {
+            slot.result_budgeted = true;
+        }
+        let mut result_bytes = 0;
+        let mut input_bytes = 0;
+        assert!(flush_js_bridge_replies(
+            &mut slots,
+            &invocation,
+            &mut result_bytes,
+            &mut input_bytes
+        ));
+        assert!(
+            head_rx.try_recv().is_err(),
+            "unresolved head preserves input ordering"
+        );
+        assert!(
+            later_rx.try_recv().is_err(),
+            "full out-of-order body is dropped before retention"
+        );
+        assert_eq!(result_bytes, 0);
+        assert_eq!(slots[0].error_reserve_bytes, JS_LIMIT_REPLY.len());
+        slots[0].outcome = Some(JsBridgeOutcome::Plain(Ok("head".into())));
+        assert!(!flush_js_bridge_replies(
+            &mut slots,
+            &invocation,
+            &mut result_bytes,
+            &mut input_bytes
+        ));
+        assert_eq!(head_rx.try_recv().unwrap(), Ok("head".into()));
+        assert_eq!(later_rx.try_recv().unwrap(), Err(JS_LIMIT_REPLY.into()));
+        assert_eq!(result_bytes, "head".len() + JS_LIMIT_REPLY.len());
+        head_ack_tx.send(()).unwrap();
+        flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes);
+        assert!(slots.is_empty());
+        assert_eq!(result_bytes, 0);
+    }
+
+    #[test]
+    fn oversized_head_uses_reserved_error_credit_after_reverse_completion() {
+        let invocation = judgment::Invocation::new(None, &json!({}), None).unwrap();
+        let (head, head_rx) = reply_slot(1, JsBridgeOutcome::Plain(Ok("pending".into())), None);
+        let mut head = head;
+        head.outcome = None;
+        let (later, later_rx) = reply_slot(
+            2,
+            JsBridgeOutcome::Plain(Ok("x".repeat(JS_MAX_RETAINED_BRIDGE_RESULTS))),
+            None,
+        );
+        let mut slots = std::collections::VecDeque::from([head, later]);
+        for slot in &mut slots {
+            slot.result_budgeted = true;
+        }
+        let mut result_bytes = 0;
+        let mut input_bytes = 0;
+        flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes);
+        assert_eq!(slots[0].error_reserve_bytes, JS_LIMIT_REPLY.len());
+        // Recreate the actual reverse completion order: the later result is
+        // already marked over budget while the earlier operation is pending.
+        // Fixture transport modeling only: the completed head body is strictly
+        // over the retained ceiling (ceiling + 1), so its projection cannot fit
+        // and must be dropped in favor of the reserved limit-reply credit. The
+        // exact-ceiling acceptance boundary is covered by the unchanged
+        // single_exact_four_mib_result_keeps_credit_until_ack and
+        // result_budget_accepts_exact_ceiling_and_defers_overflow_error_until_credit_returns
+        // tests.
+        slots[0].outcome = Some(JsBridgeOutcome::Plain(Ok(
+            "x".repeat(JS_MAX_RETAINED_BRIDGE_RESULTS + 1)
+        )));
+        assert!(flush_js_bridge_replies(
+            &mut slots,
+            &invocation,
+            &mut result_bytes,
+            &mut input_bytes
+        ));
+        assert_eq!(head_rx.try_recv().unwrap(), Err(JS_LIMIT_REPLY.into()));
+        assert_eq!(later_rx.try_recv().unwrap(), Err(JS_LIMIT_REPLY.into()));
+    }
+
+    #[test]
+    fn disconnected_consumer_discards_unsent_credit_but_keeps_active_slot() {
+        let invocation = judgment::Invocation::new(None, &json!({}), None).unwrap();
+        let (_head_ack_tx, head_ack_rx) = std::sync::mpsc::channel();
+        let (mut head, _head_rx) = reply_slot(
+            1,
+            JsBridgeOutcome::Plain(Ok("pending".into())),
+            Some(head_ack_rx),
+        );
+        head.outcome = None;
+        let (later_ack_tx, later_ack_rx) = std::sync::mpsc::channel();
+        drop(later_ack_tx);
+        let (mut later, _later_rx) = reply_slot(
+            2,
+            JsBridgeOutcome::Plain(Ok("x".repeat(JS_MAX_RETAINED_BRIDGE_RESULTS))),
+            Some(later_ack_rx),
+        );
+        later.native_read = true;
+        later.native_settled = false;
+        let mut slots = std::collections::VecDeque::from([head, later]);
+        for slot in &mut slots {
+            slot.result_budgeted = true;
+        }
+        let mut result_bytes = 0;
+        let mut input_bytes = 0;
+        assert!(flush_js_bridge_replies(
+            &mut slots,
+            &invocation,
+            &mut result_bytes,
+            &mut input_bytes
+        ));
+        assert_eq!(
+            result_bytes, 0,
+            "discarded unsent body and its credit are released"
+        );
+        assert!(slots[1].delivery_discarded);
+        assert!(
+            slots[1].native_read,
+            "disconnect does not retire active native work"
+        );
+        assert!(
+            slots.iter().any(|slot| slot.id == 2),
+            "active slot remains owned until settled"
+        );
+    }
+
+    #[test]
+    fn single_exact_four_mib_result_keeps_credit_until_ack() {
+        let invocation = judgment::Invocation::new(None, &json!({}), None).unwrap();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let (mut slot, receiver) = reply_slot(
+            1,
+            JsBridgeOutcome::Plain(Ok("x".repeat(JS_MAX_RETAINED_BRIDGE_RESULTS))),
+            Some(ack_rx),
+        );
+        slot.result_budgeted = true;
+        let mut slots = std::collections::VecDeque::from([slot]);
+        let mut result_bytes = 0;
+        let mut input_bytes = 0;
+        assert!(!flush_js_bridge_replies(
+            &mut slots,
+            &invocation,
+            &mut result_bytes,
+            &mut input_bytes
+        ));
+        assert_eq!(
+            receiver.try_recv().unwrap().unwrap().len(),
+            JS_MAX_RETAINED_BRIDGE_RESULTS
+        );
+        assert_eq!(result_bytes, JS_MAX_RETAINED_BRIDGE_RESULTS);
+        ack_tx.send(()).unwrap();
+        flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes);
+        assert_eq!(result_bytes, 0);
+        assert!(slots.is_empty());
+    }
+
+    #[test]
+    fn mixed_refusal_claims_the_native_attempt_ledger_at_sixty_three() {
+        let input = json!({"name":"read","args":{"path":"fixture"}});
+        let input_bytes = serde_json::to_vec(&input).unwrap().len();
+        let ledger = judgment::NativeReceiptLedger::default();
+        for index in 0..63 {
+            ledger
+                .reserve(
+                    "read".into(),
+                    json!({"path":index}),
+                    false,
+                    Some("owner".into()),
+                )
+                .unwrap();
+        }
+        assert_eq!(ledger.len(), 63);
+        let (reply, received) = std::sync::mpsc::channel();
+        refuse_mixed_mode_call(
+            js_kernel::JsBridgeRequest {
+                tool: "__pi_tool_result".into(),
+                input: input.clone(),
+                input_valid: true,
+                input_bytes,
+                reply,
+                delivery_ack: None,
+            },
+            &ledger,
+            Some("owner"),
+        );
+        assert_eq!(
+            received.try_recv().unwrap(),
+            Err(JS_MIXED_MODE_REFUSAL.into())
+        );
+        assert_eq!(ledger.len(), 64);
+        let receipts = ledger.snapshot();
+        assert_eq!(receipts[63]["status"], "failed");
+        let (reply, received_next) = std::sync::mpsc::channel();
+        refuse_mixed_mode_call(
+            js_kernel::JsBridgeRequest {
+                tool: "__pi_tool_result".into(),
+                input,
+                input_valid: true,
+                input_bytes,
+                reply,
+                delivery_ack: None,
+            },
+            &ledger,
+            Some("owner"),
+        );
+        // The channel stays connected: unwrap the transport receive FIRST,
+        // then assert the INNER application error. A transport disconnection
+        // cannot substitute for the ledger refusal. At 64 existing attempts
+        // the native ledger refuses with its own per-cell host-call limit,
+        // not the concurrent result byte budget message.
+        assert_eq!(
+            received_next.try_recv().unwrap(),
+            Err("EVAL_BRIDGE_LIMIT: at most 64 host tool calls per cell".into())
+        );
+        assert_eq!(ledger.len(), 64);
+    }
+
+    #[test]
+    fn retained_error_projection_is_bounded_and_discard_releases_credit() {
+        let invocation = judgment::Invocation::new(None, &json!({}), None).unwrap();
+        let (discard_tx, discard_rx) = std::sync::mpsc::channel();
+        let (mut slot, receiver) = reply_slot(
+            1,
+            JsBridgeOutcome::Plain(Err("e".repeat(JS_MAX_BRIDGE_ERROR_BYTES + 32))),
+            Some(discard_rx),
+        );
+        slot.result_budgeted = true;
+        let mut slots = std::collections::VecDeque::from([slot]);
+        let mut result_bytes = 0;
+        let mut input_bytes = 0;
+        assert!(!flush_js_bridge_replies(
+            &mut slots,
+            &invocation,
+            &mut result_bytes,
+            &mut input_bytes,
+        ));
+        assert_eq!(
+            receiver.try_recv().unwrap().unwrap_err().len(),
+            JS_MAX_BRIDGE_ERROR_BYTES
+        );
+        assert_eq!(result_bytes, JS_MAX_BRIDGE_ERROR_BYTES);
+        drop(discard_tx);
+        flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes);
+        assert!(slots.is_empty());
+        assert_eq!(result_bytes, 0);
+    }
+
+    #[test]
+    fn disconnected_consumer_does_not_retire_active_native_read_credit() {
+        let invocation = judgment::Invocation::new(None, &json!({}), None).unwrap();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let (mut slot, reply_rx) =
+            reply_slot(1, JsBridgeOutcome::Plain(Ok("late".into())), Some(ack_rx));
+        slot.native_read = true;
+        slot.native_settled = false;
+        slot.outcome = None;
+        slot.input_bytes = 17;
+        let mut slots = std::collections::VecDeque::from([slot]);
+        let mut result_bytes = 0;
+        let mut input_bytes = 17;
+        drop(ack_tx);
+        drop(reply_rx);
+        flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots.iter().filter(|slot| slot.native_read).count(), 1);
+        assert_eq!(
+            input_bytes, 17,
+            "consumer discard cannot release an active read"
+        );
+
+        slots[0].native_settled = true;
+        slots[0].outcome = Some(JsBridgeOutcome::Plain(Ok("late".into())));
+        flush_js_bridge_replies(&mut slots, &invocation, &mut result_bytes, &mut input_bytes);
+        assert!(slots.is_empty());
+        assert_eq!(input_bytes, 0);
+    }
 
     fn python_available() -> bool {
         std::process::Command::new("python3")

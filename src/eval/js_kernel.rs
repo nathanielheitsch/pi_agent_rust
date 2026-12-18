@@ -60,7 +60,13 @@ pub struct JsCellResponse {
 pub struct JsBridgeRequest {
     pub tool: String,
     pub input: Value,
+    /// Whether the transport parsed a JSON object before retaining the request.
+    pub input_valid: bool,
+    /// Original serialized argument payload size, charged before parsing.
+    pub input_bytes: usize,
     pub reply: Sender<Result<String, String>>,
+    /// Async-host receipt; dropped on discard and acknowledged after JS consumes it.
+    pub delivery_ack: Option<Receiver<()>>,
 }
 
 pub struct JsKernel {
@@ -332,12 +338,17 @@ fn install_globals(
                     "EVAL_TIMEOUT: cell owner expired",
                 ));
             }
-            let input: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+            let parsed = serde_json::from_str::<Value>(&payload);
+            let input_valid = parsed.as_ref().is_ok_and(Value::is_object);
+            let input = parsed.unwrap_or_else(|_| json!({}));
             let (reply_tx, reply_rx) = std::sync::mpsc::channel();
             tx.send(JsBridgeRequest {
                 tool,
+                input_bytes: payload.len(),
                 input,
+                input_valid,
                 reply: reply_tx,
+                delivery_ack: None,
             })
             .map_err(|_| {
                 rquickjs::Exception::throw_message(&ctx, "EVAL_BRIDGE_CLOSED: host disconnected")
@@ -371,6 +382,61 @@ fn install_globals(
                 grep: (pattern, extra) => __pi_bridge('grep', JSON.stringify({ pattern, ...(extra || {}) })),
                 find: (pattern, extra) => __pi_bridge('find', JSON.stringify({ pattern, ...(extra || {}) })),
                 ls: (path, extra) => __pi_bridge('ls', JSON.stringify({ path: path || '.', ...(extra || {}) })),
+                discover: async (options = {}) => {
+                    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+                        throw new TypeError('tool.discover expects an options object');
+                    }
+                    const allowed = ['query', 'limit', 'after'];
+                    if (Object.keys(options).some(key => !allowed.includes(key))) {
+                        throw new TypeError('EVAL_TOOL_CATALOG_INPUT: unknown discover option');
+                    }
+                    const byteLength = value => {
+                        let bytes = 0;
+                        for (const character of value) {
+                            const point = character.codePointAt(0);
+                            if (point >= 0xd800 && point <= 0xdfff) {
+                                throw new TypeError('EVAL_TOOL_CATALOG_INPUT: strings must be valid UTF-8');
+                            }
+                            bytes += point <= 0x7f ? 1 : point <= 0x7ff ? 2 : point <= 0xffff ? 3 : 4;
+                        }
+                        return bytes;
+                    };
+                    const boundedString = (value, field) => {
+                        if (typeof value !== 'string' || byteLength(value) > 128
+                            || /[\u0000-\u001f\u007f-\u009f]/u.test(value)) {
+                            throw new TypeError(`EVAL_TOOL_CATALOG_INPUT: ${field} must be a control-free string of at most 128 UTF-8 bytes`);
+                        }
+                    };
+                    for (const field of ['query', 'after']) {
+                        if (Object.prototype.hasOwnProperty.call(options, field)) boundedString(options[field], field);
+                    }
+                    const request = { ...options, action: 'list' };
+                    if (Object.prototype.hasOwnProperty.call(options, 'limit')) {
+                        const limit = options.limit;
+                        if (typeof limit !== 'number' || !Number.isInteger(limit) || limit <= 0) {
+                            throw new TypeError('EVAL_TOOL_CATALOG_INPUT: limit must be a positive integer');
+                        }
+                        request.limit = Math.min(limit, 32);
+                    }
+                    return JSON.parse(await globalThis.tool.call('__pi_tool_catalog', request));
+                },
+                describe: async (name) => {
+                    if (typeof name !== 'string' || !name.length || name.length > 128
+                        || /[\u0000-\u001f\u007f-\u009f]/u.test(name)) {
+                        throw new TypeError('EVAL_TOOL_CATALOG_INPUT: name must be a control-free string of at most 128 UTF-8 bytes');
+                    }
+                    let bytes = 0;
+                    for (const character of name) {
+                        const point = character.codePointAt(0);
+                        if (point >= 0xd800 && point <= 0xdfff) {
+                            throw new TypeError('EVAL_TOOL_CATALOG_INPUT: strings must be valid UTF-8');
+                        }
+                        bytes += point <= 0x7f ? 1 : point <= 0x7ff ? 2 : point <= 0xffff ? 3 : 4;
+                    }
+                    if (bytes > 128) throw new TypeError('EVAL_TOOL_CATALOG_INPUT: name must be a control-free string of at most 128 UTF-8 bytes');
+                    return JSON.parse(await globalThis.tool.call(
+                        '__pi_tool_catalog', { action: 'describe', name }));
+                },
             };",
         )
         .expect("tool wrapper");

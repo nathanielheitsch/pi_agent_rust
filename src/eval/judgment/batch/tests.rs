@@ -624,9 +624,12 @@ fn model_facing_discovery_describes_batch_results_and_shared_authority() {
     event("model-facing-contract");
     let tool = EvalTool::new(Path::new("."));
     let description = tool.description();
-    assert!(description.contains(BRIDGE_NAME));
-    assert!(description.contains("allOk"));
-    assert!(description.contains("16 reserved attempts"));
+    assert!(description.len() <= 1_200, "{} bytes", description.len());
+    assert!(description.contains("docs/eval.md"));
+    let guide = include_str!("../../../../docs/judgment.md");
+    assert!(guide.contains(BRIDGE_NAME));
+    assert!(guide.contains("allOk"));
+    assert!(guide.contains("16 judgment attempts per cell"));
     let schema = tool.parameters();
     assert!(
         schema["properties"]["judge_model"]["description"]

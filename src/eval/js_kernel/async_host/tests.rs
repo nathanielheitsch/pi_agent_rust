@@ -98,7 +98,7 @@ fn unawaited_operations_do_not_escape_the_cell() {
 }
 
 #[test]
-fn promise_all_bridge_requests_are_dispatched_in_order() {
+fn promise_all_bridge_requests_are_submitted_together_and_replied_in_order() {
     let kernel = JsKernel::spawn().unwrap();
     let response = kernel
         .submit(
@@ -108,17 +108,94 @@ fn promise_all_bridge_requests_are_dispatched_in_order() {
         .unwrap();
     let first = kernel.bridge.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(first.input["path"], "a");
-    assert!(
-        kernel.bridge.try_recv().is_err(),
-        "second async request must await first reply"
-    );
-    first.reply.send(Ok("A".into())).unwrap();
     let second = kernel.bridge.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(second.input["path"], "b");
+    assert!(kernel.bridge.try_recv().is_err());
     second.reply.send(Ok("B".into())).unwrap();
+    first.reply.send(Ok("A".into())).unwrap();
     let response = response.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(response.ok, "{:?}", response.error);
     assert_eq!(response.result.as_deref(), Some("[\"A\",\"B\"]"));
+}
+
+#[expect(
+    clippy::literal_string_with_formatting_args,
+    reason = "Literal braces belong to guest JS source code, not Rust formatting."
+)]
+#[test]
+fn native_async_host_caps_submissions_at_four_until_ordered_delivery() {
+    let kernel = JsKernel::spawn().unwrap();
+    let response = kernel
+        .submit(
+            "Promise.all(Array.from({length:5},(_,i)=>tool.call('read',{path:String(i)})))".into(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    let mut held = Vec::new();
+    for expected in 0..MAX_CALLS_IN_FLIGHT {
+        let call = kernel.bridge.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(call.input["path"], expected.to_string());
+        held.push(call);
+    }
+    assert!(kernel.bridge.try_recv().is_err(), "fifth call must wait");
+    // Completing the head frees one slot; a later completion cannot reorder
+    // guest settlement because the State queue drains replies from its front.
+    let first = held.remove(0);
+    first.reply.send(Ok("0".into())).unwrap();
+    let fifth = kernel.bridge.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(fifth.input["path"], "4");
+    for (index, call) in held.into_iter().enumerate() {
+        call.reply.send(Ok((index + 1).to_string())).unwrap();
+    }
+    fifth.reply.send(Ok("4".into())).unwrap();
+    let response = response.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(response.ok, "{:?}", response.error);
+    assert_eq!(
+        response.result.as_deref(),
+        Some("[\"0\",\"1\",\"2\",\"3\",\"4\"]")
+    );
+}
+
+#[test]
+fn completed_later_reply_keeps_its_input_charge_until_head_delivery() {
+    let mut state = state();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let first_payload = r#"{"path":"a"}"#;
+    let second_payload = r#"{"path":"b"}"#;
+    state.enqueue("read".into(), first_payload).unwrap();
+    state.enqueue("read".into(), second_payload).unwrap();
+    assert!(state.poll(&tx).unwrap().is_none());
+    let first = rx.try_recv().unwrap();
+    let second = rx.try_recv().unwrap();
+    let queued = state.queued_bytes;
+    second.reply.send(Ok("B".into())).unwrap();
+    assert!(state.poll(&tx).unwrap().is_none());
+    assert_eq!(state.queued_bytes, queued);
+    first.reply.send(Ok("A".into())).unwrap();
+    let first_event = state.poll(&tx).unwrap().unwrap();
+    let Event::Reply(id, Ok(_), Some(ack), bytes) = first_event else {
+        panic!("first reply event")
+    };
+    assert_eq!(id, 1);
+    assert_eq!(
+        state.queued_bytes, queued,
+        "submission does not release input credit"
+    );
+    ack.send(()).unwrap();
+    state.release_delivery(bytes);
+    assert_eq!(
+        state.queued_bytes,
+        queued - first_payload.len(),
+        "captured consumer delivery releases the charge"
+    );
+    let second_event = state.poll(&tx).unwrap().unwrap();
+    let Event::Reply(id, Ok(_), Some(ack), bytes) = second_event else {
+        panic!("second reply event")
+    };
+    assert_eq!(id, 2);
+    ack.send(()).unwrap();
+    state.release_delivery(bytes);
+    assert_eq!(state.queued_bytes, 0);
 }
 
 #[test]
@@ -237,6 +314,53 @@ fn dropping_the_kernel_revokes_a_blocked_bridge_wait() {
     assert!(held.reply.send(Ok("late".into())).is_err());
 }
 
+#[expect(
+    clippy::literal_string_with_formatting_args,
+    reason = "Literal braces belong to guest JS source code, not Rust formatting."
+)]
+#[test]
+fn dropping_the_kernel_revokes_every_in_flight_async_bridge() {
+    let kernel = JsKernel::spawn().unwrap();
+    let response = kernel
+        .submit(
+            "Promise.all(Array.from({length:4},(_,i)=>tool.call('read',{path:String(i)})))".into(),
+            Instant::now() + Duration::from_secs(120),
+        )
+        .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..MAX_CALLS_IN_FLIGHT {
+        held.push(kernel.bridge.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+    // Keep every reply withheld and require the async retirement witness.
+    let held = held
+        .into_iter()
+        .map(|call| {
+            (
+                call.reply,
+                call.delivery_ack
+                    .expect("async bridge has a delivery ACK receiver"),
+            )
+        })
+        .collect::<Vec<_>>();
+    drop(kernel);
+    let retirement_deadline = Instant::now() + Duration::from_secs(5);
+    assert!(matches!(
+        response.recv_timeout(retirement_deadline.saturating_duration_since(Instant::now())),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+    // Result disconnection is not synchronous Drop completion. Each call's
+    // ACK must disconnect before its late reply can be rejected; successful
+    // consumption ACKs and timeouts both fail this discard-only fixture.
+    for (reply, acknowledgement) in held {
+        assert!(matches!(
+            acknowledgement
+                .recv_timeout(retirement_deadline.saturating_duration_since(Instant::now())),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(reply.send(Ok("late".into())).is_err());
+    }
+}
+
 #[test]
 fn recursive_microtasks_cannot_turn_timeout_into_success() {
     let kernel = JsKernel::spawn().unwrap();
@@ -297,6 +421,30 @@ fn native_bridge_byte_limits_and_shapes_are_checked_before_dispatch() {
 }
 
 #[test]
+fn input_credit_reuses_only_after_consumer_acknowledges_delivery() {
+    let mut state = state();
+    let payload = format!("{{\"x\":\"{}\"}}", "x".repeat(MAX_PAYLOAD - 8));
+    for _ in 0..MAX_QUEUED_BYTES / MAX_PAYLOAD {
+        state.enqueue("read".into(), &payload).unwrap();
+    }
+    assert!(state.enqueue("read".into(), "{}").is_err());
+    let (bridge, receiver) = std::sync::mpsc::channel();
+    assert!(state.poll(&bridge).unwrap().is_none());
+    let first = receiver.try_recv().unwrap();
+    first.reply.send(Err("policy denied".into())).unwrap();
+    let Event::Reply(_, Err(_), Some(ack), bytes) = state.poll(&bridge).unwrap().unwrap() else {
+        panic!("first ordered reply event")
+    };
+    assert!(
+        state.enqueue("read".into(), "{}").is_err(),
+        "sending the body does not release consumer credit"
+    );
+    ack.send(()).unwrap();
+    state.release_delivery(bytes);
+    state.enqueue("read".into(), "{}").unwrap();
+}
+
+#[test]
 fn native_ids_never_alias_across_cells_or_wrap() {
     let mut state = state();
     let old = state.schedule(0.0, false).unwrap();
@@ -318,6 +466,10 @@ fn native_retirement_drops_receivers_and_refuses_dispatch() {
     let held = rx.try_recv().unwrap();
     state.clear();
     assert!(held.reply.send(Ok("late".into())).is_err());
+    assert!(matches!(
+        held.delivery_ack.unwrap().try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
     assert!(state.poll(&tx).is_err());
     assert!(state.schedule(0.0, false).is_err());
 }

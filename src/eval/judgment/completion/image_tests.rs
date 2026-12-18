@@ -307,8 +307,8 @@ fn host_reads_share_native_receipts_and_preserve_text_privacy() {
         ))
         .unwrap();
     assert_eq!(host.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(call.tool_receipts.len(), 1);
-    assert_eq!(call.tool_receipts[0]["tool"], "read");
+    assert_eq!(call.native_receipt_snapshot().len(), 1);
+    assert_eq!(call.native_receipt_snapshot()[0]["tool"], "read");
     assert_eq!(call.receipts[0]["status"], "completed");
     let requests = provider.requests.lock().unwrap();
     let UserContent::Blocks(blocks) = &requests[0] else {
@@ -317,7 +317,8 @@ fn host_reads_share_native_receipts_and_preserve_text_privacy() {
     assert_eq!(blocks.len(), 3);
     assert!(matches!(&blocks[0], ContentBlock::Text(text) if text.text == "screened"));
     assert!(!reply.contains(PNG));
-    let receipt = serde_json::to_string(&(&call.receipts, &call.tool_receipts)).unwrap();
+    let native_receipts = call.native_receipt_snapshot();
+    let receipt = serde_json::to_string(&(&call.receipts, &native_receipts)).unwrap();
     assert!(
         !receipt.contains(PNG)
             && !receipt.contains("screen.png")

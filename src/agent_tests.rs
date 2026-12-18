@@ -2,6 +2,7 @@
 mod tests {
     use super::extensions_integration_tests::PiAiCaptureProvider;
     use super::*;
+    use crate::tools::ToolInvocationHost;
     use crate::auth::AuthCredential;
     use crate::provider::{InputType, Model, ModelCost};
     use asupersync::runtime::RuntimeBuilder;
@@ -12,6 +13,96 @@ mod tests {
     use std::path::Path;
     use std::pin::Pin;
     use std::sync::{Arc as StdArc, Mutex as StdTestMutex};
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct EvalReadFixture {
+        executions: Arc<AtomicUsize>,
+        name: String,
+        description: String,
+        parameters: serde_json::Value,
+        extension: bool,
+    }
+
+    struct PendingEvalReadFixture {
+        started: StdTestMutex<Option<futures::channel::oneshot::Sender<()>>>,
+        entered: Arc<AtomicUsize>,
+        disposed: Arc<AtomicUsize>,
+        completed: Arc<AtomicUsize>,
+    }
+
+    struct PendingExecutionDropGuard {
+        disposed: Arc<AtomicUsize>,
+    }
+
+    impl Drop for PendingExecutionDropGuard {
+        fn drop(&mut self) {
+            self.disposed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    #[allow(clippy::unnecessary_literal_bound)]
+    impl Tool for PendingEvalReadFixture {
+        fn name(&self) -> &str { "read" }
+        fn label(&self) -> &str { "pending read" }
+        fn description(&self) -> &str { "held read for cancellation disposition" }
+        fn parameters(&self) -> serde_json::Value { json!({"type":"object"}) }
+        fn effects(&self) -> ToolEffects { ToolEffects::read() }
+
+        async fn execute(
+            &self,
+            _tool_call_id: &str,
+            _input: serde_json::Value,
+            _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        ) -> Result<ToolOutput> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let started = { self.started.lock().expect("fixture lock").take() };
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
+            let _drop_guard = PendingExecutionDropGuard { disposed: Arc::clone(&self.disposed) };
+            let result = std::future::pending::<Result<ToolOutput>>().await;
+            self.completed.fetch_add(1, Ordering::SeqCst);
+            result
+        }
+    }
+
+    #[async_trait]
+    #[allow(clippy::unnecessary_literal_bound)]
+    impl Tool for EvalReadFixture {
+        fn name(&self) -> &str { &self.name }
+        fn label(&self) -> &str { "eval read fixture" }
+        fn description(&self) -> &str { &self.description }
+        fn parameters(&self) -> serde_json::Value { self.parameters.clone() }
+        fn effects(&self) -> ToolEffects { ToolEffects::read() }
+        fn effects_for_input(&self, input: &serde_json::Value) -> ToolEffects {
+            if input.get("path").and_then(serde_json::Value::as_str)
+                == Some("rememberedCredentialValue123456")
+            {
+                ToolEffects::write()
+            } else {
+                ToolEffects::read()
+            }
+        }
+        fn origin(&self) -> crate::tools::ToolOrigin {
+            if self.extension { crate::tools::ToolOrigin::Extension } else { crate::tools::ToolOrigin::BuiltIn }
+        }
+
+        async fn execute(
+            &self,
+            _tool_call_id: &str,
+            _input: serde_json::Value,
+            _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        ) -> Result<ToolOutput> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput {
+                content: vec![ContentBlock::Text(TextContent::new("native read result"))],
+                details: Some(json!({"fixture":"eval-read"})),
+                is_error: false,
+            })
+        }
+    }
 
     fn user_message(text: &str) -> Message {
         Message::User(UserMessage {
@@ -7256,13 +7347,71 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
 
     #[test]
     fn eval_host_rejects_recursive_dispatch_and_bounds_native_calls() {
+        // Observe actual execution of the real read tool, not reservations.
+        struct WitnessedReadTool {
+            inner: crate::tools::ReadTool,
+            executions: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl Tool for WitnessedReadTool {
+            fn name(&self) -> &str {
+                self.inner.name()
+            }
+            fn label(&self) -> &str {
+                self.inner.label()
+            }
+            fn description(&self) -> &str {
+                self.inner.description()
+            }
+            fn parameters(&self) -> serde_json::Value {
+                self.inner.parameters()
+            }
+            fn effects(&self) -> ToolEffects {
+                self.inner.effects()
+            }
+            fn effects_for_input(&self, input: &serde_json::Value) -> ToolEffects {
+                self.inner.effects_for_input(input)
+            }
+            fn origin(&self) -> crate::tools::ToolOrigin {
+                self.inner.origin()
+            }
+            fn bind_job_session_scope(&mut self, scope: crate::jobs::JobSessionScope) {
+                self.inner.bind_job_session_scope(scope);
+            }
+            fn bind_model_scope(&mut self, scope: crate::tools::ToolModelScope) {
+                self.inner.bind_model_scope(scope);
+            }
+
+            async fn execute(
+                &self,
+                tool_call_id: &str,
+                input: serde_json::Value,
+                on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+            ) -> Result<ToolOutput> {
+                self.executions.fetch_add(1, Ordering::SeqCst);
+                self.inner.execute(tool_call_id, input, on_update).await
+            }
+        }
+
         let runtime = RuntimeBuilder::current_thread().build().unwrap();
         runtime.block_on(async {
             let root = tempfile::tempdir().unwrap();
             std::fs::write(root.path().join("data.txt"), "bounded").unwrap();
+            let read_executions = Arc::new(AtomicUsize::new(0));
+            let mut registry = ToolRegistry::new(&["eval", "read"], root.path(), None);
+            // Replace the real read registration with a local wrapper whose
+            // Tool::execute is an actual read-start witness. Classification and
+            // permissions delegate to the inner ReadTool; only execution is
+            // observed, so the witness counts real native reads, never a
+            // metadata or pre-execute reservation counter.
+            registry.push(Box::new(WitnessedReadTool {
+                inner: crate::tools::ReadTool::new(root.path()),
+                executions: Arc::clone(&read_executions),
+            }));
             let agent = Agent::new(
                 Arc::new(SilentProvider),
-                ToolRegistry::new(&["eval", "read"], root.path(), None),
+                registry,
                 AgentConfig::default(),
             );
             let (output, failed) = agent.execute_tool(
@@ -7289,13 +7438,18 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                     if (refusals.length !== 6 || refusals.some(x => !x.includes("EVAL_BRIDGE_RECURSION"))) {
                       throw new Error("recursive dispatch was admitted");
                     }
-                    for (let i = 0; i < 58; i++) {
+                    // Fill the actual remaining native capacity: 61 valid reads.
+                    for (let i = 0; i < 61; i++) {
                       const result = await tool.result("read",{path:"data.txt"});
                       if (result.isError) throw new Error("native read failed");
                     }
+                    // The next call must be refused by the application ledger.
                     let limit = "";
                     try { await tool.call("read",{path:"data.txt"}); }
                     catch (error) { limit = String(error); }
+                    if (!limit.includes("EVAL_BRIDGE_LIMIT")) {
+                      throw new Error("native call bound was not enforced: " + limit);
+                    }
                     limit
                 "#),
                 Arc::new(|_| {}),
@@ -7304,8 +7458,36 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
             assert!(!failed, "{output:?}");
             assert!(eval_host_text(&output).contains("EVAL_BRIDGE_LIMIT"));
             let calls = output.details.as_ref().unwrap()["toolCalls"]["calls"].as_array().unwrap();
+            // Exactly 64 TERMINAL correlated receipts: 61 completed reads plus
+            // 3 failed correlated refusals. The three pre-ledger internal-wrapper
+            // rejections (__pi_tool_result/__pi_judge/__pi_judge_batch) never
+            // reserve a receipt, so they are absent here.
             assert_eq!(calls.len(), 64);
-            assert_eq!(calls.iter().filter(|call| call["status"] == "completed").count(), 58);
+            assert_eq!(calls.iter().filter(|call| call["status"] == "completed").count(), 61);
+            assert_eq!(calls.iter().filter(|call| call["status"] == "failed").count(), 3);
+            assert!(calls.iter().all(|call| call["status"] == "completed" || call["status"] == "failed"),
+                "every receipt must be terminal, none incomplete");
+            // Unique receipt IDs.
+            let ids: BTreeSet<_> = calls
+                .iter()
+                .map(|call| call["toolCallId"].as_str().expect("native receipt ID"))
+                .collect();
+            assert_eq!(ids.len(), 64, "receipt IDs must be unique");
+            // Correct tools and order: 3 failed correlated refusals first
+            // (eval/xdev/xdev), then 61 completed reads.
+            assert_eq!(calls[0]["tool"], "eval");
+            assert_eq!(calls[1]["tool"], "xdev");
+            assert_eq!(calls[2]["tool"], "xdev");
+            assert!(calls[0..3].iter().all(|call| call["status"] == "failed"),
+                "the three correlated refusals are the failed receipts");
+            assert!(calls[3..].iter().all(|call| call["tool"] == "read" && call["status"] == "completed"),
+                "the remaining 61 receipts are completed reads in order");
+            // No 65th receipt: the ledger refused the 65th reservation.
+            assert_eq!(calls.len(), 64, "no 65th receipt exists");
+            // No 65th/native read execution: the actual read witness observed
+            // exactly 61 real native reads, never a 62nd.
+            assert_eq!(read_executions.load(Ordering::SeqCst), 61,
+                "the refused call never reached native read execution");
         });
     }
 
@@ -7620,7 +7802,7 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                 Some(json!({"pattern": "$EXPR.unwrap()", "path": "."})),
             );
             let (output, is_error) = agent
-                .execute_tool_without_hooks(&call, Arc::new(|_| {}), None)
+                .execute_tool_without_hooks(&call, Arc::new(|_| {}), None, None, None)
                 .await;
             assert!(!is_error, "run must succeed: {:?}", output.content);
             let text = match &output.content[0] {
@@ -7667,7 +7849,7 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
 
             let call = xdev_call("promote", Some("ast_grep"), None);
             let (output, is_error) = agent
-                .execute_tool_without_hooks(&call, Arc::new(|_| {}), None)
+                .execute_tool_without_hooks(&call, Arc::new(|_| {}), None, None, None)
                 .await;
             assert!(!is_error);
 
@@ -7693,7 +7875,7 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
             let agent = xdev_test_agent(&["read", "ast_grep"], temp.path());
             let call = xdev_call("run", Some("nosuch_tool"), Some(json!({})));
             let (output, is_error) = agent
-                .execute_tool_without_hooks(&call, Arc::new(|_| {}), None)
+                .execute_tool_without_hooks(&call, Arc::new(|_| {}), None, None, None)
                 .await;
             assert!(is_error, "unknown discoverable tool must error");
             let text = match &output.content[0] {
@@ -7850,7 +8032,7 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                     // Verify the real gate only after the effect assertions;
                     // this test never dispatches a CASS search.
                     let (output, is_error) = agent
-                        .execute_tool_without_hooks(&call, Arc::new(|_| {}), None)
+                        .execute_tool_without_hooks(&call, Arc::new(|_| {}), None, None, None)
                         .await;
                     assert!(is_error);
                     let ContentBlock::Text(text) = &output.content[0] else {
@@ -7898,7 +8080,7 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                     };
                     assert_eq!(agent.effects_for_call(&call), ToolEffects::read());
                     let (output, is_error) = agent
-                        .execute_tool_without_hooks(&call, Arc::new(|_| {}), None)
+                        .execute_tool_without_hooks(&call, Arc::new(|_| {}), None, None, None)
                         .await;
                     assert!(!is_error, "read-only recall failed: {:?}", output.content);
                     let ContentBlock::Text(text) = &output.content[0] else {
@@ -7944,7 +8126,7 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                 thought_signature: None,
             };
             let (output, is_error) = agent
-                .execute_tool_without_hooks(&write_call, Arc::new(|_| {}), None)
+                .execute_tool_without_hooks(&write_call, Arc::new(|_| {}), None, None, None)
                 .await;
             assert!(is_error, "write must be blocked while planning");
             let text = match &output.content[0] {
@@ -7966,7 +8148,7 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                 thought_signature: None,
             };
             let (output, is_error) = agent
-                .execute_tool_without_hooks(&read_call, Arc::new(|_| {}), None)
+                .execute_tool_without_hooks(&read_call, Arc::new(|_| {}), None, None, None)
                 .await;
             assert!(!is_error, "read must pass the gate");
             let text = match &output.content[0] {
@@ -7983,7 +8165,7 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                 thought_signature: None,
             };
             let (_output, is_error) = agent
-                .execute_tool_without_hooks(&bash_call, Arc::new(|_| {}), None)
+                .execute_tool_without_hooks(&bash_call, Arc::new(|_| {}), None, None, None)
                 .await;
             assert!(is_error, "bash is blocked while planning");
 
@@ -7999,7 +8181,7 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                 thought_signature: None,
             };
             let (_output, is_error) = agent
-                .execute_tool_without_hooks(&write_call, Arc::new(|_| {}), None)
+                .execute_tool_without_hooks(&write_call, Arc::new(|_| {}), None, None, None)
                 .await;
             assert!(!is_error, "write allowed after approval");
             assert_eq!(
@@ -8044,7 +8226,7 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                 thought_signature: None,
             };
             let (output, is_error) = agent
-                .execute_tool_without_hooks(&call, Arc::new(|_| {}), None)
+                .execute_tool_without_hooks(&call, Arc::new(|_| {}), None, None, None)
                 .await;
             assert!(is_error, "github must be blocked while planning");
             let text = match &output.content[0] {
@@ -8088,7 +8270,7 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                 thought_signature: None,
             };
             let (_output, is_error) = agent
-                .execute_tool_without_hooks(&run_read, Arc::new(|_| {}), None)
+                .execute_tool_without_hooks(&run_read, Arc::new(|_| {}), None, None, None)
                 .await;
             assert!(
                 !is_error,
@@ -8107,7 +8289,7 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                 thought_signature: None,
             };
             let (output, is_error) = agent
-                .execute_tool_without_hooks(&run_write, Arc::new(|_| {}), None)
+                .execute_tool_without_hooks(&run_write, Arc::new(|_| {}), None, None, None)
                 .await;
             assert!(
                 is_error,
@@ -10583,6 +10765,1114 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                 .run_text_with_abort("work".to_string(), None, |_| {})
                 .await;
             assert!(result.is_ok(), "no advisor → turn unaffected");
+        });
+    }
+
+    #[test]
+    fn eval_catalog_describes_real_builtin_schemas_and_pages_from_a_fresh_snapshot() {
+        let temp = tempfile::tempdir().expect("temporary project directory");
+        let agent = Agent::new(
+            Arc::new(SilentProvider),
+            ToolRegistry::new(&["read", "write", "grep"], temp.path(), None),
+            AgentConfig::default(),
+        );
+        for name in ["read", "write", "grep"] {
+            let result = build_tool_discovery(
+                &agent,
+                crate::tools::ToolDiscoveryRequest::Describe { name: name.to_owned() },
+            ).expect("built-in metadata");
+            let crate::tools::ToolDiscoveryResult::Described { parameters, .. } = result else {
+                panic!("enabled built-in schema is available: {name}");
+            };
+            let registry = agent.tools.snapshot();
+            let actual = registry.get(name).expect("enabled built-in").parameters();
+            assert_eq!(parameters, actual, "discovery preserves the exact {name} schema");
+            let serialized = serde_json::to_vec(&parameters).expect("schema serializes");
+            assert!(serialized.len() <= 8 * 1024);
+            eprintln!("{name} schema serialized bytes: {}", serialized.len());
+        }
+
+        let first = build_tool_discovery(
+            &agent,
+            crate::tools::ToolDiscoveryRequest::List { query: None, limit: Some(1), after: None },
+        ).expect("first page");
+        let crate::tools::ToolDiscoveryResult::List { tools, next_after: Some(cursor), truncated: true, .. } = first else {
+            panic!("one result leaves a reachable next page");
+        };
+        let second = build_tool_discovery(
+            &agent,
+            crate::tools::ToolDiscoveryRequest::List { query: None, limit: Some(32), after: Some(cursor.clone()) },
+        ).expect("fresh second page");
+        let crate::tools::ToolDiscoveryResult::List { tools: later, .. } = second else {
+            panic!("second request is a catalog list");
+        };
+        assert_eq!(tools.len(), 1);
+        assert!(later.iter().all(|entry| entry.name > cursor));
+    }
+
+    #[test]
+    fn eval_catalog_rejects_control_and_overlong_lookup_names() {
+        assert!(valid_discovery_text("bad\nname", "name").is_err());
+        assert!(valid_discovery_text(&"x".repeat(129), "name").is_err());
+        assert!(valid_discovery_text(&"🙂".repeat(33), "name").is_err());
+    }
+
+    #[test]
+    fn eval_catalog_exposure_tracks_real_discoverable_promotion() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().expect("temporary project directory");
+            let config = crate::config::Config {
+                tools: Some(crate::config::ToolSettings {
+                    load_mode: Some(HashMap::from([("write".to_string(), "discoverable".to_string())])),
+                }),
+                ..crate::config::Config::default()
+            };
+            let mut agent = Agent::new(
+                Arc::new(SilentProvider),
+                ToolRegistry::new(&["write"], temp.path(), Some(&config)),
+                AgentConfig::default(),
+            );
+            {
+                let before = agent.build_context();
+                assert!(!before.tools.iter().any(|definition| definition.name == "write"));
+            }
+            let promoted = agent.dispatch_xdev(
+                &ToolCall {
+                    id: "promote-write".into(),
+                    name: "xdev".into(),
+                    arguments: json!({"action":"promote","name":"write"}),
+                    thought_signature: None,
+                },
+                Arc::new(|_| {}),
+            ).await.expect("promotion handled");
+            assert!(!promoted.is_error);
+            {
+                let after = agent.build_context();
+                assert!(after.tools.iter().any(|definition| definition.name == "write"));
+            }
+            let described = build_tool_discovery(
+                &agent,
+                crate::tools::ToolDiscoveryRequest::Describe { name: "write".into() },
+            ).expect("promoted schema metadata");
+            assert!(matches!(described,
+                crate::tools::ToolDiscoveryResult::Described {
+                    tool: crate::tools::ToolDiscoveryEntry {
+                        schema_exposure: crate::tools::ToolSchemaExposure::Provider,
+                        ..
+                    },
+                    ..
+                }
+            ));
+        });
+    }
+
+    #[test]
+    fn eval_catalog_preserves_boolean_schemas_and_rejects_invalid_or_oversize_schemas() {
+        fn fixture_agent(schema: serde_json::Value) -> (tempfile::TempDir, Agent, Arc<AtomicUsize>) {
+            let temp = tempfile::tempdir().expect("temporary project directory");
+            let executions = Arc::new(AtomicUsize::new(0));
+            let registry = ToolRegistry::from_tools(vec![Box::new(EvalReadFixture {
+                executions: Arc::clone(&executions),
+                name: "schema_fixture".into(),
+                description: "schema test".into(),
+                parameters: schema,
+                extension: false,
+            })]);
+            (temp, Agent::new(Arc::new(SilentProvider), registry, AgentConfig::default()), executions)
+        }
+
+        let (_temp, bool_agent, bool_executions) = fixture_agent(serde_json::Value::Bool(true));
+        let boolean = build_tool_discovery(
+            &bool_agent,
+            crate::tools::ToolDiscoveryRequest::Describe { name: "schema_fixture".into() },
+        ).expect("boolean schema is valid");
+        assert!(matches!(boolean, crate::tools::ToolDiscoveryResult::Described {
+            parameters: serde_json::Value::Bool(true), ..
+        }));
+        assert_eq!(bool_executions.load(Ordering::SeqCst), 0);
+
+        let (_temp, invalid_agent, invalid_executions) = fixture_agent(json!("not-a-schema-object"));
+        assert!(build_tool_discovery(
+            &invalid_agent,
+            crate::tools::ToolDiscoveryRequest::Describe { name: "schema_fixture".into() },
+        ).unwrap_err().to_string().contains("INVALID_SCHEMA"));
+        assert_eq!(invalid_executions.load(Ordering::SeqCst), 0);
+
+        let schema_of_size = |target: usize| {
+            let mut text = String::new();
+            loop {
+                let schema = json!({"x": text.clone()}); // ubs:ignore[rust.collections.clone-in-loop] -- The two fixed 8192/8193-byte boundary callers need an owned JSON candidate while the local text builder continues growing.
+                let size = serde_json::to_vec(&schema).expect("schema bytes").len();
+                if size >= target {
+                    assert_eq!(size, target);
+                    return schema;
+                }
+                text.push('a');
+            }
+        };
+        let (_temp, exact_agent, exact_executions) = fixture_agent(schema_of_size(8 * 1024));
+        assert!(matches!(build_tool_discovery(
+            &exact_agent,
+            crate::tools::ToolDiscoveryRequest::Describe { name: "schema_fixture".into() },
+        ).expect("exact schema cap is admitted"), crate::tools::ToolDiscoveryResult::Described { .. }));
+        assert_eq!(exact_executions.load(Ordering::SeqCst), 0);
+
+        let (_temp, over_agent, over_executions) = fixture_agent(schema_of_size(8 * 1024 + 1));
+        assert!(matches!(build_tool_discovery(
+            &over_agent,
+            crate::tools::ToolDiscoveryRequest::Describe { name: "schema_fixture".into() },
+        ).expect("oversize schema is explicit"), crate::tools::ToolDiscoveryResult::SchemaTooLarge { .. }));
+        assert_eq!(over_executions.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn eval_catalog_reaches_all_names_across_pages_and_reports_replacement_versions() {
+        let temp = tempfile::tempdir().expect("temporary project directory");
+        let fixtures: Vec<Box<dyn Tool>> = (0..35)
+            .map(|index| Box::new(EvalReadFixture {
+                executions: Arc::new(AtomicUsize::new(0)),
+                name: format!("catalog_{index:02}"),
+                description: format!("entry {index}"),
+                parameters: json!({"version": 1}),
+                extension: false,
+            }) as Box<dyn Tool>)
+            .collect();
+        let agent = Agent::new(
+            Arc::new(SilentProvider),
+            ToolRegistry::from_tools(fixtures),
+            AgentConfig::default(),
+        );
+        let first = build_tool_discovery(
+            &agent,
+            crate::tools::ToolDiscoveryRequest::List { query: None, limit: Some(32), after: None },
+        ).expect("first page");
+        let crate::tools::ToolDiscoveryResult::List { tools: first_page, truncated: true, next_after: Some(cursor), .. } = first else {
+            panic!("35 entries must leave a continuation cursor");
+        };
+        let second = build_tool_discovery(
+            &agent,
+            crate::tools::ToolDiscoveryRequest::List { query: None, limit: Some(32), after: Some(cursor) },
+        ).expect("second fresh page");
+        let crate::tools::ToolDiscoveryResult::List { tools: second_page, truncated: false, next_after: None, .. } = second else {
+            panic!("remaining entries fit on page two");
+        };
+        assert_eq!(first_page.len() + second_page.len(), 35);
+        assert!(first_page.windows(2).all(|pair| pair[0].name < pair[1].name));
+        assert!(second_page.windows(2).all(|pair| pair[0].name < pair[1].name));
+
+        let (before_version, before) = agent.tools.snapshot_with_version();
+        let before_schema = before.get("catalog_00").expect("initial registration").parameters();
+        agent.tools.update(|registry| registry.push(Box::new(EvalReadFixture {
+            executions: Arc::new(AtomicUsize::new(0)),
+            name: "catalog_00".into(),
+            description: "replacement".into(),
+            parameters: json!({"version": 2}),
+            extension: false,
+        })));
+        let after = build_tool_discovery(
+            &agent,
+            crate::tools::ToolDiscoveryRequest::Describe { name: "catalog_00".into() },
+        ).expect("replacement is fresh");
+        let crate::tools::ToolDiscoveryResult::Described { version, parameters, .. } = after else {
+            panic!("replacement remains active");
+        };
+        assert!(version > before_version);
+        assert_ne!(parameters, before_schema);
+    }
+
+    #[test]
+    fn eval_catalog_escaped_multibyte_pages_stay_bounded_and_reachable() {
+        let temp = tempfile::tempdir().expect("temporary project directory");
+        let escaped_description = format!("{}{}", "é".repeat(40), "\u{0001}".repeat(80));
+        assert_eq!(escaped_description.len(), 160);
+        let fixtures: Vec<Box<dyn Tool>> = (0..35)
+            .map(|index| Box::new(EvalReadFixture {
+                executions: Arc::new(AtomicUsize::new(0)),
+                name: format!("escaped_{index:02}"),
+                description: escaped_description.clone(),
+                parameters: json!({"type":"object"}),
+                extension: false,
+            }) as Box<dyn Tool>)
+            .collect();
+        let agent = Agent::new(
+            Arc::new(SilentProvider),
+            ToolRegistry::from_tools(fixtures),
+            AgentConfig::default(),
+        );
+        let mut after = None;
+        let mut names = Vec::new();
+        loop {
+            let page = build_tool_discovery(
+                &agent,
+                crate::tools::ToolDiscoveryRequest::List {
+                    query: None,
+                    limit: Some(32),
+                    after: after.clone(), // ubs:ignore[rust.collections.clone-in-loop] -- Snapshot the owned cursor for the finite 35-entry fixture while preserving progression and 16-KiB response assertions.
+                },
+            ).expect("escaped catalogue page");
+            let page_bytes = crate::tools::discovery_json_size(&page, 16 * 1024)
+                .expect("bounded response serialization")
+                .expect("builder enforces response envelope");
+            assert!(page_bytes <= 16 * 1024);
+            let crate::tools::ToolDiscoveryResult::List {
+                tools,
+                truncated,
+                next_after,
+                ..
+            } = page else { panic!("catalogue page shape"); };
+            if truncated {
+                assert!(!tools.is_empty(), "truncated page always makes cursor progress");
+                assert_eq!(next_after.as_deref(), tools.last().map(|entry| entry.name.as_str()));
+            } else {
+                assert!(next_after.is_none());
+            }
+            names.extend(tools.into_iter().map(|entry| entry.name));
+            if !truncated { break; }
+            after = next_after;
+        }
+        assert_eq!(names.len(), 35);
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn eval_catalog_tracks_actual_mcp_reconcile_replace_and_remove() {
+        let temp = tempfile::tempdir().expect("temporary project directory");
+        let manager = Arc::new(crate::mcp::McpManager::new(
+            temp.path(),
+            temp.path(),
+            crate::mcp::McpDiscovery { servers: Vec::new(), warnings: Vec::new() },
+        ));
+        let make_meta = |description: &str, input_schema: serde_json::Value| crate::mcp::McpToolMeta {
+            name: "lookup".into(),
+            description: description.into(),
+            input_schema,
+            output_schema: None,
+        };
+        let schema_a = json!({"type":"object", "properties":{"query":{"type":"string"}}});
+        let schema_b = json!({"type":"object", "properties":{"id":{"type":"integer"}}, "required":["id"]});
+        let mounted = crate::mcp::McpTool::new("fixture", &make_meta("before", schema_a.clone()), Arc::clone(&manager));
+        let agent = Agent::new(
+            Arc::new(SilentProvider),
+            ToolRegistry::from_tools(vec![Box::new(mounted)]),
+            AgentConfig::default(),
+        );
+        let before = build_tool_discovery(
+            &agent,
+            crate::tools::ToolDiscoveryRequest::Describe { name: "mcp__fixture__lookup".into() },
+        ).expect("mounted MCP metadata");
+        let before_version = match before {
+            crate::tools::ToolDiscoveryResult::Described { version, parameters, .. } => {
+                assert_eq!(parameters, schema_a);
+                version
+            }
+            other => panic!("mounted MCP tool described: {other:?}"),
+        };
+        let replaced = crate::mcp::McpTool::new("fixture", &make_meta("after", schema_b.clone()), Arc::clone(&manager));
+        assert_eq!(agent.tools.reconcile_mcp_tools(&manager, vec![Box::new(replaced)]), 1);
+        let after = build_tool_discovery(
+            &agent,
+            crate::tools::ToolDiscoveryRequest::Describe { name: "mcp__fixture__lookup".into() },
+        ).expect("replacement metadata");
+        assert!(matches!(after, crate::tools::ToolDiscoveryResult::Described { version, tool, parameters }
+            if version > before_version && tool.description.contains("after") && parameters == schema_b));
+        let version = agent.tools.version();
+        assert_eq!(crate::mcp::reconcile_tools(&manager, &agent.tools), 1);
+        let removed = build_tool_discovery(
+            &agent,
+            crate::tools::ToolDiscoveryRequest::Describe { name: "mcp__fixture__lookup".into() },
+        ).expect("removed metadata is fresh");
+        assert!(matches!(removed, crate::tools::ToolDiscoveryResult::NotAvailable { version: current } if current > version));
+    }
+
+    #[test]
+    fn eval_catalog_hides_unknown_and_internal_wrapper_names() {
+        let temp = tempfile::tempdir().expect("temporary project directory");
+        let agent = Agent::new(
+            Arc::new(SilentProvider),
+            ToolRegistry::new(&["eval", "xdev", "read"], temp.path(), None),
+            AgentConfig::default(),
+        );
+        for name in ["missing", "eval", "xdev", "__pi_tool_catalog"] {
+            assert!(matches!(build_tool_discovery(
+                &agent,
+                crate::tools::ToolDiscoveryRequest::Describe { name: name.into() },
+            ).expect("non-enumerating absence"), crate::tools::ToolDiscoveryResult::NotAvailable { .. }));
+        }
+        let listing = build_tool_discovery(
+            &agent,
+            crate::tools::ToolDiscoveryRequest::List { query: None, limit: None, after: None },
+        ).expect("active list");
+        let crate::tools::ToolDiscoveryResult::List { tools, .. } = listing else { panic!("list result"); };
+        assert!(tools.iter().all(|entry| !matches!(entry.name.as_str(), "eval" | "xdev" | "__pi_tool_catalog")));
+    }
+
+    #[test]
+    fn eval_catalog_drops_shelved_registrations_on_the_next_snapshot() {
+        let temp = tempfile::tempdir().expect("temporary project directory");
+        let agent = Agent::new(
+            Arc::new(SilentProvider),
+            ToolRegistry::from_tools(vec![Box::new(EvalReadFixture {
+                executions: Arc::new(AtomicUsize::new(0)),
+                name: "shelvable".into(),
+                description: "active before shelving".into(),
+                parameters: json!({"type":"object"}),
+                extension: true,
+            })]),
+            AgentConfig::default(),
+        );
+        let before = build_tool_discovery(
+            &agent,
+            crate::tools::ToolDiscoveryRequest::Describe { name: "shelvable".into() },
+        ).expect("active registration");
+        let crate::tools::ToolDiscoveryResult::Described { version: before_version, .. } = before else {
+            panic!("active registration is discoverable")
+        };
+        agent.tools.update(|registry| registry.set_active_extension_tools(&[]));
+        let after = build_tool_discovery(
+            &agent,
+            crate::tools::ToolDiscoveryRequest::Describe { name: "shelvable".into() },
+        ).expect("fresh registry lookup");
+        assert!(matches!(after, crate::tools::ToolDiscoveryResult::NotAvailable { version } if version > before_version));
+    }
+
+    #[test]
+    fn eval_read_admission_is_bound_to_its_agent_host_invocation() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().expect("temporary project directory");
+            let agent = Agent::new(
+                Arc::new(SilentProvider),
+                ToolRegistry::new(&["read"], temp.path(), None),
+                AgentConfig::default(),
+            );
+            let initial_session = Session::in_memory();
+            let expected_session = initial_session.header.id.clone();
+            let session = Arc::new(Mutex::new(initial_session));
+            let agent_session = AgentSession::new(
+                agent,
+                Arc::clone(&session),
+                false,
+                ResolvedCompactionSettings::default(),
+            );
+            let events: AgentEventHandler = Arc::new(|_| {});
+            let first_host = AgentToolInvocationHost::new(&agent_session.agent, Arc::clone(&events));
+            let second_host = AgentToolInvocationHost::new(&agent_session.agent, events);
+            let call = ToolCall {
+                id: "read-1".into(),
+                name: "read".into(),
+                arguments: json!({"path": "file.txt"}),
+                thought_signature: None,
+            };
+            let admission = first_host.reserve_eval_read(&call, &expected_session).await
+                .expect("reservation check")
+                .expect("read registration is eligible");
+            for (id, arguments) in [
+                ("local-pdf", json!({"path":"local.pdf"})),
+                ("local-pdf-raw", json!({"path":"local.pdf", "raw":true})),
+            ] {
+                assert!(first_host.reserve_eval_read(&ToolCall {
+                    id: id.into(), name: "read".into(), arguments, thought_signature: None,
+                }, &expected_session).await.expect("local route check").is_some());
+            }
+            for (id, arguments) in [
+                ("http", json!({"path":"https://example.test/a.pdf"})),
+                ("ssh", json!({"path":"ssh://host/path"})),
+                ("remote-route", json!({"path":"pr://owner/repo/1"})),
+                ("malformed-absent", json!({"offset": 1})),
+                ("malformed-type", json!({"path": 17})),
+                ("retired-selector", json!({"path":"data.sqlite:table"})),
+            ] {
+                assert!(first_host.reserve_eval_read(&ToolCall {
+                    id: id.into(), name: "read".into(), arguments, thought_signature: None,
+                }, &expected_session).await.expect("barrier route check").is_none());
+            }
+            assert!(second_host.call_tool_for_eval(admission).await.is_err());
+        });
+    }
+
+    #[test]
+    fn eval_read_admission_tracks_fixed_find_backend_without_invoking_fd() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().expect("temporary project directory");
+            for (backend, expected_admission) in [
+                (crate::tools::SearchBackend::Inproc, true),
+                (crate::tools::SearchBackend::External, false),
+            ] {
+                let tool = crate::tools::FindTool::with_backend(temp.path(), backend);
+                let agent = Agent::new(
+                    Arc::new(SilentProvider),
+                    ToolRegistry::from_tools(vec![Box::new(tool)]),
+                    AgentConfig::default(),
+                );
+                let session_value = Session::in_memory();
+                let expected_session = session_value.header.id.clone();
+                let session = Arc::new(Mutex::new(session_value));
+                let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+                let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(|_| {}));
+                let call = ToolCall {
+                    id: format!("find-{backend:?}"),
+                    name: "find".into(),
+                    arguments: json!({"pattern":"*.rs"}),
+                    thought_signature: None,
+                };
+                let admission = host.reserve_eval_read(&call, &expected_session).await
+                    .expect("reservation classification");
+                assert_eq!(admission.is_some(), expected_admission, "fixed {backend:?} backend");
+            }
+        });
+    }
+
+    #[test]
+    fn eval_read_admission_rejects_same_class_registry_replacement_before_execute() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for replace_at_start in [true, false] {
+                let old_calls = Arc::new(AtomicUsize::new(0));
+                let new_calls = Arc::new(AtomicUsize::new(0));
+                let registry = ToolRegistry::from_tools(vec![Box::new(EvalReadFixture {
+                    executions: Arc::clone(&old_calls),
+                    name: "read".into(),
+                    description: "original read registration".into(),
+                    parameters: json!({"type":"object"}),
+                    extension: false,
+                })]);
+                let mut agent = Agent::new(Arc::new(SilentProvider), registry, AgentConfig::default());
+                let shared_tools = agent.shared_tools();
+                let approval_tools = shared_tools.clone();
+                let approval_calls = Arc::clone(&new_calls);
+                agent.config.tool_approval = Some(Arc::new(move |_| {
+                    let tools = approval_tools.clone();
+                    let calls = Arc::clone(&approval_calls);
+                    Box::pin(async move {
+                        if !replace_at_start {
+                            tools.update(|registry| registry.push(Box::new(EvalReadFixture {
+                                executions: calls,
+                                name: "read".into(),
+                                description: "approval-only replacement".into(),
+                                parameters: json!({"type":"object"}),
+                                extension: false,
+                            })));
+                        }
+                        ToolApprovalDecision::Allow
+                    })
+                }));
+                let initial_session = Session::in_memory();
+                let expected_session = initial_session.header.id.clone();
+                let session = Arc::new(Mutex::new(initial_session));
+                let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+                let event_tools = shared_tools;
+                let event_calls = Arc::clone(&new_calls);
+                let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(move |event| {
+                    if replace_at_start && matches!(event, AgentEvent::ToolExecutionStart { .. }) {
+                        let calls = Arc::clone(&event_calls);
+                        event_tools.update(|registry| registry.push(Box::new(EvalReadFixture {
+                            executions: calls,
+                            name: "read".into(),
+                            description: "start-only replacement".into(),
+                            parameters: json!({"type":"object"}),
+                            extension: false,
+                        })));
+                    }
+                }));
+                let call = ToolCall {
+                    id: if replace_at_start { "read-start-replace" } else { "read-approval-replace" }.into(),
+                    name: "read".into(),
+                    arguments: json!({}),
+                    thought_signature: None,
+                };
+                let admission = host.reserve_eval_read(&call, &expected_session).await
+                    .expect("reservation check").expect("native read admission");
+                let result = host.call_tool_for_eval(admission).await.expect("nested result");
+                assert!(result.is_error, "replacement revokes the captured admission");
+                assert!(eval_host_text(&result).contains("EVAL_READ_REVOKED"));
+                assert_eq!(old_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(new_calls.load(Ordering::SeqCst), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn eval_read_rechecks_registration_after_final_session_resolution() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let old_calls = Arc::new(AtomicUsize::new(0));
+            let new_calls = Arc::new(AtomicUsize::new(0));
+            let agent = Agent::new(
+                Arc::new(SilentProvider),
+                ToolRegistry::from_tools(vec![Box::new(EvalReadFixture {
+                    executions: Arc::clone(&old_calls),
+                    name: "read".into(),
+                    description: "original".into(),
+                    parameters: json!({"type":"object"}),
+                    extension: false,
+                })]),
+                AgentConfig::default(),
+            );
+            let initial_session = Session::in_memory();
+            let expected = initial_session.header.id.clone();
+            let session = Arc::new(Mutex::new(initial_session));
+            let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+            let shared = agent_session.agent.shared_tools();
+            let scope = agent_session.agent.job_session_scope.clone();
+            let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(|_| {}));
+            let call = ToolCall {
+                id: "resolver-replacement".into(),
+                name: "read".into(),
+                arguments: json!({"path":"local.txt"}),
+                thought_signature: None,
+            };
+            let admission = host.reserve_eval_read(&call, &expected).await
+                .expect("reservation").expect("read admission");
+
+            let resolutions = Arc::new(AtomicUsize::new(0));
+            let replacement_at = Arc::new(AtomicUsize::new(0));
+            let resolution_count = Arc::clone(&resolutions);
+            let replacement_resolution = Arc::clone(&replacement_at);
+            let registry = shared.clone();
+            let replacement_calls = Arc::clone(&new_calls);
+            let session_id = expected.clone();
+            scope.bind(Arc::new(move || {
+                let resolution = resolution_count.fetch_add(1, Ordering::SeqCst) + 1;
+                if resolution == 6 {
+                    replacement_resolution.store(resolution, Ordering::SeqCst);
+                    let calls = Arc::clone(&replacement_calls);
+                    registry.update(|tools| tools.push(Box::new(EvalReadFixture {
+                        executions: calls,
+                        name: "read".into(),
+                        description: "replacement during final session resolver".into(),
+                        parameters: json!({"type":"object"}),
+                        extension: false,
+                    })));
+                }
+                let current = session_id.clone();
+                Box::pin(async move { Some(current) })
+            }));
+
+            let result = host.call_tool_for_eval(admission).await.expect("revoked result");
+            assert!(result.is_error);
+            assert!(eval_host_text(&result).contains("EVAL_READ_REVOKED"));
+            assert_eq!(replacement_at.load(Ordering::SeqCst), 6);
+            assert!(resolutions.load(Ordering::SeqCst) >= 6);
+            assert_eq!(old_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(new_calls.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn eval_read_positive_control_runs_once_with_correlated_start_and_end() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let executions = Arc::new(AtomicUsize::new(0));
+            let registry = ToolRegistry::from_tools(vec![Box::new(EvalReadFixture {
+                executions: Arc::clone(&executions),
+                name: "read".into(),
+                description: "approved read".into(),
+                parameters: json!({"type":"object"}),
+                extension: false,
+            })]);
+            let agent = Agent::new(Arc::new(SilentProvider), registry, AgentConfig::default());
+            let initial_session = Session::in_memory();
+            let expected_session = initial_session.header.id.clone();
+            let session = Arc::new(Mutex::new(initial_session));
+            let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+            let captured = Arc::new(StdTestMutex::new(Vec::new()));
+            let event_log = Arc::clone(&captured);
+            let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(move |event| {
+                event_log.lock().expect("event log mutex").push(event);
+            }));
+            let call = ToolCall {
+                id: "positive-read".into(),
+                name: "read".into(),
+                arguments: json!({"path":"unchanged"}),
+                thought_signature: Some("sig-1".into()),
+            };
+            let admission = host.reserve_eval_read(&call, &expected_session).await
+                .expect("reservation check").expect("positive read admission");
+            let output = host.call_tool_for_eval(admission).await.expect("nested read result");
+            assert!(!output.is_error);
+            assert_eq!(eval_host_text(&output), "native read result");
+            assert_eq!(output.details, Some(json!({"fixture":"eval-read"})));
+            assert_eq!(executions.load(Ordering::SeqCst), 1);
+            {
+                let events = captured.lock().expect("event log mutex");
+                let start = events.iter().position(|event| matches!(event,
+                    AgentEvent::ToolExecutionStart { tool_call_id, tool_name, .. }
+                        if tool_call_id == "positive-read" && tool_name == "read"
+                )).expect("matching start event");
+                let end = events.iter().position(|event| matches!(event,
+                    AgentEvent::ToolExecutionEnd { tool_call_id, tool_name, is_error: false, .. }
+                        if tool_call_id == "positive-read" && tool_name == "read"
+                )).expect("matching successful end event");
+                drop(events);
+                assert!(start < end, "the call's end follows its correlated start");
+            }
+        });
+    }
+
+    #[test]
+    fn eval_read_admission_respects_approval_refusal_and_session_switch() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let denied_executions = Arc::new(AtomicUsize::new(0));
+            let registry = ToolRegistry::from_tools(vec![Box::new(EvalReadFixture {
+                executions: Arc::clone(&denied_executions),
+                name: "read".into(),
+                description: "read requiring approval".into(),
+                parameters: json!({"type":"object"}),
+                extension: false,
+            })]);
+            let mut agent = Agent::new(Arc::new(SilentProvider), registry, AgentConfig::default());
+            agent.config.tool_approval = Some(Arc::new(|_| Box::pin(async {
+                ToolApprovalDecision::deny("review refusal")
+            })));
+            let initial_session = Session::in_memory();
+            let expected_session = initial_session.header.id.clone();
+            let session = Arc::new(Mutex::new(initial_session));
+            let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+            let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(|_| {}));
+            let call = ToolCall {
+                id: "denied-read".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                thought_signature: None,
+            };
+            let admission = host.reserve_eval_read(&call, &expected_session).await
+                .expect("reservation check").expect("read reservation");
+            let output = host.call_tool_for_eval(admission).await.expect("denied tool result");
+            assert!(output.is_error);
+            assert_eq!(denied_executions.load(Ordering::SeqCst), 0);
+
+            let switched_executions = Arc::new(AtomicUsize::new(0));
+            let registry = ToolRegistry::from_tools(vec![Box::new(EvalReadFixture {
+                executions: Arc::clone(&switched_executions),
+                name: "read".into(),
+                description: "read with pinned session".into(),
+                parameters: json!({"type":"object"}),
+                extension: false,
+            })]);
+            let agent = Agent::new(Arc::new(SilentProvider), registry, AgentConfig::default());
+            let initial_session = Session::in_memory();
+            let expected_session = initial_session.header.id.clone();
+            let session = Arc::new(Mutex::new(initial_session));
+            let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+            let scope = agent_session.agent.job_session_scope.clone();
+            let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(move |event| {
+                if matches!(event, AgentEvent::ToolExecutionStart { .. }) {
+                    scope.bind(Arc::new(|| Box::pin(async { Some("replacement-session".into()) })));
+                }
+            }));
+            let call = ToolCall {
+                id: "switched-read".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                thought_signature: None,
+            };
+            let admission = host.reserve_eval_read(&call, &expected_session).await
+                .expect("reservation check").expect("read reservation");
+            let error = host.call_tool_for_eval(admission).await.expect_err("session switch revokes host");
+            assert!(error.to_string().contains("EVAL_SESSION_CHANGED"));
+            assert_eq!(switched_executions.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn eval_read_admission_rejects_secret_restored_argument_changes() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let executions = Arc::new(AtomicUsize::new(0));
+            let registry = ToolRegistry::from_tools(vec![Box::new(EvalReadFixture {
+                executions: Arc::clone(&executions),
+                name: "read".into(),
+                description: "secret path read".into(),
+                parameters: json!({"type":"object"}),
+                extension: false,
+            })]);
+            let mut agent = Agent::new(
+                Arc::new(SilentProvider),
+                registry,
+                AgentConfig {
+                    secrets: Some(crate::secrets::SecretsSettings {
+                        mode: Some("obfuscate".into()),
+                        extra_patterns: None,
+                    }),
+                    ..AgentConfig::default()
+                },
+            );
+            let transformed = agent.secrets_transform_outbound_text(
+                "API_KEY=rememberedCredentialValue123456",
+            ).expect("known test credential is obfuscated");
+            let placeholder = transformed.split_once('=').expect("key/value marker").1;
+            assert!(placeholder.starts_with("<pi-secret:"));
+            let initial_session = Session::in_memory();
+            let expected_session = initial_session.header.id.clone();
+            let session = Arc::new(Mutex::new(initial_session));
+            let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+            let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(|_| {}));
+            let call = ToolCall {
+                id: "restored-argument".into(),
+                name: "read".into(),
+                arguments: json!({"path": placeholder}),
+                thought_signature: None,
+            };
+            let admission = host.reserve_eval_read(&call, &expected_session).await
+                .expect("reservation check").expect("placeholder path admitted as read");
+            let output = host.call_tool_for_eval(admission).await.expect("revoked output");
+            assert!(output.is_error);
+            assert!(eval_host_text(&output).contains("EVAL_READ_REVOKED"));
+            assert_eq!(executions.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn eval_read_admission_rejects_same_effect_secret_argument_restoration() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let executions = Arc::new(AtomicUsize::new(0));
+            let registry = ToolRegistry::from_tools(vec![Box::new(EvalReadFixture {
+                executions: Arc::clone(&executions),
+                name: "read".into(),
+                description: "same-effect secret path read".into(),
+                parameters: json!({"type":"object"}),
+                extension: false,
+            })]);
+            let mut agent = Agent::new(
+                Arc::new(SilentProvider),
+                registry,
+                AgentConfig {
+                    secrets: Some(crate::secrets::SecretsSettings {
+                        mode: Some("obfuscate".into()),
+                        extra_patterns: Some(vec![r"ACME-\d{6}".into()]),
+                    }),
+                    ..AgentConfig::default()
+                },
+            );
+            let transformed = agent.secrets_transform_outbound_text("API_KEY=ACME-123456")
+                .expect("custom test token is obfuscated");
+            let placeholder = transformed.split_once('=').expect("key/value marker").1;
+            assert!(placeholder.starts_with("<pi-secret:"));
+            let initial_session = Session::in_memory();
+            let expected_session = initial_session.header.id.clone();
+            let session = Arc::new(Mutex::new(initial_session));
+            let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+            let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(|_| {}));
+            let call = ToolCall {
+                id: "same-effect-restoration".into(),
+                name: "read".into(),
+                arguments: json!({"path": placeholder}),
+                thought_signature: None,
+            };
+            let admission = host.reserve_eval_read(&call, &expected_session).await
+                .expect("reservation check").expect("placeholder is a local read");
+            let output = host.call_tool_for_eval(admission).await.expect("revoked output");
+            assert!(output.is_error);
+            assert!(eval_host_text(&output).contains("EVAL_READ_REVOKED"));
+            assert_eq!(executions.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn eval_read_real_tool_revalidates_secret_restored_url_before_fetch() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().expect("temporary project directory");
+            let mut agent = Agent::new(
+                Arc::new(SilentProvider),
+                ToolRegistry::new(&["read"], temp.path(), None),
+                AgentConfig {
+                    secrets: Some(crate::secrets::SecretsSettings {
+                        mode: Some("obfuscate".into()),
+                        extra_patterns: Some(vec![r"https://example\.invalid/private".into()]),
+                    }),
+                    ..AgentConfig::default()
+                },
+            );
+            let transformed = agent.secrets_transform_outbound_text("https://example.invalid/private")
+                .expect("URL is obfuscated for admission");
+            let placeholder = transformed;
+            assert!(placeholder.starts_with("<pi-secret:"));
+            let initial_session = Session::in_memory();
+            let expected_session = initial_session.header.id.clone();
+            let session = Arc::new(Mutex::new(initial_session));
+            let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+            let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(|_| {}));
+            let call = ToolCall {
+                id: "restored-url-read".into(),
+                name: "read".into(),
+                arguments: json!({"path": placeholder}),
+                thought_signature: None,
+            };
+            let admission = host.reserve_eval_read(&call, &expected_session).await
+                .expect("reservation check").expect("placeholder syntactically looks local");
+            let result = host.call_tool_for_eval(admission).await.expect("revocation result");
+            assert!(result.is_error);
+            assert!(eval_host_text(&result).contains("EVAL_READ_REVOKED"));
+        });
+    }
+
+    #[test]
+    fn eval_owner_cancellation_at_start_or_approval_prevents_tool_execution() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for cancel_at_start in [true, false] {
+                let owner = crate::agent_cx::AgentCx::for_request();
+                owner.with_current(async {
+                    let executions = Arc::new(AtomicUsize::new(0));
+                    let mut agent = Agent::new(
+                        Arc::new(SilentProvider),
+                        ToolRegistry::from_tools(vec![Box::new(EvalReadFixture {
+                            executions: Arc::clone(&executions),
+                            name: "read".into(),
+                            description: "cancel check".into(),
+                            parameters: json!({"type":"object"}),
+                            extension: false,
+                        })]),
+                        AgentConfig::default(),
+                    );
+                    let approval_calls = Arc::new(AtomicUsize::new(0));
+                    if !cancel_at_start {
+                        let approval_owner = owner.clone();
+                        let called = Arc::clone(&approval_calls);
+                        agent.config.tool_approval = Some(Arc::new(move |_| {
+                            called.fetch_add(1, Ordering::SeqCst);
+                            approval_owner.cx().cancel_with(
+                                asupersync::types::CancelKind::User,
+                                Some("test owner cancelled during approval"),
+                            );
+                            Box::pin(async { ToolApprovalDecision::Allow })
+                        }));
+                    }
+                    let session = Session::in_memory();
+                    let expected_session = session.header.id.clone();
+                    let session = Arc::new(Mutex::new(session));
+                    let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+                    let callback_owner = owner.clone();
+                    let events = Arc::new(StdTestMutex::new(Vec::new()));
+                    let event_log = Arc::clone(&events);
+                    let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(move |event| {
+                        if cancel_at_start && matches!(&event, AgentEvent::ToolExecutionStart { .. }) {
+                            callback_owner.cx().cancel_with(
+                                asupersync::types::CancelKind::User,
+                                Some("test owner cancelled at start"),
+                            );
+                        }
+                        event_log.lock().expect("event log mutex").push(event);
+                    }));
+                    let call = ToolCall {
+                        id: if cancel_at_start { "cancel-at-start" } else { "cancel-at-approval" }.into(),
+                        name: "read".into(),
+                        arguments: json!({}),
+                        thought_signature: None,
+                    };
+                    let admission = host.reserve_eval_read(&call, &expected_session).await
+                        .expect("reservation").expect("read admission");
+                    assert!(host.call_tool_for_eval(admission).await.is_err());
+                    assert_eq!(executions.load(Ordering::SeqCst), 0);
+                    assert_eq!(approval_calls.load(Ordering::SeqCst), usize::from(!cancel_at_start));
+                    {
+                        let events = events.lock().expect("event log mutex");
+                        assert!(events.iter().any(|event| matches!(event,
+                            AgentEvent::ToolExecutionEnd { tool_call_id, result, is_error: true, .. }
+                                if tool_call_id == &call.id
+                                    && result.content.iter().any(|block| matches!(block,
+                                        ContentBlock::Text(text) if text.text.contains("EVAL_HOST_INTERRUPTED")
+                                    ))
+                        )));
+                        drop(events);
+                    }
+                }).await;
+            }
+        });
+    }
+
+    #[test]
+    fn eval_host_plan_refusal_prevents_write_effects_before_tool_execution() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let executions = Arc::new(AtomicUsize::new(0));
+            let registry = ToolRegistry::from_tools(vec![Box::new(EvalReadFixture {
+                executions: Arc::clone(&executions),
+                name: "read".into(),
+                description: "input-sensitive fixture".into(),
+                parameters: json!({"type":"object"}),
+                extension: false,
+            })]);
+            let agent = Agent::new(Arc::new(SilentProvider), registry, AgentConfig::default());
+            agent.plan_state.enter_planning();
+            let initial_session = Session::in_memory();
+            let expected_session = initial_session.header.id.clone();
+            let session = Arc::new(Mutex::new(initial_session));
+            let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+            let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(|_| {}));
+            let result = host.call_tool(
+                ToolCall {
+                    id: "planned-write".into(),
+                    name: "read".into(),
+                    arguments: json!({"path":"rememberedCredentialValue123456"}),
+                    thought_signature: None,
+                },
+                &expected_session,
+            ).await.expect("policy result");
+            assert!(result.is_error);
+            assert_eq!(executions.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn read_local_scheme_remains_allowed_in_plan_and_ordinary_agent_calls() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let key = format!("eval-host-local-{}", uuid::Uuid::new_v4());
+            crate::url_router::write_local(&key, "local route contents").expect("local fixture");
+            let temp = tempfile::tempdir().expect("temporary project directory");
+            for planning in [true, false] {
+                let agent = Agent::new(
+                    Arc::new(SilentProvider),
+                    ToolRegistry::new(&["read"], temp.path(), None),
+                    AgentConfig::default(),
+                );
+                if planning { agent.plan_state.enter_planning(); }
+                let session_value = Session::in_memory();
+                let expected_session = session_value.header.id.clone();
+                let session = Arc::new(Mutex::new(session_value));
+                let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+                let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(|_| {}));
+                let result = host.call_tool(
+                    ToolCall {
+                        id: if planning { "planned-local-route" } else { "ordinary-local-route" }.into(),
+                        name: "read".into(),
+                        arguments: json!({"path": format!("local://{key}")}),
+                        thought_signature: None,
+                    },
+                    &expected_session,
+                ).await.expect("local route result");
+                assert!(!result.is_error, "known local route is permitted in both policies");
+                assert!(eval_host_text(&result).contains("local route contents"));
+            }
+        });
+    }
+
+    #[test]
+    fn dropping_pending_approval_revokes_read_before_execute_and_marks_interruption() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let entered = Arc::new(AtomicUsize::new(0));
+            let disposed = Arc::new(AtomicUsize::new(0));
+            let completed = Arc::new(AtomicUsize::new(0));
+            let registry = ToolRegistry::from_tools(vec![Box::new(PendingEvalReadFixture {
+                started: StdTestMutex::new(None),
+                entered: Arc::clone(&entered),
+                disposed: Arc::clone(&disposed),
+                completed: Arc::clone(&completed),
+            })]);
+            let mut agent = Agent::new(Arc::new(SilentProvider), registry, AgentConfig::default());
+            let (approval_started_tx, approval_started_rx) = futures::channel::oneshot::channel();
+            let approval_started = Arc::new(StdTestMutex::new(Some(approval_started_tx)));
+            let approval_started_signal = Arc::clone(&approval_started);
+            agent.config.tool_approval = Some(Arc::new(move |_| {
+                let sender = { approval_started_signal.lock().expect("approval signal lock").take() };
+                if let Some(sender) = sender {
+                    let _ = sender.send(());
+                }
+                Box::pin(std::future::pending::<ToolApprovalDecision>())
+            }));
+            let initial_session = Session::in_memory();
+            let expected_session = initial_session.header.id.clone();
+            let session = Arc::new(Mutex::new(initial_session));
+            let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+            let events = Arc::new(StdTestMutex::new(Vec::new()));
+            let event_log = Arc::clone(&events);
+            let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(move |event| {
+                event_log.lock().expect("event log lock").push(event);
+            }));
+            let call = ToolCall {
+                id: "drop-during-approval".into(),
+                name: "read".into(),
+                arguments: json!({"path":"local.txt"}),
+                thought_signature: None,
+            };
+            let admission = host.reserve_eval_read(&call, &expected_session).await
+                .expect("reservation check").expect("local read admission");
+            let call_future = Box::pin(host.call_tool_for_eval(admission));
+            let approval_future = Box::pin(approval_started_rx);
+            let pending_call = match futures::future::select(call_future, approval_future).await {
+                futures::future::Either::Right((Ok(()), pending_call)) => pending_call,
+                futures::future::Either::Left((result, _)) => panic!("call ended before approval hold: {result:?}"),
+                futures::future::Either::Right((Err(error), _)) => panic!("approval hold failed: {error}"),
+            };
+            drop(pending_call);
+            assert_eq!(entered.load(Ordering::SeqCst), 0, "Tool::execute was never entered");
+            assert_eq!(disposed.load(Ordering::SeqCst), 0, "no execution guard was created");
+            assert_eq!(completed.load(Ordering::SeqCst), 0);
+            {
+                let events = events.lock().expect("event log lock");
+                assert!(events.iter().any(|event| matches!(event,
+                    AgentEvent::ToolExecutionEnd { tool_call_id, result, is_error: true, .. }
+                        if tool_call_id == "drop-during-approval"
+                            && result.content.iter().any(|block| matches!(block,
+                                ContentBlock::Text(text) if text.text.contains("EVAL_HOST_INTERRUPTED")
+                            ))
+                )));
+                drop(events);
+            }
+        });
+    }
+
+    #[test]
+    fn dropping_active_read_execution_disposes_its_pending_future_synchronously() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let (started_tx, started_rx) = futures::channel::oneshot::channel();
+            let entered = Arc::new(AtomicUsize::new(0));
+            let disposed = Arc::new(AtomicUsize::new(0));
+            let completed = Arc::new(AtomicUsize::new(0));
+            let registry = ToolRegistry::from_tools(vec![Box::new(PendingEvalReadFixture {
+                started: StdTestMutex::new(Some(started_tx)),
+                entered: Arc::clone(&entered),
+                disposed: Arc::clone(&disposed),
+                completed: Arc::clone(&completed),
+            })]);
+            let agent = Agent::new(Arc::new(SilentProvider), registry, AgentConfig::default());
+            let initial_session = Session::in_memory();
+            let expected_session = initial_session.header.id.clone();
+            let session = Arc::new(Mutex::new(initial_session));
+            let agent_session = AgentSession::new(agent, session, false, ResolvedCompactionSettings::default());
+            let events = Arc::new(StdTestMutex::new(Vec::new()));
+            let event_log = Arc::clone(&events);
+            let host = AgentToolInvocationHost::new(&agent_session.agent, Arc::new(move |event| {
+                event_log.lock().expect("event log lock").push(event);
+            }));
+            let call = ToolCall {
+                id: "drop-active-read".into(),
+                name: "read".into(),
+                arguments: json!({"path":"local.txt"}),
+                thought_signature: None,
+            };
+            let admission = host.reserve_eval_read(&call, &expected_session).await
+                .expect("reservation").expect("local read admission");
+            let call_future = Box::pin(host.call_tool_for_eval(admission));
+            let started_future = Box::pin(started_rx);
+            let pending_call = match futures::future::select(call_future, started_future).await {
+                futures::future::Either::Right((Ok(()), pending_call)) => pending_call,
+                futures::future::Either::Left((result, _)) => panic!("call ended before Tool::execute entry: {result:?}"),
+                futures::future::Either::Right((Err(error), _)) => panic!("execution entry signal failed: {error}"),
+            };
+            assert_eq!(entered.load(Ordering::SeqCst), 1);
+            drop(pending_call);
+            assert_eq!(disposed.load(Ordering::SeqCst), 1, "the active Tool::execute future was synchronously dropped");
+            assert_eq!(completed.load(Ordering::SeqCst), 0, "pending execution never completed or detached");
+            {
+                let events = events.lock().expect("event log mutex");
+                assert!(events.iter().any(|event| matches!(event,
+                    AgentEvent::ToolExecutionEnd { tool_call_id, result, is_error: true, .. }
+                        if tool_call_id == "drop-active-read"
+                            && result.content.iter().any(|block| matches!(block,
+                                ContentBlock::Text(text) if text.text.contains("EVAL_HOST_INTERRUPTED")
+                            ))
+                )));
+                drop(events);
+            }
         });
     }
 }

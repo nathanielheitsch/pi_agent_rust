@@ -421,7 +421,7 @@ fn completed_and_caught_requests_remain_in_host_receipts() {
     assert_eq!(details["judgments"]["attempts"][1]["status"], "completed");
     assert!(!details.to_string().contains("PRIVATE-PROVIDER-PAYLOAD"));
     assert!(!details.to_string().contains("discarded"));
-    assert!(tool.description().contains("__pi_complete"));
+    assert!(include_str!("../../../../docs/judgment.md").contains("__pi_complete"));
     assert!(
         tool.parameters()["properties"]["judge_model"]["description"]
             .as_str()
@@ -728,13 +728,30 @@ fn dropping_structured_generation_releases_the_same_owned_stream() {
 fn model_facing_guidance_exposes_typed_completion_data_without_new_authority() {
     let dir = tempfile::tempdir().unwrap();
     let tool = EvalTool::new(dir.path());
+    let description = tool.description();
+    assert!(description.len() <= 1_200, "{} bytes", description.len());
     for term in [
-        "schema?",
-        "schemaValid=true",
-        "typed extraction",
-        "External schema resources",
+        "await tool.call(name,args)",
+        "await tool.result(name,args)",
+        "await tool.discover({query:'read',limit:16})",
+        "await tool.describe('read')",
+        "__pi_complete",
+        "__pi_judge",
+        "__pi_judge_batch",
+        "docs/eval.md",
+        "discovery grants no permission",
     ] {
-        assert!(tool.description().contains(term), "{term}");
+        assert!(description.contains(term), "{term}");
+    }
+    let guide = include_str!("../../../../docs/judgment.md");
+    let normalized_guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+    for term in [
+        "optional `schema`",
+        "schemaValid: true",
+        "host-validated JSON generation",
+        "external resources",
+    ] {
+        assert!(normalized_guide.contains(term), "{term}");
     }
     assert!(
         tool.parameters()["properties"]["judge_model"]["description"]

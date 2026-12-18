@@ -291,12 +291,51 @@ impl ResourceLoader {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     pub async fn load(
         manager: &PackageManager,
         cwd: &Path,
         config: &Config,
         cli: &ResourceCliOptions,
+    ) -> Result<Self> {
+        Self::load_with_roots(manager, cwd, config, cli, None).await
+    }
+
+    /// Load the full core for a trusted, test-owned temporary project.
+    ///
+    /// This entry is absent from production builds: explicit resolver roots must
+    /// not provide an untrusted production caller a project-trust bypass.
+    /// Roots select settings/discovery, not install destinations. These fixtures
+    /// have empty global packages and only local project/CLI declarations.
+    #[cfg(test)]
+    pub(crate) async fn load_fixture(
+        cwd: &Path,
+        config: &Config,
+        cli: &ResourceCliOptions,
+    ) -> Result<Self> {
+        let global_base_dir = cwd.join(".fixture-global-resources");
+        std::fs::create_dir_all(&global_base_dir)?;
+        let global_settings_path = global_base_dir.join("settings.json");
+        std::fs::write(&global_settings_path, br#"{"packages":[]}"#)?;
+        let project_base_dir = cwd.join(Config::project_dir());
+        let roots = ResolveRoots {
+            global_settings_path,
+            project_settings_path: project_base_dir.join("settings.json"),
+            global_base_dir,
+            project_base_dir,
+            project_settings_enabled: true,
+        };
+        // The entire fixture tree is trusted and owned by the test, explicitly.
+        let manager = PackageManager::new(cwd.to_path_buf()).with_project_trust(true);
+        Self::load_with_roots(&manager, cwd, config, cli, Some(&roots)).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn load_with_roots(
+        manager: &PackageManager,
+        cwd: &Path,
+        config: &Config,
+        cli: &ResourceCliOptions,
+        roots: Option<&ResolveRoots>,
     ) -> Result<Self> {
         // Avoid resolving settings/packages when all categories are disabled and there are no
         // explicit extension sources; this preserves the existing opt-out fast path.
@@ -304,6 +343,8 @@ impl ResourceLoader {
             cli.all_configured_resources_disabled() && cli.extension_paths.is_empty();
         let resolved = if skip_configured_resolution {
             crate::package_manager::ResolvedPaths::default()
+        } else if let Some(roots) = roots {
+            Box::pin(manager.resolve_with_roots(roots)).await?
         } else {
             Box::pin(manager.resolve()).await?
         };
@@ -322,7 +363,15 @@ impl ResourceLoader {
             .await?
         };
 
-        Self::load_resolved(cwd, config, cli, resolved, cli_extensions, true)
+        Self::load_resolved(
+            cwd,
+            config,
+            cli,
+            resolved,
+            cli_extensions,
+            true,
+            roots.map(|roots| roots.global_base_dir.as_path()),
+        )
     }
 
     /// Load only declarative skills, prompts, and themes from installed packages.
@@ -371,6 +420,7 @@ impl ResourceLoader {
             resolved,
             crate::package_manager::ResolvedPaths::default(),
             false,
+            None,
         )
     }
 
@@ -382,6 +432,7 @@ impl ResourceLoader {
         resolved: crate::package_manager::ResolvedPaths,
         cli_extensions: crate::package_manager::ResolvedPaths,
         include_extensions: bool,
+        agent_dir: Option<&Path>,
     ) -> Result<Self> {
         let enable_skill_commands = config.enable_skill_commands();
         validate_non_empty_cli_inputs(&cli.skill_paths, "skill path")?;
@@ -449,7 +500,7 @@ impl ResourceLoader {
 
         // Load skills, prompt templates, and themes in parallel — they are independent
         // filesystem walks that benefit from overlapped I/O on multi-core machines.
-        let agent_dir = Config::global_dir();
+        let agent_dir = agent_dir.map_or_else(Config::global_dir, Path::to_path_buf);
         let cwd_buf = cwd.to_path_buf();
         let (skills_join, prompts_join, themes_join) = std::thread::scope(|s| {
             let cwd_s = &cwd_buf;
@@ -2648,6 +2699,103 @@ where
 // Tests
 // ============================================================================
 
+/// Re-execute one exact fixture regression with hostile roots and fail-closed
+/// command sentinels. Only the owned child receives the synthetic environment.
+#[cfg(all(test, unix))]
+pub(crate) fn resource_fixture_poison_child(test_name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD: &str = "PI_RESOURCE_FIXTURE_CHILD_TEST";
+    const SENTINEL: &str = "PI_RESOURCE_FIXTURE_COMMAND_SENTINEL";
+    if std::env::var(CHILD).as_deref() == Ok(test_name) {
+        eprintln!("resource fixture poison child: {test_name}");
+        return false;
+    }
+
+    let temp = tempfile::tempdir().expect("create poison environment");
+    let home = temp.path().join("home");
+    let global = home.join(".pi/agent");
+    let bin = temp.path().join("bin");
+    let scratch = temp.path().join("tmp");
+    for dir in [&global, &bin, &scratch] {
+        std::fs::create_dir_all(dir).expect("create child-owned directories");
+    }
+    let settings = global.join("settings.json");
+    std::fs::write(
+        &settings,
+        br#"{"packages":["npm:fixture-must-not-install","git:example.invalid/must-not-clone"]}"#,
+    )
+    .expect("write hostile settings");
+    let prompts = global.join("prompts");
+    std::fs::create_dir_all(&prompts).expect("create hostile discovery root");
+    std::fs::write(
+        prompts.join("ambient-only.md"),
+        "Ambient prompt must not load.\n",
+    )
+    .expect("write hostile prompt");
+    let sentinel = temp.path().join("unexpected-command");
+    for program in ["npm", "git"] {
+        let path = bin.join(program);
+        std::fs::write(
+            &path,
+            b"#!/bin/sh\nprintf 'blocked\\n' >> \"$PI_RESOURCE_FIXTURE_COMMAND_SENTINEL\"\nexit 97\n",
+        )
+        .expect("write command sentinel");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("make sentinel executable");
+        // Prove each fake fails closed, using a separate probe destination.
+        let probe = temp.path().join(format!("probe-{program}"));
+        let status = std::process::Command::new(&path)
+            .env_clear()
+            .env(SENTINEL, &probe)
+            .status()
+            .expect("probe owned fake command");
+        assert_eq!(status.code(), Some(97));
+        assert_eq!(std::fs::read(&probe).expect("read probe"), b"blocked\n");
+    }
+
+    for mode in ["override", "global-dir", "home"] {
+        let mut command =
+            std::process::Command::new(std::env::current_exe().expect("test executable"));
+        command
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .current_dir(&scratch)
+            .env_clear()
+            .env(CHILD, test_name)
+            .env(SENTINEL, &sentinel)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("TMPDIR", &scratch)
+            .env("TMP", &scratch)
+            .env("TEMP", &scratch)
+            .env("PATH", &bin);
+        if mode == "override" {
+            command.env("PI_CONFIG_PATH", &settings);
+        }
+        if mode != "home" {
+            command.env("PI_CODING_AGENT_DIR", &global);
+        }
+        if let Some(stack) = std::env::var_os("RUST_MIN_STACK") {
+            command.env("RUST_MIN_STACK", stack);
+        }
+        let output = command.output().expect("run exact poison child");
+        assert!(
+            !sentinel.exists(),
+            "fixture attempted npm/git in isolated {mode} child"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success()
+                && stdout.contains("test result: ok. 1 passed; 0 failed;")
+                && stderr.contains(&format!("resource fixture poison child: {test_name}")),
+            "poison {mode} child did not execute and pass its exact regression:\n{stdout}\n{stderr}"
+        );
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2691,8 +2839,7 @@ mod tests {
 
     fn load_explicit_prompt(temp_dir: &tempfile::TempDir, path: &Path) -> Result<ResourceLoader> {
         run_async(async {
-            ResourceLoader::load(
-                &PackageManager::new(temp_dir.path().to_path_buf()),
+            ResourceLoader::load_fixture(
                 temp_dir.path(),
                 &Config::default(),
                 &prompt_only_cli(path),
@@ -3273,6 +3420,71 @@ mod tests {
         assert!(with_extension.has_explicit_paths());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn full_loader_fixture_ignores_poisoned_ambient_roots() {
+        if resource_fixture_poison_child(
+            "resources::tests::full_loader_fixture_ignores_poisoned_ambient_roots",
+        ) {
+            return;
+        }
+
+        // Exercise the actual original fixtures, including all enabled categories,
+        // CLI local extensions, negative validation, aliases and project dedup.
+        test_cli_extensions_load_when_no_extensions_flag_set();
+        test_resource_loader_rejects_missing_cli_extension_path();
+        test_resource_loader_rejects_missing_cli_skill_path();
+        test_resource_loader_rejects_blank_cli_skill_path();
+        test_resource_loader_rejects_blank_cli_extension_source();
+        test_resource_loader_rejects_missing_cli_prompt_path();
+        test_resource_loader_accepts_explicit_cli_prompt_alias_path();
+        test_resource_loader_rejects_invalid_cli_skill_file();
+        test_explicit_cli_skill_survives_no_skills_flag();
+        test_resource_loader_rejects_invalid_cli_theme_file();
+        test_resource_loader_accepts_explicit_cli_theme_alias_path();
+        test_extension_paths_deduped_between_settings_and_cli();
+
+        run_async(async {
+            let temp = tempfile::tempdir().expect("fixture project");
+            let project = temp.path().join(".pi");
+            let prompts = project.join("prompts");
+            fs::create_dir_all(&prompts).expect("project prompts");
+            fs::write(prompts.join("project.md"), "Project prompt.\n")
+                .expect("write project prompt");
+            let extension = temp.path().join("local.native.json");
+            fs::write(&extension, "{}").expect("write local extension");
+            fs::write(
+                project.join("settings.json"),
+                serde_json::to_vec(&json!({"extensions": [&extension]}))
+                    .expect("serialize local declaration"),
+            )
+            .expect("write project declaration");
+            let cli = ResourceCliOptions {
+                no_skills: false,
+                no_prompt_templates: false,
+                no_extensions: false,
+                no_themes: false,
+                skill_paths: Vec::new(),
+                prompt_paths: Vec::new(),
+                extension_paths: vec![extension.to_string_lossy().into_owned()],
+                theme_paths: Vec::new(),
+            };
+            let loader = ResourceLoader::load_fixture(temp.path(), &Config::default(), &cli)
+                .await
+                .expect("full enabled fixture core");
+            assert_eq!(loader.prompts().len(), 1);
+            assert_eq!(loader.prompts()[0].name, "project");
+            assert_eq!(loader.extensions(), &[extension]);
+        });
+
+        let temp = tempfile::tempdir().expect("explicit fixture project");
+        let explicit = temp.path().join("explicit.md");
+        fs::write(&explicit, "Explicit prompt.\n").expect("write explicit prompt");
+        let explicit_loader = load_explicit_prompt(&temp, &explicit).expect("explicit fixture");
+        assert_eq!(explicit_loader.prompts().len(), 1);
+        assert_eq!(explicit_loader.prompts()[0].name, "explicit");
+    }
+
     #[test]
     fn test_cli_extensions_load_when_no_extensions_flag_set() {
         run_async(async {
@@ -3280,7 +3492,6 @@ mod tests {
             let extension_path = temp_dir.path().join("ext.native.json");
             fs::write(&extension_path, "{}").expect("write extension");
 
-            let manager = PackageManager::new(temp_dir.path().to_path_buf());
             let config = Config::default();
             let cli = ResourceCliOptions {
                 no_skills: true,
@@ -3293,7 +3504,7 @@ mod tests {
                 theme_paths: Vec::new(),
             };
 
-            let loader = ResourceLoader::load(&manager, temp_dir.path(), &config, &cli)
+            let loader = ResourceLoader::load_fixture(temp_dir.path(), &config, &cli)
                 .await
                 .expect("load resources");
             assert!(loader.extensions().contains(&extension_path));
@@ -3306,7 +3517,6 @@ mod tests {
             let temp_dir = tempfile::tempdir().expect("tempdir");
             let missing_path = temp_dir.path().join("missing.native.json");
 
-            let manager = PackageManager::new(temp_dir.path().to_path_buf());
             let config = Config::default();
             let cli = ResourceCliOptions {
                 no_skills: true,
@@ -3319,7 +3529,7 @@ mod tests {
                 theme_paths: Vec::new(),
             };
 
-            let err = ResourceLoader::load(&manager, temp_dir.path(), &config, &cli)
+            let err = ResourceLoader::load_fixture(temp_dir.path(), &config, &cli)
                 .await
                 .expect_err("missing explicit CLI extension path should fail");
             assert!(
@@ -3335,7 +3545,6 @@ mod tests {
             let temp_dir = tempfile::tempdir().expect("tempdir");
             let missing_path = temp_dir.path().join("missing-skill.md");
 
-            let manager = PackageManager::new(temp_dir.path().to_path_buf());
             let config = Config::default();
             let cli = ResourceCliOptions {
                 no_skills: false,
@@ -3348,7 +3557,7 @@ mod tests {
                 theme_paths: Vec::new(),
             };
 
-            let err = ResourceLoader::load(&manager, temp_dir.path(), &config, &cli)
+            let err = ResourceLoader::load_fixture(temp_dir.path(), &config, &cli)
                 .await
                 .expect_err("missing explicit CLI skill path should fail");
             assert!(
@@ -3363,7 +3572,6 @@ mod tests {
         run_async(async {
             let temp_dir = tempfile::tempdir().expect("tempdir");
 
-            let manager = PackageManager::new(temp_dir.path().to_path_buf());
             let config = Config::default();
             let cli = ResourceCliOptions {
                 no_skills: false,
@@ -3376,7 +3584,7 @@ mod tests {
                 theme_paths: Vec::new(),
             };
 
-            let err = ResourceLoader::load(&manager, temp_dir.path(), &config, &cli)
+            let err = ResourceLoader::load_fixture(temp_dir.path(), &config, &cli)
                 .await
                 .expect_err("blank explicit CLI skill path should fail");
             assert!(
@@ -3392,7 +3600,6 @@ mod tests {
         run_async(async {
             let temp_dir = tempfile::tempdir().expect("tempdir");
 
-            let manager = PackageManager::new(temp_dir.path().to_path_buf());
             let config = Config::default();
             let cli = ResourceCliOptions {
                 no_skills: true,
@@ -3405,7 +3612,7 @@ mod tests {
                 theme_paths: Vec::new(),
             };
 
-            let err = ResourceLoader::load(&manager, temp_dir.path(), &config, &cli)
+            let err = ResourceLoader::load_fixture(temp_dir.path(), &config, &cli)
                 .await
                 .expect_err("blank explicit CLI extension source should fail");
             assert!(
@@ -3422,7 +3629,6 @@ mod tests {
             let temp_dir = tempfile::tempdir().expect("tempdir");
             let missing_path = temp_dir.path().join("missing-prompt.md");
 
-            let manager = PackageManager::new(temp_dir.path().to_path_buf());
             let config = Config::default();
             let cli = ResourceCliOptions {
                 no_skills: true,
@@ -3435,7 +3641,7 @@ mod tests {
                 theme_paths: Vec::new(),
             };
 
-            let err = ResourceLoader::load(&manager, temp_dir.path(), &config, &cli)
+            let err = ResourceLoader::load_fixture(temp_dir.path(), &config, &cli)
                 .await
                 .expect_err("missing explicit CLI prompt path should fail");
             assert!(
@@ -3461,7 +3667,6 @@ mod tests {
             let alias_path = temp_dir.path().join("review-alias.md");
             std::os::unix::fs::symlink(&prompt_path, &alias_path).expect("create prompt alias");
 
-            let manager = PackageManager::new(temp_dir.path().to_path_buf());
             let config = Config::default();
             let cli = ResourceCliOptions {
                 no_skills: true,
@@ -3477,7 +3682,7 @@ mod tests {
                 theme_paths: Vec::new(),
             };
 
-            let loader = ResourceLoader::load(&manager, temp_dir.path(), &config, &cli)
+            let loader = ResourceLoader::load_fixture(temp_dir.path(), &config, &cli)
                 .await
                 .expect("load explicit prompt alias");
             assert_eq!(loader.prompts().len(), 1);
@@ -3495,7 +3700,6 @@ mod tests {
             let skill_path = skill_dir.join("SKILL.md");
             fs::write(&skill_path, "# Missing frontmatter\n").expect("write skill");
 
-            let manager = PackageManager::new(temp_dir.path().to_path_buf());
             let config = Config::default();
             let cli = ResourceCliOptions {
                 no_skills: false,
@@ -3508,7 +3712,7 @@ mod tests {
                 theme_paths: Vec::new(),
             };
 
-            let err = ResourceLoader::load(&manager, temp_dir.path(), &config, &cli)
+            let err = ResourceLoader::load_fixture(temp_dir.path(), &config, &cli)
                 .await
                 .expect_err("invalid explicit CLI skill file should fail");
             assert!(
@@ -3533,7 +3737,6 @@ mod tests {
             )
             .expect("write skill");
 
-            let manager = PackageManager::new(temp_dir.path().to_path_buf());
             let config = Config::default();
             let cli = ResourceCliOptions {
                 no_skills: true,
@@ -3546,7 +3749,7 @@ mod tests {
                 theme_paths: Vec::new(),
             };
 
-            let loader = ResourceLoader::load(&manager, temp_dir.path(), &config, &cli)
+            let loader = ResourceLoader::load_fixture(temp_dir.path(), &config, &cli)
                 .await
                 .expect("load resources");
             assert_eq!(
@@ -3568,7 +3771,6 @@ mod tests {
             let theme_path = temp_dir.path().join("broken.json");
             fs::write(&theme_path, "{not-json").expect("write theme");
 
-            let manager = PackageManager::new(temp_dir.path().to_path_buf());
             let config = Config::default();
             let cli = ResourceCliOptions {
                 no_skills: true,
@@ -3581,7 +3783,7 @@ mod tests {
                 theme_paths: vec![theme_path.to_string_lossy().to_string()],
             };
 
-            let err = ResourceLoader::load(&manager, temp_dir.path(), &config, &cli)
+            let err = ResourceLoader::load_fixture(temp_dir.path(), &config, &cli)
                 .await
                 .expect_err("invalid explicit CLI theme file should fail");
             assert!(
@@ -3607,7 +3809,6 @@ mod tests {
             let alias_path = temp_dir.path().join("dark-alias.ini");
             std::os::unix::fs::symlink(&theme_path, &alias_path).expect("create theme alias");
 
-            let manager = PackageManager::new(temp_dir.path().to_path_buf());
             let config = Config::default();
             let cli = ResourceCliOptions {
                 no_skills: true,
@@ -3624,7 +3825,7 @@ mod tests {
                 ],
             };
 
-            let loader = ResourceLoader::load(&manager, temp_dir.path(), &config, &cli)
+            let loader = ResourceLoader::load_fixture(temp_dir.path(), &config, &cli)
                 .await
                 .expect("load explicit theme alias");
             assert_eq!(loader.themes().len(), 1);
@@ -3652,7 +3853,6 @@ mod tests {
             )
             .expect("write settings");
 
-            let manager = PackageManager::new(temp_dir.path().to_path_buf());
             let config = Config::default();
             let cli = ResourceCliOptions {
                 no_skills: true,
@@ -3665,7 +3865,7 @@ mod tests {
                 theme_paths: Vec::new(),
             };
 
-            let loader = ResourceLoader::load(&manager, temp_dir.path(), &config, &cli)
+            let loader = ResourceLoader::load_fixture(temp_dir.path(), &config, &cli)
                 .await
                 .expect("load resources");
             let matches = loader

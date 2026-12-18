@@ -152,7 +152,7 @@ impl Invocation<'_> {
                 "PI_JUDGE_IMAGE_HOST: local image paths require this cell's Agent tool host; supply an embedded image for a standalone Judge",
             ));
         }
-        if count > MAX_TOOL_CALLS.saturating_sub(self.tool_receipts.len()) {
+        if count > MAX_TOOL_CALLS.saturating_sub(self.native_receipts.len()) {
             return Err(Error::tool(
                 "judge",
                 "PI_JUDGE_IMAGE_CALL_LIMIT: image reads exceed the remaining per-cell host-call allowance",

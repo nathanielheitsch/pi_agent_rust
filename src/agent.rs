@@ -5905,7 +5905,7 @@ impl Agent {
         on_event: AgentEventHandler,
         latency: SharedTurnLatencyAccumulator,
     ) -> (ToolOutput, bool) {
-        self.execute_tool_in_session(tool_call, on_event, latency, None)
+        self.execute_tool_in_session(tool_call, on_event, latency, None, None, None)
             .await
     }
 
@@ -5939,9 +5939,17 @@ impl Agent {
         on_event: AgentEventHandler,
         latency: SharedTurnLatencyAccumulator,
         expected_session: Option<&str>,
+        eval_admission: Option<&crate::tools::EvalReadAdmission>,
+        eval_owner: Option<&crate::agent_cx::AgentCx>,
     ) -> (ToolOutput, bool) {
         if let Err(error) = self.check_invocation_session(expected_session).await {
             return (Self::xdev_text_output(&error.to_string(), true), true);
+        }
+        if eval_admission.is_some_and(|admission| !same_tool_call(&admission.call, &tool_call)) {
+            return (
+                Self::xdev_text_output("EVAL_READ_REVOKED: original admitted call changed", true),
+                true,
+            );
         }
         let extensions = self.extensions.clone();
 
@@ -5999,7 +6007,13 @@ impl Agent {
             } else {
                 let tool_started_at = Instant::now();
                 let outcome = self
-                    .execute_tool_without_hooks(&tool_call, Arc::clone(&on_event), expected_session)
+                    .execute_tool_without_hooks(
+                        &tool_call,
+                        Arc::clone(&on_event),
+                        expected_session,
+                        eval_admission,
+                        eval_owner,
+                    )
                     .await;
                 record_local_tool_latency(&latency, tool_started_at.elapsed());
                 outcome
@@ -6007,7 +6021,13 @@ impl Agent {
         } else {
             let tool_started_at = Instant::now();
             let outcome = self
-                .execute_tool_without_hooks(&tool_call, Arc::clone(&on_event), expected_session)
+                .execute_tool_without_hooks(
+                    &tool_call,
+                    Arc::clone(&on_event),
+                    expected_session,
+                    eval_admission,
+                    eval_owner,
+                )
                 .await;
             record_local_tool_latency(&latency, tool_started_at.elapsed());
             outcome
@@ -6370,6 +6390,8 @@ impl Agent {
         tool_call: &ToolCall,
         on_event: AgentEventHandler,
         expected_session: Option<&str>,
+        eval_admission: Option<&crate::tools::EvalReadAdmission>,
+        eval_owner: Option<&crate::agent_cx::AgentCx>,
     ) -> (ToolOutput, bool) {
         if let Err(error) = self.check_invocation_session(expected_session).await {
             return (Self::xdev_text_output(&error.to_string(), true), true);
@@ -6402,10 +6424,54 @@ impl Agent {
 
         // Find the tool in the current registry snapshot (kept alive for the
         // duration of the call so the handle outlives the await below).
-        let registry = self.tools.snapshot();
-        let Some(tool) = registry.get(&tool_call.name) else {
-            return (Self::tool_not_found_output(&tool_call.name), true);
+        let (registry, tool) = if let Some(admission) = eval_admission {
+            let (version, registry) = self.tools.snapshot_with_version();
+            let current = registry
+                .tools()
+                .iter()
+                .find(|candidate| candidate.name() == tool_call.name);
+            let Some(current) = current.filter(|candidate| {
+                Arc::ptr_eq(candidate, &admission.registration)
+                    && version == admission.registry_version
+                    && candidate.origin() != crate::tools::ToolOrigin::Extension
+                    && candidate.mcp_manager().is_none()
+                    && crate::tools::supports_eval_read_admission(candidate.name())
+                    && candidate
+                        .effects_for_input(&tool_call.arguments)
+                        .eval_read_only()
+            }) else {
+                return (
+                    Self::xdev_text_output(
+                        "EVAL_READ_REVOKED: registration or read effects changed before execution",
+                        true,
+                    ),
+                    true,
+                );
+            };
+            if !same_tool_call(&admission.call, tool_call) {
+                return (
+                    Self::xdev_text_output(
+                        "EVAL_READ_REVOKED: call arguments changed before execution",
+                        true,
+                    ),
+                    true,
+                );
+            }
+            let pinned = Arc::clone(current);
+            (registry, pinned)
+        } else {
+            let registry = self.tools.snapshot();
+            let Some(tool) = registry
+                .tools()
+                .iter()
+                .find(|candidate| candidate.name() == tool_call.name)
+                .cloned()
+            else {
+                return (Self::tool_not_found_output(&tool_call.name), true);
+            };
+            (registry, tool)
         };
+        let _registry_lifetime = registry;
 
         let tool_name = tool_call.name.clone();
         let tool_id = tool_call.id.clone();
@@ -6463,6 +6529,17 @@ impl Agent {
             },
             snapshot_privacy: &snapshot_privacy,
         };
+        if let Some(owner) = eval_owner
+            && owner.checkpoint().is_err()
+        {
+            return (
+                Self::xdev_text_output(
+                    "EVAL_CANCELLED: nested tool stopped before execution",
+                    true,
+                ),
+                true,
+            );
+        }
         let outcome = tool
             .execute_with_invocation(
                 &tool_call.id,
@@ -6653,6 +6730,201 @@ struct AgentToolInvocationHost<'a> {
     agent: &'a Agent,
     on_event: AgentEventHandler,
     revoked: AtomicBool,
+    invocation_id: uuid::Uuid,
+    owner: crate::agent_cx::AgentCx,
+}
+
+fn same_tool_call(left: &ToolCall, right: &ToolCall) -> bool {
+    left.id == right.id
+        && left.name == right.name
+        && left.arguments == right.arguments
+        && left.thought_signature == right.thought_signature
+}
+
+fn valid_discovery_text(value: &str, field: &str) -> Result<()> {
+    if value.len() > 128 || value.chars().any(char::is_control) {
+        return Err(Error::tool(
+            "eval",
+            format!(
+                "EVAL_DISCOVERY_ARGUMENT: {field} must be at most 128 UTF-8 bytes and contain no control characters"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn tool_discovery_result_fits(result: &crate::tools::ToolDiscoveryResult) -> Result<bool> {
+    Ok(crate::tools::discovery_json_size(result, 16 * 1024)?.is_some())
+}
+
+fn short_discovery_description(description: &str) -> (&str, bool) {
+    let mut end = description.len().min(160);
+    while !description.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&description[..end], end < description.len())
+}
+
+fn discovery_entry(
+    tool: &Arc<dyn Tool>,
+    provider_exposed: bool,
+) -> crate::tools::ToolDiscoveryEntry {
+    let (description, description_truncated) = short_discovery_description(tool.description());
+    crate::tools::ToolDiscoveryEntry {
+        name: tool.name().to_owned(),
+        description: description.to_owned(),
+        description_truncated,
+        schema_exposure: if provider_exposed {
+            crate::tools::ToolSchemaExposure::Provider
+        } else {
+            crate::tools::ToolSchemaExposure::Discoverable
+        },
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep List/Describe construction on the captured registry/version with their common response-budget checks visible together."
+)]
+fn build_tool_discovery(
+    agent: &Agent,
+    request: crate::tools::ToolDiscoveryRequest,
+) -> Result<crate::tools::ToolDiscoveryResult> {
+    use crate::tools::{ToolDiscoveryRequest as Request, ToolDiscoveryResult as ResultShape};
+    const MAX_SCHEMA_BYTES: usize = 8 * 1024;
+    let (version, registry) = agent.tools.snapshot_with_version();
+    let promoted = agent
+        .promoted_tools
+        .lock()
+        .map(|set| set.clone())
+        .unwrap_or_default();
+    let provider_exposed = |name: &str| !registry.is_discoverable(name) || promoted.contains(name);
+    let hidden = |name: &str| name == "eval" || name == "xdev" || name.starts_with("__pi_");
+    let result = match request {
+        Request::Describe { name } => {
+            valid_discovery_text(&name, "name")?;
+            let Some(tool) = registry
+                .tools()
+                .iter()
+                .find(|tool| tool.name() == name && !hidden(tool.name()))
+            else {
+                return Ok(ResultShape::NotAvailable { version });
+            };
+            if tool.name().len() > 128 || tool.name().chars().any(char::is_control) {
+                return Ok(ResultShape::NotAvailable { version });
+            }
+            let parameters = tool.parameters();
+            if !parameters.is_boolean() && !parameters.is_object() {
+                return Err(Error::tool(
+                    "eval",
+                    format!(
+                        "EVAL_DISCOVERY_INVALID_SCHEMA: {name:?} parameters must be a boolean or object JSON Schema"
+                    ),
+                ));
+            }
+            let schema_fits =
+                crate::tools::discovery_json_size(&parameters, MAX_SCHEMA_BYTES)?.is_some();
+            if schema_fits {
+                ResultShape::Described {
+                    version,
+                    tool: discovery_entry(tool, provider_exposed(tool.name())),
+                    parameters,
+                }
+            } else {
+                ResultShape::SchemaTooLarge {
+                    version,
+                    name,
+                    limit_bytes: MAX_SCHEMA_BYTES,
+                    guidance: "Inspect the tool documentation or narrow the task; schemas are returned whole.".to_owned(),
+                }
+            }
+        }
+        Request::List {
+            query,
+            limit,
+            after,
+        } => {
+            if let Some(value) = &query {
+                valid_discovery_text(value, "query")?;
+            }
+            if let Some(value) = &after {
+                valid_discovery_text(value, "after")?;
+            }
+            let limit = limit.unwrap_or(16);
+            if limit == 0 {
+                return Err(Error::tool(
+                    "eval",
+                    "EVAL_DISCOVERY_ARGUMENT: limit must be positive",
+                ));
+            }
+            let limit = limit.min(32) as usize;
+            let needle = query.as_deref().unwrap_or("").to_lowercase();
+            let mut matches: Vec<_> = registry
+                .tools()
+                .iter()
+                .filter(|tool| !hidden(tool.name()))
+                .filter(|tool| {
+                    tool.name().len() <= 128 && !tool.name().chars().any(char::is_control)
+                })
+                .filter(|tool| after.as_deref().is_none_or(|cursor| tool.name() > cursor))
+                .filter(|tool| {
+                    let (description, _) = short_discovery_description(tool.description());
+                    needle.is_empty()
+                        || tool.name().to_lowercase().contains(&needle)
+                        || description.to_lowercase().contains(&needle)
+                })
+                .collect();
+            matches.sort_by(|left, right| left.name().cmp(right.name()));
+            let truncated = matches.len() > limit;
+            let mut entries: Vec<_> = matches
+                .iter()
+                .take(limit)
+                .map(|tool| discovery_entry(tool, provider_exposed(tool.name())))
+                .collect();
+            let mut next_after = if truncated {
+                entries.last().map(|entry| entry.name.clone())
+            } else {
+                None
+            };
+            let mut response = ResultShape::List {
+                version,
+                tools: entries.clone(),
+                truncated,
+                next_after: next_after.clone(),
+            };
+            while !tool_discovery_result_fits(&response)? && !entries.is_empty() {
+                entries.pop();
+                next_after = entries.last().map(|entry| entry.name.clone());
+                response = ResultShape::List {
+                    version,
+                    tools: entries.clone(),
+                    truncated: true,
+                    next_after: next_after.clone(),
+                };
+            }
+            let final_truncated = matches!(
+                &response,
+                ResultShape::List {
+                    truncated: true,
+                    ..
+                }
+            );
+            if final_truncated && entries.is_empty() {
+                return Err(Error::tool(
+                    "eval",
+                    "EVAL_DISCOVERY_PAGE_TOO_LARGE: no entry fit the response envelope; narrow the query",
+                ));
+            }
+            response
+        }
+    };
+    if !tool_discovery_result_fits(&result)? {
+        return Err(Error::tool(
+            "eval",
+            "EVAL_DISCOVERY_TOO_LARGE: metadata response exceeds 16 KiB",
+        ));
+    }
+    Ok(result)
 }
 
 impl<'a> AgentToolInvocationHost<'a> {
@@ -6661,6 +6933,8 @@ impl<'a> AgentToolInvocationHost<'a> {
             agent,
             on_event,
             revoked: AtomicBool::new(false),
+            invocation_id: uuid::Uuid::new_v4(),
+            owner: crate::agent_cx::AgentCx::for_current_or_request(),
         }
     }
 
@@ -6691,6 +6965,62 @@ impl<'a> AgentToolInvocationHost<'a> {
             ));
         }
         Ok(())
+    }
+
+    async fn execute(
+        &self,
+        call: ToolCall,
+        expected_session: &str,
+        admission: Option<&crate::tools::EvalReadAdmission>,
+    ) -> Result<ToolOutput> {
+        if matches!(call.name.as_str(), "eval" | "xdev") || call.name.starts_with("__pi_") {
+            return Err(Error::tool(
+                "eval",
+                "EVAL_BRIDGE_RECURSION: eval and dispatch wrappers cannot be called from a cell; call the target tool directly",
+            ));
+        }
+        if self.agent.tools.snapshot().get(&call.name).is_none() {
+            return Err(Error::tool(
+                "eval",
+                "EVAL_BRIDGE_UNAVAILABLE: tool is not enabled in this Agent",
+            ));
+        }
+        self.owner
+            .checkpoint()
+            .map_err(|_| Error::tool("eval", "EVAL_CANCELLED: nested tool stopped"))?;
+        self.check_session(expected_session).await?;
+        let mut event = NestedToolEvent {
+            call: call.clone(),
+            on_event: Arc::clone(&self.on_event),
+            completed: false,
+        };
+        (self.on_event)(AgentEvent::ToolExecutionStart {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args: call.arguments.clone(),
+        });
+        self.agent
+            .check_invocation_session(Some(expected_session))
+            .await?;
+        let latency = Arc::new(StdMutex::new(TurnLatencyAccumulator::started()));
+        let (mut output, is_error) = self
+            .agent
+            .execute_tool_in_session(
+                call,
+                Arc::clone(&self.on_event),
+                latency,
+                Some(expected_session),
+                admission,
+                Some(&self.owner),
+            )
+            .await;
+        self.owner
+            .checkpoint()
+            .map_err(|_| Error::tool("eval", "EVAL_CANCELLED: nested tool stopped"))?;
+        self.check_session(expected_session).await?;
+        output.is_error = is_error;
+        event.finish(&output);
+        Ok(output)
     }
 }
 
@@ -6729,59 +7059,70 @@ impl Drop for NestedToolEvent {
 #[async_trait]
 impl crate::tools::ToolInvocationHost for AgentToolInvocationHost<'_> {
     async fn call_tool(&self, call: ToolCall, expected_session: &str) -> Result<ToolOutput> {
-        // Eval owns an exclusive kernel lease. The dispatcher is unnecessary:
-        // registered discoverable tools can be called by their actual names.
-        // Rejecting all wrappers here also prevents xdev -> xdev -> eval.
+        self.execute(call, expected_session, None).await
+    }
+
+    async fn reserve_eval_read(
+        &self,
+        call: &ToolCall,
+        expected_session: &str,
+    ) -> Result<Option<crate::tools::EvalReadAdmission>> {
         if matches!(call.name.as_str(), "eval" | "xdev") || call.name.starts_with("__pi_") {
-            return Err(Error::tool(
-                "eval",
-                "EVAL_BRIDGE_RECURSION: eval and dispatch wrappers cannot be called from a cell; call the target tool directly",
-            ));
+            return Ok(None);
         }
-        if self.agent.tools.snapshot().get(&call.name).is_none() {
-            return Err(Error::tool(
-                "eval",
-                "EVAL_BRIDGE_UNAVAILABLE: tool is not enabled in this Agent",
-            ));
-        }
-        let owner = crate::agent_cx::AgentCx::for_current_or_request();
-        owner
-            .checkpoint()
-            .map_err(|_| Error::tool("eval", "EVAL_CANCELLED: nested tool stopped"))?;
         self.check_session(expected_session).await?;
-        let mut event = NestedToolEvent {
-            call: call.clone(),
-            on_event: Arc::clone(&self.on_event),
-            completed: false,
+        let (version, registry) = self.agent.tools.snapshot_with_version();
+        let Some(tool) = registry
+            .tools()
+            .iter()
+            .find(|tool| tool.name() == call.name)
+        else {
+            return Ok(None);
         };
-        (self.on_event)(AgentEvent::ToolExecutionStart {
-            tool_call_id: call.id.clone(),
-            tool_name: call.name.clone(),
-            args: call.arguments.clone(),
-        });
-        // The start callback can switch sessions or cancel the owning turn.
-        self.agent
-            .check_invocation_session(Some(expected_session))
-            .await?;
-        // The outer eval already measures this entire interval. Do not add
-        // nested samples to its accumulator and double-count tool latency.
-        let latency = Arc::new(StdMutex::new(TurnLatencyAccumulator::started()));
-        let (mut output, is_error) = self
-            .agent
-            .execute_tool_in_session(
-                call,
-                Arc::clone(&self.on_event),
-                latency,
-                Some(expected_session),
-            )
-            .await;
-        owner
-            .checkpoint()
-            .map_err(|_| Error::tool("eval", "EVAL_CANCELLED: nested tool stopped"))?;
+        if tool.origin() == crate::tools::ToolOrigin::Extension
+            || tool.mcp_manager().is_some()
+            || !crate::tools::supports_eval_read_admission(tool.name())
+            || !tool.effects_for_input(&call.arguments).eval_read_only()
+        {
+            return Ok(None);
+        }
+        Ok(Some(crate::tools::EvalReadAdmission {
+            host_identity: self.invocation_id,
+            expected_session: expected_session.to_owned(),
+            call: call.clone(),
+            registration: Arc::clone(tool),
+            registry_version: version,
+        }))
+    }
+
+    async fn call_tool_for_eval(
+        &self,
+        admission: crate::tools::EvalReadAdmission,
+    ) -> Result<ToolOutput> {
+        if admission.host_identity != self.invocation_id {
+            return Err(Error::tool(
+                "eval",
+                "EVAL_READ_REVOKED: admission belongs to another host invocation",
+            ));
+        }
+        self.check_session(&admission.expected_session).await?;
+        self.execute(
+            admission.call.clone(),
+            &admission.expected_session,
+            Some(&admission),
+        )
+        .await
+    }
+
+    async fn discover_tools(
+        &self,
+        expected_session: &str,
+        request: crate::tools::ToolDiscoveryRequest,
+    ) -> Result<crate::tools::ToolDiscoveryResult> {
         self.check_session(expected_session).await?;
-        output.is_error = is_error;
-        event.finish(&output);
-        Ok(output)
+        let result = build_tool_discovery(self.agent, request)?;
+        self.check_session(expected_session).await?;
+        Ok(result)
     }
 }
 

@@ -5,6 +5,15 @@ Windsurf, Gemini, and Codex in the same registry as native Pi definitions.
 Imported servers use the existing `/mcp` trust controls, executable identity
 checks, transports, tool discovery, and resource/prompt access.
 
+Agent-hosted eval can request bounded metadata for MCP tools that are mounted in
+the current registry, including their exact argument schemas. This metadata is
+descriptive only: it does not acknowledge trust, grant policy or plan
+permission, connect/reconcile servers, or authorize a call. Discovery does not
+change the current MCP provider-schema inventory or defer MCP schemas; actual
+calls continue through the normal Agent tool path. See
+[`eval.md`](../eval.md#compact-tool-metadata-discovery) for the script API and
+its response bounds.
+
 ## Files and precedence
 
 The first definition of a server name wins the entire definition; fields from

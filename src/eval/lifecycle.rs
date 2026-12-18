@@ -53,14 +53,14 @@ struct Cell {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CellStop {
+pub(super) enum CellStop {
     Cancelled,
     Timeout,
     Session(OwnershipStop),
 }
 
 impl CellStop {
-    const fn code(self) -> &'static str {
+    pub(super) const fn code(self) -> &'static str {
         match self {
             Self::Cancelled => "EVAL_CANCELLED",
             Self::Timeout => "EVAL_TIMEOUT",
@@ -117,31 +117,47 @@ async fn wait_owned<F: Future>(
 /// Watch quiet kernels and native bridge waits as well as output-producing
 /// cells. The outer watchdog covers identity resolution too: a contended
 /// session lock remains pending, but cannot hide cancellation or the deadline.
-async fn wait_in_session<F: Future>(
+pub(super) async fn wait_in_session<F: Future>(
     owner: &AgentCx,
     deadline: Instant,
     session: &CellSession,
     future: F,
 ) -> std::result::Result<F::Output, CellStop> {
     wait_owned(owner, Some(deadline), async {
+        // Initial admission is deliberately validated before the operation is
+        // first polled. Later resolver waits are multiplexed with the owned
+        // operation so a contended registry lock cannot stall native work.
+        session.check().await.map_err(CellStop::Session)?;
         let mut pending = Box::pin(future);
+        let mut monitor = Box::pin(wait_for_session_tick(owner, session));
         loop {
-            session.check().await.map_err(CellStop::Session)?;
-            let time = owner.time();
-            let sleeper = Box::pin(time.sleep(Duration::from_millis(20)));
-            match futures::future::select(pending, sleeper).await {
+            match futures::future::select(pending.as_mut(), monitor.as_mut()).await {
                 futures::future::Either::Left((output, _)) => {
-                    // Includes a callback changing session during a Ready
-                    // poll. The kernel may already have returned to its slot;
-                    // the caller retires it while still holding admission.
+                    // The operation result remains private until a fresh
+                    // resolver check completes after the operation is ready.
+                    // select borrows both pinned futures, so explicitly drop
+                    // the owned periodic monitor before starting that lookup.
+                    // It may still own a queued resolver/lock waiter.
+                    drop(monitor);
                     session.check().await.map_err(CellStop::Session)?;
                     return Ok(output);
                 }
-                futures::future::Either::Right(((), operation)) => pending = operation,
+                futures::future::Either::Right((check, _)) => {
+                    check?;
+                    monitor = Box::pin(wait_for_session_tick(owner, session));
+                }
             }
         }
     })
     .await?
+}
+
+async fn wait_for_session_tick(
+    owner: &AgentCx,
+    session: &CellSession,
+) -> std::result::Result<(), CellStop> {
+    owner.time().sleep(Duration::from_millis(20)).await;
+    session.check().await.map_err(CellStop::Session)
 }
 
 fn before_execution_stop(stop: CellStop) -> Error {
@@ -1028,6 +1044,287 @@ mod tests {
         ));
         assert_eq!(result, Err(CellStop::Session(OwnershipStop::Changed)));
         assert!(!started.get());
+    }
+
+    #[test]
+    fn pending_session_resolver_does_not_block_operation_and_withholds_result() {
+        let owner = AgentCx::for_testing();
+        let scope = crate::jobs::JobSessionScope::fixed("a");
+        let session = CellSession::new(scope.clone(), "a".into());
+        let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+        let release_rx = std::sync::Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let operation_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = std::sync::Arc::clone(&operation_done);
+        let mut waiting = Box::pin(wait_in_session(
+            &owner,
+            Instant::now() + Duration::from_secs(5),
+            &session,
+            async move {
+                let gate = std::sync::Arc::clone(&release_rx);
+                scope.bind(std::sync::Arc::new(move || {
+                    let receiver = gate.lock().unwrap().take();
+                    Box::pin(async move {
+                        receiver.expect("one final resolver call").await.ok()?;
+                        Some("a".to_owned())
+                    })
+                }));
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                42
+            },
+        ));
+        run(async {
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            assert!(
+                operation_done.load(std::sync::atomic::Ordering::SeqCst),
+                "the operation is polled while its session resolver is pending"
+            );
+            release_tx
+                .send(())
+                .expect("final validation is still waiting");
+            assert_eq!(waiting.await, Ok(42));
+        });
+    }
+
+    #[test]
+    fn pending_periodic_resolver_is_kept_while_operation_progresses_across_ticks() {
+        let owner = AgentCx::for_testing();
+        let scope = crate::jobs::JobSessionScope::fixed("a");
+        let session = CellSession::new(scope.clone(), "a".into());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resolver_calls = std::sync::Arc::clone(&calls);
+        let (resolver_tx, resolver_rx) = futures::channel::oneshot::channel::<()>();
+        let resolver_rx = std::sync::Arc::new(std::sync::Mutex::new(Some(resolver_rx)));
+        let resolver: crate::jobs::JobSessionIdResolver = std::sync::Arc::new(move || {
+            let index = resolver_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if index == 1 {
+                let receiver = resolver_rx.lock().unwrap().take();
+                Box::pin(async move {
+                    receiver
+                        .expect("single pending periodic lookup")
+                        .await
+                        .ok()?;
+                    Some("a".to_owned())
+                })
+            } else {
+                Box::pin(async { Some("a".to_owned()) })
+            }
+        });
+        scope.bind(resolver);
+        let (operation_tx, operation_rx) = futures::channel::oneshot::channel::<()>();
+        let operation_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = std::sync::Arc::clone(&operation_started);
+        let waiting = wait_in_session(
+            &owner,
+            Instant::now() + Duration::from_secs(5),
+            &session,
+            async move {
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = operation_rx.await;
+                42
+            },
+        );
+        let calls_for_controller = std::sync::Arc::clone(&calls);
+        let started_for_controller = std::sync::Arc::clone(&operation_started);
+        let controller_owner = owner.clone();
+        let controller = async move {
+            controller_owner
+                .time()
+                .sleep(Duration::from_millis(55))
+                .await;
+            assert_eq!(
+                calls_for_controller.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "one pending resolver future survives multiple outer ticks"
+            );
+            assert!(
+                started_for_controller.load(std::sync::atomic::Ordering::SeqCst),
+                "operation progresses while resolver is pending"
+            );
+            resolver_tx
+                .send(())
+                .expect("periodic resolver remains owned");
+            controller_owner
+                .time()
+                .sleep(Duration::from_millis(25))
+                .await;
+            operation_tx.send(()).expect("operation remains owned");
+        };
+        let (result, ()) = run(async { futures::join!(waiting, controller) });
+        assert_eq!(result, Ok(42));
+    }
+
+    #[test]
+    fn completed_operation_drops_pending_monitor_before_fresh_final_check() {
+        struct DropMark(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropMark {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let owner = AgentCx::for_testing();
+        let scope = crate::jobs::JobSessionScope::fixed("a");
+        let session = CellSession::new(scope.clone(), "a".into());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let periodic_dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let periodic_drop_for_resolver = std::sync::Arc::clone(&periodic_dropped);
+        let (periodic_tx, periodic_rx) = futures::channel::oneshot::channel::<()>();
+        let periodic_rx = std::sync::Arc::new(std::sync::Mutex::new(Some(periodic_rx)));
+        let (final_tx, final_rx) = futures::channel::oneshot::channel::<()>();
+        let final_rx = std::sync::Arc::new(std::sync::Mutex::new(Some(final_rx)));
+        let resolver_calls = std::sync::Arc::clone(&calls);
+        scope.bind(std::sync::Arc::new(move || {
+            match resolver_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Box::pin(async { Some("a".to_owned()) }),
+                1 => {
+                    let receiver = periodic_rx.lock().unwrap().take();
+                    let dropped = std::sync::Arc::clone(&periodic_drop_for_resolver);
+                    Box::pin(async move {
+                        let _drop_mark = DropMark(dropped);
+                        receiver.expect("periodic resolver receiver").await.ok()?;
+                        Some("a".to_owned())
+                    })
+                }
+                _ => {
+                    assert!(
+                        periodic_drop_for_resolver.load(std::sync::atomic::Ordering::SeqCst),
+                        "periodic resolver must be disposed before final validation starts"
+                    );
+                    let receiver = final_rx.lock().unwrap().take();
+                    Box::pin(async move {
+                        receiver
+                            .expect("fresh final resolver receiver")
+                            .await
+                            .ok()?;
+                        Some("a".to_owned())
+                    })
+                }
+            }
+        }));
+
+        let (operation_tx, operation_rx) = futures::channel::oneshot::channel::<()>();
+        let operation_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = std::sync::Arc::clone(&operation_started);
+        let mut waiting = Box::pin(wait_in_session(
+            &owner,
+            Instant::now() + Duration::from_secs(5),
+            &session,
+            async move {
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = operation_rx.await;
+                42
+            },
+        ));
+
+        run(async {
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            owner.time().sleep(Duration::from_millis(30)).await;
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            assert!(operation_started.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert!(!periodic_dropped.load(std::sync::atomic::Ordering::SeqCst));
+
+            operation_tx.send(()).expect("operation is still pending");
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            assert!(periodic_dropped.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+            final_tx.send(()).expect("final result remains withheld");
+            assert_eq!(waiting.await, Ok(42));
+        });
+        let _ = periodic_tx;
+    }
+
+    #[test]
+    fn ready_session_monitor_yields_for_sibling_progress() {
+        let owner = AgentCx::for_testing();
+        let scope = crate::jobs::JobSessionScope::fixed("a");
+        let session = CellSession::new(scope, "a".into());
+        let (sibling_tx, sibling_rx) = futures::channel::oneshot::channel::<()>();
+        let waiting = wait_in_session(
+            &owner,
+            Instant::now() + Duration::from_secs(5),
+            &session,
+            async move {
+                let _ = sibling_rx.await;
+                9
+            },
+        );
+        let sibling_owner = owner.clone();
+        let sibling = async move {
+            sibling_owner.time().sleep(Duration::from_millis(30)).await;
+            sibling_tx
+                .send(())
+                .expect("sibling is polled while session checks are ready");
+        };
+        let (result, ()) = run(async { futures::join!(waiting, sibling) });
+        assert_eq!(result, Ok(9));
+    }
+
+    #[test]
+    fn cancellation_and_deadline_interrupt_a_pending_periodic_resolver() {
+        let owner = AgentCx::for_testing();
+        let scope = crate::jobs::JobSessionScope::fixed("a");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resolver_calls = std::sync::Arc::clone(&calls);
+        let resolver: crate::jobs::JobSessionIdResolver = std::sync::Arc::new(move || {
+            if resolver_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Box::pin(async { Some("a".to_owned()) })
+            } else {
+                Box::pin(std::future::pending())
+            }
+        });
+        scope.bind(resolver);
+        let session = CellSession::new(scope, "a".into());
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let operation_started = std::sync::Arc::clone(&started);
+        let mut waiting = Box::pin(wait_in_session(
+            &owner,
+            Instant::now() + Duration::from_secs(5),
+            &session,
+            async move {
+                operation_started.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            },
+        ));
+        run(async {
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            assert!(started.load(std::sync::atomic::Ordering::SeqCst));
+            asupersync::time::sleep(asupersync::time::wall_now(), Duration::from_millis(25)).await;
+            // Drive the pending cell after the tick before inspecting the
+            // second resolver: a wake alone does not poll this owned future.
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            owner.set_cancel_requested(true);
+            assert_eq!(waiting.await, Err(CellStop::Cancelled));
+        });
+
+        let owner = AgentCx::for_testing();
+        let scope = crate::jobs::JobSessionScope::fixed("a");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resolver_calls = std::sync::Arc::clone(&calls);
+        let resolver: crate::jobs::JobSessionIdResolver = std::sync::Arc::new(move || {
+            if resolver_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Box::pin(async { Some("a".to_owned()) })
+            } else {
+                Box::pin(std::future::pending())
+            }
+        });
+        scope.bind(resolver);
+        let session = CellSession::new(scope, "a".into());
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let operation_started = std::sync::Arc::clone(&started);
+        let result = run(wait_in_session(
+            &owner,
+            Instant::now() + Duration::from_millis(35),
+            &session,
+            async move {
+                operation_started.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            },
+        ));
+        assert_eq!(result, Err(CellStop::Timeout));
+        assert!(started.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

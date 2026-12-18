@@ -28,8 +28,9 @@ if not result["isError"]:
 
 Python requires both the name and argument dictionary. A native unsuccessful
 `ToolOutput` is returned with `isError: True`; bridge and decoding failures
-raise `ToolBridgeError`. Concurrent calls share the existing serialized async
-bridge. Cancelling a queued call sends nothing; cancelling a dispatched call
+raise `ToolBridgeError`. JavaScript Agent-hosted cells may overlap up to four
+admitted native reads; barriers and all Python/standalone calls remain serial.
+Cancelling a queued call sends nothing; cancelling a dispatched call
 drains its reply before raising cancellation, without retrying it. Cell-end
 cleanup also drains dispatched work. The original host deadline bounds a
 stalled exchange, and already performed effects are not rolled back.
@@ -67,9 +68,12 @@ eval does not enable any other tool. A disabled tool fails with
 Agent. Calling an opt-in tool such as `subagent` therefore requires that tool to
 be mounted and the ordinary approval policy to permit its request.
 
-There are at most **64 attempted host tool calls per cell**, including denied
-calls. Each receives a fresh native tool-call ID and the normal start, update
-and end events. All calls, including time spent awaiting approval, use the
+There are at most **64 reserved native host-tool attempts per cell**, including
+reserved attempts denied by policy. Each reservation allocates a fresh native
+tool-call ID. A guest Promise alone or a transport refusal before reservation
+allocates neither a native ID nor a receipt. Ordinary native dispatch still uses
+the Agent's normal start, update and end events. All calls, including time spent
+awaiting approval, use the
 cell's existing deadline. The native caller captures the session identity before
 queueing, checks it at the first bridge lookup, and checks it again immediately
 before native dispatch after approval and hooks. A host cannot follow a cell
@@ -80,17 +84,33 @@ successful; effects already performed by a tool are not rolled back.
 `EVAL_BRIDGE_RECURSION`. Call a discoverable tool by its own name. This avoids
 reacquiring the same kernel lease or obtaining a fresh host budget through a
 wrapper. The host is borrowed only by the active invocation, never retained in
-the kernel or forwarded to a nested tool. Native calls are serialized, but an
-explicit background subagent launch returns while its owned task keeps running.
+the kernel or forwarded to a nested tool. JavaScript Agent-hosted cells may
+overlap up to four admitted native reads; writes and other barriers wait for
+earlier reads. A synchronous helper called while asynchronous Agent-hosted
+bridge work is outstanding fails with `EVAL_BRIDGE_MIXED_MODE`; catch that
+error and await the outstanding calls before retrying. This transport refusal
+may be delivered ahead of earlier results so the blocked synchronous call can
+return. The blocked JS producer cannot issue or pump another bridge request
+until it consumes that direct refusal; this causal property applies only to
+`EVAL_BRIDGE_MIXED_MODE`, not ordinary result delivery. Ordinary tool results
+and native receipt arrays retain input order.
+Python and standalone fallback calls remain serial. An explicit background
+subagent launch returns while its owned task keeps running.
 The retained helpers below use this same bridge for launch and management.
 
 Native result details include `toolCalls` with schema `pi.eval.tool_calls.v1`.
-Each entry records `toolCallId`, `tool`, and `status` (`completed`, `failed` or
-`incomplete`); completed/failed results also include `isError`. Receipts contain
-no tool arguments or output bodies. They survive caught guest errors and
-partial cells. An incomplete or failed call may have performed effects; the
-status is not a rollback guarantee. Python hard failures include the receipts
-in the error's `EVAL_TOOL_CALLS` field.
+Each entry describes a reserved native attempt and records `toolCallId`, `tool`,
+and `status` (`completed`, `failed` or `incomplete`); completed/failed results
+also include `isError`. Guest-only or pre-reservation transport refusals add no
+native receipt. Already-reserved queued work revoked before execution keeps its
+original native ID and a failed row. Native completion and guest delivery are
+separate: a successful, non-error native receipt can accompany a rejected guest
+Promise when result delivery exceeds its byte budget.
+
+Receipts contain no tool arguments or output bodies. They survive caught guest
+errors and partial cells. An incomplete or failed call may have performed
+effects; the status is not a rollback guarantee. Python hard failures include
+the receipts in the error's `EVAL_TOOL_CALLS` field.
 
 Direct standalone `EvalTool::execute` embeddings still expose only local
 `read`, `grep`, `find` and `ls`. They do not retain authority from an earlier

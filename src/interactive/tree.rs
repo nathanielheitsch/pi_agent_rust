@@ -252,8 +252,8 @@ pub fn format_fork_candidates(candidates: &[ForkCandidate]) -> String {
 }
 
 /// Resolve `/fork [args]` against the candidates: empty picks the latest user
-/// message, a number is a 1-based index, anything else is an id or unique id
-/// prefix. The error is the message to show.
+/// message. An exact full ID takes precedence over a numeric 1-based index;
+/// other arguments must identify a unique ID prefix. Errors are user-facing.
 pub fn select_fork_candidate(
     candidates: &[ForkCandidate],
     args: &str,
@@ -263,6 +263,9 @@ pub fn select_fork_candidate(
     };
     if args.is_empty() {
         return Ok(last.clone());
+    }
+    if let Some(candidate) = candidates.iter().find(|candidate| candidate.id == args) {
+        return Ok(candidate.clone());
     }
     if let Ok(index) = args.parse::<usize>() {
         if index == 0 || index > candidates.len() {
@@ -1064,6 +1067,46 @@ mod fork_selection_tests {
         assert_eq!(
             select_fork_candidate(&[], "").unwrap_err(),
             "No user messages to fork from"
+        );
+    }
+
+    #[test]
+    fn numeric_full_id_takes_precedence_over_out_of_range_index() {
+        let candidates = [
+            ForkCandidate {
+                id: "abcdef01".to_string(),
+                summary: "first".to_string(),
+            },
+            ForkCandidate {
+                id: "12345678".to_string(),
+                summary: "numeric ID".to_string(),
+            },
+        ];
+
+        let selected = select_fork_candidate(&candidates, "12345678").unwrap(); // ubs:ignore[rust.ownership.unwrap-expect] -- These fixed candidates must resolve the exact numeric ID before out-of-range index parsing.
+        assert_eq!(selected.id, "12345678");
+        assert_eq!(selected.summary, "numeric ID");
+    }
+
+    #[test]
+    fn zero_padded_full_id_selects_second_candidate_before_index_parsing() {
+        let candidates = [
+            ForkCandidate {
+                id: "abcdef01".to_string(),
+                summary: "first".to_string(),
+            },
+            ForkCandidate {
+                id: "00000001".to_string(),
+                summary: "second".to_string(),
+            },
+        ];
+
+        let selected = select_fork_candidate(&candidates, "00000001").unwrap(); // ubs:ignore[rust.ownership.unwrap-expect] -- This fixed zero-padded full ID must select the second candidate, not numeric index one.
+        assert_eq!(selected.id, "00000001");
+        assert_eq!(selected.summary, "second");
+        assert_eq!(
+            select_fork_candidate(&candidates, "1").unwrap().id,
+            "abcdef01"
         );
     }
 }

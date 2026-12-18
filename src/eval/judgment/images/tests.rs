@@ -217,7 +217,7 @@ fn descriptors_are_strict_and_rejected_before_reads_receipts_or_provider_calls()
         );
     }
     assert!(invocation.receipts.is_empty()); // ubs:ignore[rust.panic.assert-macros] -- Malformed descriptors must fail before judgment reservation.
-    assert!(invocation.tool_receipts.is_empty()); // ubs:ignore[rust.panic.assert-macros] -- Malformed descriptors must acquire no read authority.
+    assert!(invocation.native_receipt_snapshot().is_empty()); // ubs:ignore[rust.panic.assert-macros] -- Malformed descriptors must acquire no read authority.
     assert!(provider.contents().is_empty()); // ubs:ignore[rust.panic.assert-macros] -- No rejected descriptor may reach the controlled provider.
     assert_eq!(provider.reads.load(Ordering::SeqCst), 0);
 }
@@ -237,7 +237,7 @@ fn unsupported_models_refuse_before_path_reads_and_do_not_silently_drop_images()
         assert!(error.contains("PI_JUDGE_IMAGE_UNSUPPORTED")); // ubs:ignore[rust.panic.assert-macros] -- Capability rejection must be explicit rather than a text-only verdict.
     }
     assert!(provider.contents().is_empty()); // ubs:ignore[rust.panic.assert-macros] -- Unsupported bindings must issue no provider request.
-    assert!(invocation.tool_receipts.is_empty()); // ubs:ignore[rust.panic.assert-macros] -- Capability checks precede image path reads.
+    assert!(invocation.native_receipt_snapshot().is_empty()); // ubs:ignore[rust.panic.assert-macros] -- Capability checks precede image path reads.
     assert_eq!(provider.reads.load(Ordering::SeqCst), 0);
 }
 
@@ -281,11 +281,11 @@ fn native_read_errors_and_ambiguous_content_cannot_reach_a_provider() {
         assert!(error.contains("PI_JUDGE_IMAGE_READ")); // ubs:ignore[rust.panic.assert-macros] -- Reader failures must remain distinct from provider failures.
         assert!(!error.contains("PRIVATE")); // ubs:ignore[rust.panic.assert-macros] -- Reader diagnostics must not leak to the guest.
         assert!(provider.contents().is_empty()); // ubs:ignore[rust.panic.assert-macros] -- Failed or ambiguous reads cannot supply partial evidence.
-        assert_eq!(invocation.tool_receipts.len(), 1);
+        assert_eq!(invocation.native_receipt_snapshot().len(), 1);
         assert_eq!(invocation.receipts[0]["status"], "failed");
         assert!(
             // ubs:ignore[rust.panic.assert-macros] -- Receipt metadata must omit the private path.
-            !serde_json::to_string(&invocation.tool_receipts)
+            !serde_json::to_string(&invocation.native_receipt_snapshot())
                 .expect("receipt JSON")
                 .contains("screen.png")
         ); // ubs:ignore[rust.ownership.unwrap-expect] -- Native receipts must remain payload-free.
@@ -293,19 +293,39 @@ fn native_read_errors_and_ambiguous_content_cannot_reach_a_provider() {
 }
 
 #[test]
-fn host_read_budget_is_reserved_for_the_whole_batch_before_the_first_read() {
+fn internal_image_reads_observe_the_shared_mixed_refusal_receipt_budget() {
     let provider = Fixture::new(0);
     let host = ReadHost {
         reads: Arc::clone(&provider.reads),
         mode: ReadMode::Good,
     };
     let mut invocation = invocation(&provider, Some(&host), true);
-    invocation.tool_receipts = vec![json!({"tool":"fixture"}); MAX_TOOL_CALLS - 1];
-    let error = runtime()
-        .block_on(
-            invocation.evaluate_batch(Path::new("."), batch(json!({"0":["a.png"],"1":["b.png"]}))),
+    for index in 0..MAX_TOOL_CALLS - 1 {
+        invocation
+            .reserve_host_call("fixture".into(), json!({"index":index}), false)
+            .unwrap();
+    }
+    let ledger = invocation.native_receipt_ledger();
+    let mixed_refusal = ledger
+        .reserve(
+            "read".into(),
+            json!({"path":"sync-refusal"}),
+            false,
+            Some("image-judgment-fixture".into()),
         )
-        .expect_err("two reads cannot consume a one-call remainder");
+        .expect("well-formed mixed-mode refusal claims the last native attempt");
+    assert_eq!(mixed_refusal.receipt_index(), MAX_TOOL_CALLS - 1);
+    assert!(
+        ledger
+            .complete(super::super::HostCallCompletion::refusal(
+                mixed_refusal.receipt_index(),
+                "EVAL_BRIDGE_MIXED_MODE".into(),
+            ))
+            .is_err()
+    );
+    let error = runtime()
+        .block_on(invocation.evaluate_batch(Path::new("."), batch(json!({"0":["a.png"]}))))
+        .expect_err("an internal image read cannot steal a deferred mixed-refusal slot");
     assert!(error.contains("PI_JUDGE_IMAGE_CALL_LIMIT")); // ubs:ignore[rust.panic.assert-macros] -- Whole-batch read admission must account for the current cell budget.
     assert_eq!(provider.reads.load(Ordering::SeqCst), 0);
     assert!(provider.contents().is_empty()); // ubs:ignore[rust.panic.assert-macros] -- A read-budget failure must not dispatch any batch item.
@@ -397,7 +417,7 @@ fn a_late_unreadable_batch_image_sends_no_earlier_model_request() {
     assert!(error.contains("PI_JUDGE_IMAGE_READ")); // ubs:ignore[rust.panic.assert-macros] -- A later missing image must abort batch preparation.
     assert_eq!(provider.reads.load(Ordering::SeqCst), 2);
     assert!(provider.contents().is_empty()); // ubs:ignore[rust.panic.assert-macros] -- Earlier readable items must not be sent before all reads finish.
-    assert_eq!(invocation.tool_receipts.len(), 2);
+    assert_eq!(invocation.native_receipt_snapshot().len(), 2);
     assert!(
         // ubs:ignore[rust.panic.assert-macros] -- Every reserved item must disclose the failed image-preparation admission.
         invocation
@@ -447,8 +467,9 @@ fn ordered_images_use_native_blocks_and_never_enter_text_projection_or_receipts(
             matches!(block, ContentBlock::Image(image) if image.data == PNG && image.mime_type == "image/png")
         );
     }
-    let receipts = serde_json::to_string(&(&invocation.receipts, &invocation.tool_receipts))
-        .expect("receipt JSON"); // ubs:ignore[rust.ownership.unwrap-expect] -- Inspect both host-owned receipt collections for payload leakage.
+    let native_receipts = invocation.native_receipt_snapshot();
+    let receipts =
+        serde_json::to_string(&(&invocation.receipts, &native_receipts)).expect("receipt JSON"); // ubs:ignore[rust.ownership.unwrap-expect] -- Inspect both host-owned receipt collections for payload leakage.
     assert!(
         // ubs:ignore[rust.panic.assert-macros] -- Host-owned receipts must not expose images, paths or credentials.
         !receipts.contains(PNG)

@@ -46,6 +46,113 @@ pub struct ToolEffects {
     bits: u8,
 }
 
+#[cfg(test)]
+mod discovery_json_size_tests {
+    use super::{
+        Tool, ToolDiscoveryEntry, ToolDiscoveryResult, ToolSchemaExposure, discovery_json_size,
+    };
+
+    #[test]
+    fn bounded_discovery_counter_reports_exact_and_over_limit_sizes() {
+        let value = serde_json::json!({"quote":"\"", "line":"\n", "unicode":"é🙂"});
+        let encoded = serde_json::to_vec(&value).expect("fixture serializes");
+        assert_eq!(
+            discovery_json_size(&value, encoded.len()).expect("counter"),
+            Some(encoded.len())
+        );
+        assert_eq!(
+            discovery_json_size(&value, encoded.len() - 1).expect("bounded counter"),
+            None
+        );
+        assert!(std::str::from_utf8(&encoded).is_ok());
+    }
+
+    #[test]
+    fn bounded_discovery_counter_enforces_schema_and_response_byte_limits() {
+        let exact_schema = serde_json::json!({"x": "a".repeat(8 * 1024 - 8)});
+        let over_schema = serde_json::json!({"x": "a".repeat(8 * 1024 - 7)});
+        assert_eq!(
+            discovery_json_size(&exact_schema, 8 * 1024).expect("exact schema"),
+            Some(8 * 1024)
+        );
+        assert_eq!(
+            discovery_json_size(&over_schema, 8 * 1024).expect("over schema"),
+            None
+        );
+
+        let empty = ToolDiscoveryResult::List {
+            version: 0,
+            tools: vec![ToolDiscoveryEntry {
+                name: "n".into(),
+                description: String::new(),
+                description_truncated: false,
+                schema_exposure: ToolSchemaExposure::Provider,
+            }],
+            truncated: false,
+            next_after: None,
+        };
+        let fixed = serde_json::to_vec(&empty).expect("base response").len();
+        let available = 16 * 1024 - fixed;
+        let mut description = "é".repeat(available / 2);
+        if available % 2 == 1 {
+            description.push('x');
+        }
+        let mut exact = empty.clone();
+        if let ToolDiscoveryResult::List { tools, .. } = &mut exact {
+            tools[0].description = description.clone();
+        }
+        assert_eq!(
+            discovery_json_size(&exact, 16 * 1024).expect("exact response"),
+            Some(16 * 1024)
+        );
+        description.push('x');
+        let mut over = empty;
+        if let ToolDiscoveryResult::List { tools, .. } = &mut over {
+            tools[0].description = description;
+        }
+        assert_eq!(
+            discovery_json_size(&over, 16 * 1024).expect("over response"),
+            None
+        );
+    }
+
+    #[test]
+    fn read_admission_classification_is_syntax_only_and_conservative() {
+        let tool = super::ReadTool::new(std::path::Path::new("."));
+        for input in [
+            serde_json::json!({"path":"src/main.rs"}),
+            serde_json::json!({"path":"docs/manual.pdf"}),
+            serde_json::json!({"path":"docs/manual.pdf", "raw":true}),
+            serde_json::json!({"path":"docs/guide.docx"}),
+            serde_json::json!({"path":"archive.zip:member.txt"}),
+            serde_json::json!({"path":"skill://fixture/readme.md"}),
+            serde_json::json!({"path":"prompt://fixture"}),
+            serde_json::json!({"path":"local://fixture"}),
+            serde_json::json!({"path":"file://fixture.txt"}),
+        ] {
+            assert!(tool.effects_for_input(&input).eval_read_only());
+        }
+        for input in [
+            serde_json::json!({"path":"https://example.test/file.pdf"}),
+            serde_json::json!({"path":"ssh://host/path"}),
+            serde_json::json!({"path":"pr://owner/repo/1"}),
+            serde_json::json!({"path":"issue://owner/repo/1"}),
+            serde_json::json!({"path":"unknown+tool://host/path"}),
+            serde_json::json!({"path":"conflict://full"}),
+            serde_json::json!({"path":"://malformed"}),
+            serde_json::json!({"path":"file.sqlite:table"}),
+            serde_json::json!({"path":""}),
+            serde_json::json!({"path": 7}),
+            serde_json::json!({"offset": 1}),
+            serde_json::json!({"path":"bad\u{0000}path"}),
+        ] {
+            assert!(!tool.effects_for_input(&input).eval_read_only());
+        }
+        assert!(!super::supports_eval_read_admission("todo"));
+        assert!(!super::supports_eval_read_admission("plan"));
+    }
+}
+
 impl ToolEffects {
     const READ: u8 = 1 << 0;
     const WRITE: u8 = 1 << 1;
@@ -126,6 +233,12 @@ impl ToolEffects {
         self.bits & Self::PROCESS != 0
     }
 
+    /// Eval overlap requires an explicitly declared input-sensitive local read.
+    #[must_use]
+    pub(crate) const fn eval_read_only(self) -> bool {
+        self.bits == Self::READ
+    }
+
     /// Stable labels for machine-readable scheduling evidence.
     #[must_use]
     pub fn labels(self) -> Vec<&'static str> {
@@ -159,6 +272,13 @@ impl ToolEffects {
     pub const fn compatible_with(self, other: Self) -> bool {
         self.parallel_safe() && other.parallel_safe()
     }
+}
+
+/// Tool implementations whose input-sensitive declarations describe only
+/// native local reads suitable for eval overlap. Other read-labeled tools
+/// (for example session-mutating `todo`) remain serial barriers.
+pub(crate) fn supports_eval_read_admission(name: &str) -> bool {
+    matches!(name, "read" | "grep" | "find" | "ls" | "current_time")
 }
 
 /// Non-secret identity of the model currently serving the owning agent.
@@ -219,6 +339,146 @@ pub trait ToolInvocationHost: Send + Sync {
         call: crate::model::ToolCall,
         expected_session: &str,
     ) -> Result<ToolOutput>;
+
+    /// Reserve a positively identified native read for bounded eval overlap.
+    /// Hosts that do not implement the optional capability remain serial.
+    async fn reserve_eval_read(
+        &self,
+        _call: &crate::model::ToolCall,
+        _expected_session: &str,
+    ) -> Result<Option<EvalReadAdmission>> {
+        Ok(None)
+    }
+
+    /// Execute a consumed read admission after validating it in the normal
+    /// Agent policy path. The default deliberately fails closed.
+    async fn call_tool_for_eval(&self, _admission: EvalReadAdmission) -> Result<ToolOutput> {
+        Err(Error::tool(
+            "eval",
+            "EVAL_READ_UNAVAILABLE: host does not support read admissions",
+        ))
+    }
+
+    /// Return bounded metadata for currently active tool registrations.
+    async fn discover_tools(
+        &self,
+        _expected_session: &str,
+        _request: ToolDiscoveryRequest,
+    ) -> Result<ToolDiscoveryResult> {
+        Err(Error::tool(
+            "eval",
+            "EVAL_DISCOVERY_UNAVAILABLE: host does not support metadata discovery",
+        ))
+    }
+}
+
+/// One-use capability bound to a borrowed Agent invocation and registration.
+/// Its fields and constructor remain private so callers cannot forge authority.
+pub struct EvalReadAdmission {
+    pub(crate) host_identity: uuid::Uuid,
+    pub(crate) expected_session: String,
+    pub(crate) call: crate::model::ToolCall,
+    pub(crate) registration: Arc<dyn Tool>,
+    pub(crate) registry_version: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ToolDiscoveryRequest {
+    List {
+        query: Option<String>,
+        limit: Option<u64>,
+        after: Option<String>,
+    },
+    Describe {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSchemaExposure {
+    Provider,
+    Discoverable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDiscoveryEntry {
+    pub name: String,
+    pub description: String,
+    pub description_truncated: bool,
+    pub schema_exposure: ToolSchemaExposure,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ToolDiscoveryResult {
+    List {
+        version: u64,
+        tools: Vec<ToolDiscoveryEntry>,
+        truncated: bool,
+        next_after: Option<String>,
+    },
+    Described {
+        version: u64,
+        tool: ToolDiscoveryEntry,
+        parameters: serde_json::Value,
+    },
+    NotAvailable {
+        version: u64,
+    },
+    SchemaTooLarge {
+        version: u64,
+        name: String,
+        limit_bytes: usize,
+        guidance: String,
+    },
+}
+
+struct DiscoveryJsonCounter {
+    bytes: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for DiscoveryJsonCounter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let Some(next) = self.bytes.checked_add(buffer.len()) else {
+            self.exceeded = true;
+            return Err(std::io::Error::other("discovery JSON size overflow"));
+        };
+        if next > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("discovery JSON limit exceeded"));
+        }
+        self.bytes = next;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Count serialized metadata without allocating the encoded response body.
+/// The input `Value` (for example `Tool::parameters`) is already allocated.
+pub(crate) fn discovery_json_size<T: Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> Result<Option<usize>> {
+    let mut counter = DiscoveryJsonCounter {
+        bytes: 0,
+        limit,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(Some(counter.bytes)),
+        Err(_) if counter.exceeded => Ok(None),
+        Err(error) => Err(Error::tool(
+            "eval",
+            format!("EVAL_DISCOVERY_SERIALIZATION: {error}"),
+        )),
+    }
 }
 
 /// Authority borrowed for one native invocation. A background-capable tool
@@ -6411,6 +6671,24 @@ impl SharedToolRegistry {
         }
     }
 
+    /// Snapshot and its publication version captured under the same read lock.
+    #[must_use]
+    pub fn snapshot_with_version(&self) -> (u64, Arc<ToolRegistry>) {
+        match self.inner.registry.read() {
+            Ok(guard) => (
+                self.inner.version.load(std::sync::atomic::Ordering::SeqCst),
+                Arc::clone(&guard),
+            ),
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                (
+                    self.inner.version.load(std::sync::atomic::Ordering::SeqCst),
+                    Arc::clone(&guard),
+                )
+            }
+        }
+    }
+
     /// Number of updates published so far (see the `version` field).
     #[must_use]
     pub fn version(&self) -> u64 {
@@ -6458,26 +6736,26 @@ impl SharedToolRegistry {
                 .version
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+        drop(guard);
         changed
     }
 
     /// Publish a modified registry: shallow-copy the current snapshot, apply
     /// `mutate`, and swap the result in atomically.
     pub fn update(&self, mutate: impl FnOnce(&mut ToolRegistry)) {
-        {
-            let mut guard = self
-                .inner
-                .registry
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut next = guard.clone_shallow();
-            next.shared = Some(Arc::downgrade(&self.inner));
-            mutate(&mut next);
-            *guard = Arc::new(next);
-        }
+        let mut guard = self
+            .inner
+            .registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = guard.clone_shallow();
+        next.shared = Some(Arc::downgrade(&self.inner));
+        mutate(&mut next);
+        *guard = Arc::new(next);
         self.inner
             .version
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(guard);
     }
 }
 
@@ -6951,6 +7229,54 @@ impl Tool for ReadTool {
     }
 
     fn effects(&self) -> ToolEffects {
+        ToolEffects::read()
+    }
+
+    fn effects_for_input(&self, value: &serde_json::Value) -> ToolEffects {
+        let Ok(input) = serde_json::from_value::<ReadInput>(value.clone()) else {
+            return ToolEffects::process();
+        };
+        let path = input.path.as_str();
+        if path.is_empty()
+            || path.len() > 64 * 1024
+            || path.chars().any(char::is_control)
+            || matches!(input.limit, Some(limit) if limit <= 0)
+            || matches!(input.offset, Some(offset) if offset < 0)
+            || is_retired_structured_read_query(path)
+        {
+            return ToolEffects::process();
+        }
+        // This is a syntax-only classifier. It never resolves a resource or
+        // invokes a route-specific client while deciding scheduler policy.
+        if let Some((scheme, _)) = path.split_once("://") {
+            if scheme == "agent" {
+                return if crate::agent_hub::ipc::inherited_channel_present() {
+                    ToolEffects::network()
+                } else {
+                    ToolEffects::read()
+                };
+            }
+            return match scheme {
+                "http" | "https" => ToolEffects::network(),
+                "skill" | "prompt" | "local" | "file" => ToolEffects::read(),
+                "pr" | "issue" | "ssh" => ToolEffects::network().union(ToolEffects::process()),
+                "conflict" => ToolEffects::process(),
+                // Unknown or malformed schemes must never fall through to
+                // a positive local-read declaration.
+                _ => ToolEffects::read()
+                    .union(ToolEffects::network())
+                    .union(ToolEffects::process()),
+            };
+        }
+        if crate::url_router::has_scheme(path)
+            || path.contains("://")
+            || crate::archive_read::parse_path(path).is_err()
+        {
+            return ToolEffects::process();
+        }
+        // Local PDF, Office, EPUB, notebook, image and archive paths use
+        // in-process conversion/decompression after local file admission;
+        // raw=true changes rendering but does not add network/process effects.
         ToolEffects::read()
     }
 
@@ -14258,6 +14584,19 @@ impl Tool for FindTool {
 
     fn effects(&self) -> ToolEffects {
         ToolEffects::read()
+    }
+
+    fn effects_for_input(&self, value: &serde_json::Value) -> ToolEffects {
+        if serde_json::from_value::<FindInput>(value.clone()).is_err() {
+            return ToolEffects::process();
+        }
+        if self.backend == SearchBackend::External {
+            // The backend is fixed at construction; classification never
+            // probes for or launches fd.
+            ToolEffects::read().union(ToolEffects::process())
+        } else {
+            ToolEffects::read()
+        }
     }
 
     #[allow(clippy::too_many_lines)]

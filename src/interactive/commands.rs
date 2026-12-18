@@ -5317,7 +5317,19 @@ mod tests {
         let source = Arc::new(Mutex::new(fixture.source.clone()));
         let (mut app, mut event_rx) = build_bash_test_app(source, &fixture.bound_cwd);
 
+        assert!(
+            matches!(app.agent_state, AgentState::Idle),
+            "fork fixture must start idle: target={} status={:?}",
+            fixture.target_id,
+            app.status_message
+        );
         let _ = app.handle_slash_fork(&fixture.target_id);
+        assert!(
+            matches!(app.agent_state, AgentState::Processing),
+            "fork was not admitted: target={} status={:?}",
+            fixture.target_id,
+            app.status_message
+        );
         let terminal = runtime().block_on(async {
             let cx = Cx::for_testing();
             asupersync::time::timeout(

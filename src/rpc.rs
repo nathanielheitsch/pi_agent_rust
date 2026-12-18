@@ -16169,7 +16169,6 @@ mod tests {
         AssistantMessage, AssistantMessageEvent, ContentBlock, ImageContent, Message, StopReason,
         TextContent, ThinkingLevel, ToolCall, Usage, UserContent, UserMessage,
     };
-    use crate::package_manager::PackageManager;
     use crate::provider::{InputType, Model, ModelCost, Provider};
     use crate::resources::{ResourceCliOptions, ResourceLoader};
     use crate::session::Session;
@@ -18084,7 +18083,6 @@ mod tests {
         let prompt_path = cwd.join(format!("{template_name}.md"));
         std::fs::write(&prompt_path, content).expect("write prompt template");
 
-        let manager = PackageManager::new(cwd.to_path_buf());
         let config = crate::config::Config::default();
         let cli = ResourceCliOptions {
             no_skills: true,
@@ -18097,9 +18095,41 @@ mod tests {
             theme_paths: Vec::new(),
         };
 
-        ResourceLoader::load(&manager, cwd, &config, &cli)
+        ResourceLoader::load_fixture(cwd, &config, &cli)
             .await
             .expect("load prompt template resources")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_fixture_ignores_poisoned_ambient_roots() {
+        if crate::resources::resource_fixture_poison_child(
+            "rpc::tests::prompt_fixture_ignores_poisoned_ambient_roots",
+        ) {
+            return;
+        }
+
+        let temp = tempfile::tempdir().expect("RPC prompt fixture");
+        let project_prompts = temp.path().join(".pi/prompts");
+        std::fs::create_dir_all(&project_prompts).expect("project prompt directory");
+        std::fs::write(project_prompts.join("project.md"), "Project prompt.\n")
+            .expect("write project prompt");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build fixture runtime");
+        let resources = runtime.block_on(load_test_prompt_template_resources(
+            temp.path(),
+            "isolated",
+            "Explicit prompt.\n",
+        ));
+        let mut names = resources
+            .prompts()
+            .iter()
+            .map(|prompt| prompt.name.as_str())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(names, ["isolated", "project"]);
+        assert!(resources.extensions().is_empty());
     }
 
     async fn build_queue_state_rpc_fixture(
