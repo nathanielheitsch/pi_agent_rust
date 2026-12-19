@@ -151,20 +151,41 @@ fn caught_bridge_corruption_cannot_return_a_reusable_kernel() {
     }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("data.txt"), "native-payload").unwrap();
+    let marker = dir.path().join("host-reply-validated");
+    let marker_path = serde_json::to_string(marker.to_str().expect("temp path is UTF-8"))
+        .expect("serialize test marker path");
     let tool = EvalTool::new(dir.path());
     run(async {
-        // Deliberate kernel-private access supplies a corrupt reply locally;
-        // the host's actual reply remains unread. This exercises the Rust
-        // retirement path, not an exception that happens to end the cell.
-        let broken = tool
-            .execute(
-                "broken",
-                json!({"code":r#"
-import io
+        // This reader consumes and validates the real host reply before returning
+        // a deliberately corrupted local reply. It tests poisoned-kernel
+        // retirement deterministically, not unread-pipe or wait-drain coverage.
+        let code = format!(
+            r"
+import json
 keep = 42
 private = tool.read.__globals__
 original = private['_REAL_STDIN']
-private['_REAL_STDIN'] = io.StringIO('{"bridge_result":{"call":999,"ok":true,"content":"wrong"}}\n')
+marker_path = {marker_path}
+class ReplyThenCorrupt:
+    def __init__(self, stream):
+        self.stream = stream
+        self.injected = False
+    def readline(self, limit=-1):
+        assert not self.injected
+        actual = self.stream.readline(limit)
+        assert actual.endswith('\n')
+        envelope = json.loads(actual)
+        assert type(envelope) is dict and set(envelope) == {{'bridge_result'}}
+        reply = envelope['bridge_result']
+        assert type(reply) is dict and set(reply) == {{'call', 'ok', 'content'}}
+        assert type(reply.get('call')) is int and reply['call'] == 1
+        assert reply.get('ok') is True
+        assert type(reply.get('content')) is str and 'native-payload' in reply['content']
+        with open(marker_path, 'xb') as receipt:
+            receipt.write(b'validated-host-reply\n')
+        self.injected = True
+        return json.dumps({{'bridge_result': {{'call': 999, 'ok': True, 'content': 'wrong'}}}}) + '\n'
+private['_REAL_STDIN'] = ReplyThenCorrupt(original)
 try:
     try:
         tool.read('data.txt')
@@ -173,13 +194,20 @@ try:
 finally:
     private['_REAL_STDIN'] = original
 42
-"#}),
-                None,
-            )
+"
+        );
+        let broken = tool
+            .execute("broken", json!({"code":code}), None)
             .await
             .unwrap_err();
+        assert_eq!(
+            std::fs::read(&marker).expect("reader validated the real host reply"),
+            b"validated-host-reply\n"
+        );
         assert!(
-            broken.to_string().contains("EVAL_PROTOCOL: expected output, not another request or completion, during Python tool wait"),
+            broken
+                .to_string()
+                .contains("EVAL_PROTOCOL: EVAL_BRIDGE_PROTOCOL: incomplete tool exchange"),
             "{broken}"
         );
         assert!(broken.to_string().contains("EVAL_STATE_RESET"), "{broken}");

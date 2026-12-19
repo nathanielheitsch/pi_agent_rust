@@ -135,6 +135,75 @@ fn received_non_output_is_rejected_before_native_dispatch() {
 }
 
 #[test]
+fn completion_during_pending_native_operation_is_rejected_and_drops_it() {
+    run(async {
+        struct DropMark(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropMark {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (line_tx, line_rx) = mpsc::channel();
+        let (started_tx, started_rx) = futures::channel::oneshot::channel();
+        let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+        let (wait_done_tx, wait_done_rx) = futures::channel::oneshot::channel();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let operation_dropped = Arc::clone(&dropped);
+        let operation = async move {
+            let _drop_mark = DropMark(operation_dropped);
+            started_tx.send(()).expect("waiter polls native operation");
+            let _ = release_rx.await;
+            "native reply must remain unavailable"
+        };
+
+        let lines = Mutex::new(line_rx);
+        let mut capture = Capture::new("python", None);
+        let session = session(JobSessionScope::default());
+        let waiter = async move {
+            let result = wait_python(
+                &lines,
+                1,
+                Instant::now() + Duration::from_secs(5),
+                &mut capture,
+                &session,
+                operation,
+            )
+            .await;
+            let _ = wait_done_tx.send(());
+            result
+        };
+        let controller = async move {
+            started_rx.await.expect("native future reached Pending");
+            line_tx
+                .send(Ok(json!({
+                    "id":1, "ok":true, "stdout":"", "stderr":"",
+                    "result":"premature completion"
+                })
+                .to_string()))
+                .expect("waiter still owns protocol receiver");
+            wait_done_rx.await.expect("waiter rejected completion");
+            drop(release_tx);
+        };
+
+        let (result, ()) = futures::join!(waiter, controller);
+        let error = result.expect_err("out-of-phase completion must fail closed");
+        assert!(
+            error.to_string().contains(concat!(
+                "EVAL_PROTOCOL: expected output, not another request or completion, ",
+                "during Python tool wait"
+            )),
+            "{error}"
+        );
+        assert!(error.to_string().contains("EVAL_STATE_RESET"), "{error}");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "pending native operation must be dropped when completion is rejected"
+        );
+    });
+}
+
+#[test]
 fn read_failure_and_eof_cannot_become_successful_native_replies() {
     for failure in [false, true] {
         run(async {

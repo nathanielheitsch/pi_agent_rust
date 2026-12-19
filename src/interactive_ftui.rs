@@ -40,6 +40,8 @@
 
 use std::cell::Cell;
 use std::fmt::Write as _;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1903,7 +1905,7 @@ pub struct PiFtuiModel {
     /// Where submitted user input goes. The launch path hands the sending
     /// half of the channel its agent loop consumes; tests read the receiver
     /// directly. `None` falls back to echoing into the transcript only.
-    submit_tx: Option<Sender<UiCommand>>,
+    submit_tx: Option<SubmitSender>,
     /// Shared slot for the agent-event receiver: `subscriptions()` re-declares
     /// the bridge each cycle, and the one instance the runtime actually starts
     /// takes the receiver out of this slot (see [`AgentEventSubscription`]).
@@ -2281,10 +2283,17 @@ impl PiFtuiModel {
         self
     }
 
-    /// Route submitted input to the agent loop via this channel. The launch
-    /// path calls this before starting the program.
+    /// Route submitted input to the caller-owned queue (for standalone model
+    /// consumers such as previews). The native [`run`] launch path uses a
+    /// private shared sender so its driver can also receive wake notifications;
+    /// this setter does not expose that async driver integration.
     #[must_use]
     pub fn with_submit_channel(mut self, tx: Sender<UiCommand>) -> Self {
+        self.submit_tx = Some(SubmitSender::from_raw(tx));
+        self
+    }
+
+    fn with_submit_sender(mut self, tx: SubmitSender) -> Self {
         self.submit_tx = Some(tx);
         self
     }
@@ -6162,6 +6171,74 @@ pub fn agent_event_to_pi_msgs(event: &crate::agent::AgentEvent) -> Vec<PiMsg> {
     }
 }
 
+/// A coalescing wake hint for the authoritative unbounded submit queue.
+/// Commands remain in std mpsc; this state only avoids periodic empty polling.
+struct SubmitWake {
+    notify: asupersync::sync::Notify,
+    pending: AtomicBool,
+}
+
+impl SubmitWake {
+    fn new() -> Self {
+        Self {
+            notify: asupersync::sync::Notify::new(),
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    fn signal_after_send(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            // Broadcast advances Notify's generation without storing a
+            // permit that could outlive a consumed pending bit.
+            self.notify.notify_waiters();
+        }
+    }
+
+    async fn wait(&self) {
+        self.notify
+            .wait_until(|| self.pending.swap(false, Ordering::AcqRel))
+            .await;
+    }
+}
+
+/// UI-facing producer: enqueue first, then publish a coalesced wake hint.
+struct SubmitSender {
+    tx: Sender<UiCommand>,
+    wake: Arc<SubmitWake>,
+}
+
+impl SubmitSender {
+    fn channel() -> (Self, Receiver<UiCommand>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Self::with_wake(tx, Arc::new(SubmitWake::new())), rx)
+    }
+
+    fn from_raw(tx: Sender<UiCommand>) -> Self {
+        Self::with_wake(tx, Arc::new(SubmitWake::new()))
+    }
+
+    const fn with_wake(tx: Sender<UiCommand>, wake: Arc<SubmitWake>) -> Self {
+        Self { tx, wake }
+    }
+
+    fn send(
+        &self,
+        command: UiCommand,
+    ) -> std::result::Result<(), std::sync::mpsc::SendError<UiCommand>> {
+        self.tx.send(command)?;
+        self.wake.signal_after_send();
+        Ok(())
+    }
+}
+
+async fn wait_for_submit_or_deadline(wake: &SubmitWake, deadline: impl Future<Output = ()>) {
+    let notified = Box::pin(wake.wait());
+    let deadline = Box::pin(deadline);
+    // Discarding select's returned Either drops the losing future. Notify
+    // unregisters its waiter on drop; dropping the timer leaves commands queued.
+    let _ = futures::future::select(notified, deadline).await;
+}
+
 /// Poll cadence for picking up submitted prompts in the driver loop.
 const SUBMIT_POLL: Duration = Duration::from_millis(50);
 
@@ -9270,7 +9347,7 @@ pub struct FtuiSettings {
 }
 
 fn queue_initial_commands(
-    submit_tx: &Sender<UiCommand>,
+    submit_tx: &SubmitSender,
     start_in_plan_mode: bool,
     has_initial_content: bool,
     messages: Vec<String>,
@@ -9389,7 +9466,8 @@ pub fn run(
         session_options.workspace_trusted,
     );
 
-    let (submit_tx, submit_rx) = std::sync::mpsc::channel::<UiCommand>();
+    let (submit_tx, submit_rx) = SubmitSender::channel();
+    let driver_submit_wake = Arc::clone(&submit_tx.wake);
     // Planning precedes every startup turn. Files have already been read by
     // main; queue a one-shot marker and move their payload into the driver.
     let mut initial_messages_remaining = queue_initial_commands(
@@ -10019,8 +10097,11 @@ pub fn run(
                                 .await;
                                 continue;
                             }
-                            asupersync::time::sleep(asupersync::time::wall_now(), SUBMIT_POLL)
-                                .await;
+                            wait_for_submit_or_deadline(
+                                &driver_submit_wake,
+                                asupersync::time::sleep(asupersync::time::wall_now(), SUBMIT_POLL),
+                            )
+                            .await;
                         }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                     }
@@ -10114,7 +10195,7 @@ pub fn run(
 
     let mut model = PiFtuiModel::new(agent_rx)
         .with_keybindings(keybindings_result.bindings)
-        .with_submit_channel(submit_tx)
+        .with_submit_sender(submit_tx)
         .with_extension_command_registry(command_registry)
         .with_turn_abort(turn_abort)
         .with_turn_control(turn_control)
@@ -10283,6 +10364,247 @@ const fn key_event_is_input(key: &ftui::KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct CountingWake(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    struct DropProbe(Arc<AtomicBool>);
+
+    impl Future for DropProbe {
+        type Output = ();
+
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn submit_wake_consumes_preexisting_and_between_empty_registration_sends() {
+        let (tx, rx) = SubmitSender::channel();
+        tx.send(UiCommand::Prompt("before wait".into()))
+            .expect("enqueue");
+        futures::executor::block_on(wait_for_submit_or_deadline(
+            &tx.wake,
+            futures::future::pending(),
+        ));
+        assert_eq!(
+            rx.try_recv().expect("queued before wait"),
+            UiCommand::Prompt("before wait".into())
+        );
+        assert!(!tx.wake.pending.load(Ordering::Acquire));
+
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        tx.send(UiCommand::Prompt("between empty and register".into()))
+            .expect("enqueue");
+        futures::executor::block_on(wait_for_submit_or_deadline(
+            &tx.wake,
+            futures::future::pending(),
+        ));
+        assert_eq!(
+            rx.try_recv().expect("queued during registration gap"),
+            UiCommand::Prompt("between empty and register".into())
+        );
+    }
+
+    #[test]
+    fn submit_wake_unparks_registered_wait_and_coalesces_fifo_burst() {
+        let (tx, rx) = SubmitSender::channel();
+        let wake_counter = Arc::new(CountingWake::default());
+        let waker = std::task::Waker::from(Arc::clone(&wake_counter));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut waiting = Box::pin(wait_for_submit_or_deadline(
+            &tx.wake,
+            futures::future::pending(),
+        ));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        let commands = (0..64)
+            .map(|i| UiCommand::Prompt(format!("burst-{i}")))
+            .collect::<Vec<_>>();
+        for command in commands.iter().cloned() {
+            tx.send(command).expect("enqueue burst member");
+        }
+        assert!(tx.wake.pending.load(Ordering::Acquire));
+        assert_eq!(
+            wake_counter.0.load(Ordering::Acquire),
+            1,
+            "a registered waiter must receive a wake before it is explicitly repolled"
+        );
+        assert!(waiting.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), commands);
+        assert!(!tx.wake.pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn submit_wake_cancellation_timer_and_send_failure_are_safe() {
+        let (tx, rx) = SubmitSender::channel();
+        let dropped_timer = Arc::new(AtomicBool::new(false));
+        let timer = DropProbe(Arc::clone(&dropped_timer));
+        let wake_counter = Arc::new(CountingWake::default());
+        let waker = std::task::Waker::from(Arc::clone(&wake_counter));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut selected = Box::pin(wait_for_submit_or_deadline(&tx.wake, timer));
+        assert!(selected.as_mut().poll(&mut cx).is_pending());
+        tx.send(UiCommand::Prompt("notify wins".into()))
+            .expect("enqueue for wake");
+        assert_eq!(wake_counter.0.load(Ordering::Acquire), 1);
+        assert!(selected.as_mut().poll(&mut cx).is_ready());
+        assert!(
+            dropped_timer.load(Ordering::Acquire),
+            "losing timer future is dropped"
+        );
+        assert_eq!(
+            rx.try_recv().expect("notification does not own command"),
+            UiCommand::Prompt("notify wins".into())
+        );
+
+        let wakes_before_deadline_loser = wake_counter.0.load(Ordering::Acquire);
+        let mut deadline_polls = 0;
+        let deadline = futures::future::poll_fn(move |_| {
+            deadline_polls += 1;
+            if deadline_polls > 1 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+        let mut deadline_loser = Box::pin(wait_for_submit_or_deadline(&tx.wake, deadline));
+        assert!(deadline_loser.as_mut().poll(&mut cx).is_pending());
+        assert!(deadline_loser.as_mut().poll(&mut cx).is_ready());
+        tx.send(UiCommand::Prompt("after deadline".into()))
+            .expect("enqueue after deadline");
+        assert_eq!(
+            wake_counter.0.load(Ordering::Acquire),
+            wakes_before_deadline_loser,
+            "a waiter dropped by the deadline must not receive later sends"
+        );
+        futures::executor::block_on(wait_for_submit_or_deadline(
+            &tx.wake,
+            futures::future::pending(),
+        ));
+        assert_eq!(
+            rx.try_recv().expect("rewait after deadline"),
+            UiCommand::Prompt("after deadline".into())
+        );
+
+        let wake_counter = Arc::new(CountingWake::default());
+        let waker = std::task::Waker::from(Arc::clone(&wake_counter));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut cancelled = Box::pin(wait_for_submit_or_deadline(
+            &tx.wake,
+            futures::future::pending(),
+        ));
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        drop(cancelled);
+        tx.send(UiCommand::Prompt("after cancellation".into()))
+            .expect("enqueue after cancel");
+        assert_eq!(
+            wake_counter.0.load(Ordering::Acquire),
+            0,
+            "a cancelled waiter must not receive later sends"
+        );
+        futures::executor::block_on(wait_for_submit_or_deadline(
+            &tx.wake,
+            futures::future::pending(),
+        ));
+        assert_eq!(
+            rx.try_recv().expect("rewait after cancel"),
+            UiCommand::Prompt("after cancellation".into())
+        );
+
+        let (failed, failed_rx) = SubmitSender::channel();
+        drop(failed_rx);
+        assert!(failed.send(UiCommand::Prompt("rejected".into())).is_err());
+        assert!(!failed.wake.pending.load(Ordering::Acquire));
+        futures::executor::block_on(wait_for_submit_or_deadline(
+            &failed.wake,
+            futures::future::ready(()),
+        ));
+        assert!(!failed.wake.pending.load(Ordering::Acquire));
+        let (disconnect_tx, disconnect_rx) = SubmitSender::channel();
+        drop(disconnect_tx);
+        assert!(matches!(
+            disconnect_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn startup_and_settings_producers_share_submit_wakeup() {
+        let (tx, rx) = SubmitSender::channel();
+        assert_eq!(
+            queue_initial_commands(&tx, true, true, vec!["first".into(), "second".into()])
+                .expect("startup queue"),
+            2
+        );
+        assert!(tx.wake.pending.load(Ordering::Acquire));
+        futures::executor::block_on(wait_for_submit_or_deadline(
+            &tx.wake,
+            futures::future::pending(),
+        ));
+        assert!(matches!(rx.try_recv(), Ok(UiCommand::Plan { .. })));
+        assert_eq!(
+            rx.try_recv().expect("initial prompt"),
+            UiCommand::InitialPrompt
+        );
+        assert_eq!(
+            rx.try_recv().expect("first startup prompt"),
+            UiCommand::Prompt("first".into())
+        );
+        assert_eq!(
+            rx.try_recv().expect("second startup prompt"),
+            UiCommand::Prompt("second".into())
+        );
+
+        let (_agent_tx, agent_rx) = std::sync::mpsc::channel();
+        let (settings_tx, settings_rx) = SubmitSender::channel();
+        let mut model = PiFtuiModel::new(agent_rx).with_submit_sender(settings_tx);
+        model.send_settings_command(UiCommand::Settings);
+        assert!(
+            model
+                .submit_tx
+                .as_ref()
+                .expect("submit sender")
+                .wake
+                .pending
+                .load(Ordering::Acquire)
+        );
+        futures::executor::block_on(wait_for_submit_or_deadline(
+            &model.submit_tx.as_ref().expect("submit sender").wake,
+            futures::future::pending(),
+        ));
+        assert!(matches!(settings_rx.try_recv(), Ok(UiCommand::Settings)));
+        model.send_command(UiCommand::Prompt("from UI".into()));
+        futures::executor::block_on(wait_for_submit_or_deadline(
+            &model.submit_tx.as_ref().expect("submit sender").wake,
+            futures::future::pending(),
+        ));
+        assert_eq!(
+            settings_rx.try_recv().expect("UI command"),
+            UiCommand::Prompt("from UI".into())
+        );
+    }
     use crate::model::StopReason;
     use ftui::runtime::simulator::{CmdRecord, ProgramSimulator};
     use ftui::{KeyEvent, KeyEventKind};
@@ -18016,7 +18338,7 @@ mod tests {
 
     #[test]
     fn startup_commands_queue_plan_before_one_native_turn_and_remaining_prompts() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = SubmitSender::channel();
         let count = queue_initial_commands(
             &tx,
             true,

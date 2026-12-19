@@ -27,6 +27,22 @@ edited byte and keeps every finding. See `content_is_pure_rustfmt`.
 Optional source-bound individual reviews use the index-only schema documented
 at REVIEW_PATH below. Missing records authorize nothing; reviews never waive
 incomplete required scanner evidence or establish global export completeness.
+
+Native location columns follow one explicit contract in both validation sites
+(decode_native_scan and load_individual_reviews): every `col`/`column` value is
+a positive 1-based Unicode character (scalar/code-point) position -- not a byte
+offset, not a grapheme cluster, not a UTF-16 unit -- bounded by
+1 <= column <= len(the exact staged line after the existing single trailing
+CR removal), with the native record's `code` required to equal that strictly
+decoded staged line exactly. The earlier byte-prefix validation encoded an
+unsupported byte-column assumption for this producer and is withdrawn: a
+column value that is valid as a byte offset but past the character length is
+rejected, never retried as a second unit. No per-rule bypass, no unit
+guessing, and no opaque-unit containment policy applies; the bound is
+deliberately character-explicit.
+
+Raw finding columns and occurrence IDs are preserved unchanged; they remain
+immutable identity constituents and are never normalized or recomputed here.
 """
 
 from __future__ import annotations
@@ -476,6 +492,25 @@ def _review_finding(value: object) -> Finding:
     return Finding(**value)
 
 
+def _validate_native_location(finding: "Finding", line_bytes: bytes) -> str:
+    """Explicit native character-column contract, shared by both validation sites.
+
+    `line_bytes` is the exact staged line bytes, CR already removed with the
+    existing `removesuffix(b"\r")`. The column must be a positive 1-based
+    Unicode scalar (code-point) character position bounded by
+    1 <= column <= len(strictly decoded line). Strict UTF-8 decoding failure
+    propagates as a malformed staged-source error. A column past the character
+    length is rejected even when it would be a valid byte offset: the byte
+    assumption is withdrawn, and no byte/character fallback exists.
+    """
+    if type(finding.column) is not int or finding.column < 1:
+        raise ReviewError("native column must be a positive integer")
+    text = line_bytes.decode("utf-8")
+    if finding.column > len(text):
+        raise ReviewError(f"native column is outside staged source characters: {finding}")
+    return text
+
+
 def _review_path(value: object) -> str:
     if (
         not isinstance(value, str) or not value or not value.isprintable()
@@ -565,11 +600,9 @@ def load_individual_reviews(root: Path) -> IndividualReviews:
             if hashlib.sha256(source).hexdigest() != digest:
                 raise ReviewError(f"stale source/context hash: {path}")
         source_lines = sources[finding.path].split(b"\n")
-        if finding.line > len(source_lines) or finding.column > len(
-            source_lines[finding.line - 1].removesuffix(b"\r")
-        ):
-            raise ReviewError(f"source location outside staged bytes: {finding}")
-        source_lines[finding.line - 1][:finding.column - 1].decode("utf-8")
+        if finding.line > len(source_lines):
+            raise ReviewError(f"source line is outside staged source: {finding}")
+        _validate_native_location(finding, source_lines[finding.line - 1].removesuffix(b"\r"))
         reviews[finding] = record
     state = IndividualReviews(reviews, pin, sources, dormant_count)
     verify_review_inputs(root, state)
@@ -2127,10 +2160,7 @@ def decode_native_scan(
         if finding.line > len(lines):
             raise ReviewError("native line is outside staged source")
         code = lines[finding.line - 1].removesuffix(b"\r")
-        if finding.column > len(code):
-            raise ReviewError("native column is outside staged source")
-        code[:finding.column - 1].decode("utf-8")
-        if record["code"] != code.decode("utf-8"):
+        if record["code"] != _validate_native_location(finding, code):
             raise ReviewError("native code does not match exact staged source line")
         findings.append(finding)
         pair = (finding.rule, finding.severity)
@@ -2502,6 +2532,50 @@ def run_individual_review_self_test() -> None:
         stage(REVIEW_PATH, '{"schema":"a","schema":"b","reviews":[]}')
         rejected("duplicate JSON keys", lambda: load_individual_reviews(root))
         stage_document(document)
+        # Explicit character-column contract on the individual-review path:
+        # same bound as decode_native_scan, raw columns/IDs preserved. The
+        # contract is exercised at load time; scope admission is untouched.
+        unicode_body = body.replace("risky();", "é();")
+        stage("src/fixture.rs", unicode_body)
+        unicode_first = Finding(**dict(identity, column=9))
+        unicode_second = Finding(**dict(identity, column=10, fingerprint="a" * 16,
+                                        occurrence_id="sha256:" + "a" * 64))
+        unicode_last = Finding(**dict(identity, column=12, fingerprint="b" * 16,
+                                      occurrence_id="sha256:" + "b" * 64))
+        unicode_record = record_for(unicode_first)
+        unicode_identity = dict(vars(unicode_first))
+        stage_document({"schema": REVIEW_SCHEMA, "reviews": [
+            unicode_record, record_for(unicode_second), record_for(unicode_last)]})
+        unicode_state = load_individual_reviews(root)
+        check("review path accepts é column 9, ( column 10 and last character 12",
+              set(unicode_state.reviews) == {unicode_first, unicode_second, unicode_last})
+        for label, bad_column in (("zero column", 0), ("negative column", -1),
+                                  ("one past last character", 13),
+                                  ("boolean column True", True), ("far-out column", 99999)):
+            stage_document({"schema": REVIEW_SCHEMA, "reviews": [dict(
+                unicode_record, finding=dict(unicode_identity, column=bad_column))]})
+            rejected(f"review path rejects {label}", lambda: load_individual_reviews(root))
+        # Byte-offset column past the character length is rejected, not retried.
+        # The staged line is the bare comment (no fixture indent) so the slash
+        # lands at character 45 exactly as in retained record #349.
+        record349_line = ("// \u2191\u2193 move \u00b7 Tab/Enter \u2192 the repository "
+                          "docs/ubs-staged-baseline-inventory.json")
+        char349 = record349_line.index("docs/") + 5
+        byte349 = len(record349_line.encode("utf-8"))
+        assert char349 == 45 and len(record349_line) < byte349, (char349, byte349)
+        assert record349_line[char349 - 1] == "/"
+        stage("src/fixture.rs", body.replace("        risky();", record349_line))
+        record349_finding = Finding(**dict(identity, column=char349))
+        stage_document({"schema": REVIEW_SCHEMA, "reviews": [record_for(record349_finding)]})
+        check("review path accepts record349-shaped character 45",
+              bool(load_individual_reviews(root).reviews))
+        byte_offset_finding = Finding(**dict(identity, column=byte349))
+        stage_document({"schema": REVIEW_SCHEMA, "reviews": [record_for(byte_offset_finding)]})
+        rejected("review path rejects byte-offset column past character length",
+                 lambda: load_individual_reviews(root))
+        source_path.write_bytes(body.encode())
+        git("add", "--", "src/fixture.rs")
+        stage_document(document)  # restore the original record before reloading state
         state = load_individual_reviews(root)
         text_output = "Warning\nRule: rust.synthetic.rule\n" + f"  {source_path}:5:9 - synthetic exact diagnostic\nCritical: 0\nWarning: 1\nInfo: 0\n"
         legacy = Finding(finding.severity, finding.path, finding.line, finding.message, finding.column, finding.rule)
@@ -3150,16 +3224,62 @@ def run_scan_result_self_test() -> None:
         multiline = Finding(**dict(vars(finding), message="exact multiline\nnative diagnostic  \n"))
         multi_scan = decode_native_scan(root, snapshot, _self_test_native_jsonl(root, snapshot, [multiline]), 1)
         check("native message whitespace retained exactly", multi_scan.findings == [multiline])
+        # Explicit character-column contract fixtures (root contract decision
+        # UBS_ROOT_CONTRACT_DECISION.md). The withdrawn byte-prefix pair is
+        # replaced, not deleted: both old cases (col 9 and col 10 on
+        # eight-spaces+é();) name valid character positions -- col 9 is 'é' and
+        # col 10 is '(' -- and the real negatives below are invalid under any
+        # unit or under the explicit character bound.
         unicode_body = body.replace("risky();", "é();")
         source_path.write_bytes(unicode_body.encode())
         git("add", "--", "src/fixture.rs")
         unicode_snapshot = capture_scan_snapshot(root)
-        unicode_scan = decode_native_scan(root, unicode_snapshot,
-                                         _self_test_native_jsonl(root, unicode_snapshot, [finding]), 1)
-        check("valid UTF-8 byte column accepted", unicode_scan.findings == [finding])
-        split_column = Finding(**dict(vars(finding), column=10))
-        rejected("column splitting UTF-8 character rejects", lambda: decode_native_scan(
-            root, unicode_snapshot, _self_test_native_jsonl(root, unicode_snapshot, [split_column]), 1))
+        first_column = Finding(**dict(vars(finding), column=9))
+        second_column = Finding(**dict(vars(finding), column=10,
+                                     fingerprint="a" * 16,
+                                     occurrence_id="sha256:" + "a" * 64))
+        last_column = Finding(**dict(vars(finding), column=12,
+                                  fingerprint="b" * 16,
+                                  occurrence_id="sha256:" + "b" * 64))
+        unicode_scan = decode_native_scan(root, unicode_snapshot, _self_test_native_jsonl(
+            root, unicode_snapshot, [first_column, second_column, last_column]), 1)
+        check("é column 9, ( column 10 and last character column 12 accepted",
+              unicode_scan.findings == [first_column, second_column, last_column])
+        rejected("zero column rejects", lambda: decode_native_scan(
+            root, unicode_snapshot, _self_test_native_jsonl(
+                root, unicode_snapshot, [Finding(**dict(vars(finding), column=0))]), 1))
+        rejected("negative column rejects", lambda: decode_native_scan(
+            root, unicode_snapshot, _self_test_native_jsonl(
+                root, unicode_snapshot, [Finding(**dict(vars(finding), column=-1))]), 1))
+        rejected("one past last character rejects", lambda: decode_native_scan(
+            root, unicode_snapshot, _self_test_native_jsonl(
+                root, unicode_snapshot, [Finding(**dict(vars(finding), column=13))]), 1))
+        # Record #349 shape: multibyte prefix, column naming '/' after the runs.
+        # The staged line is the bare comment (no fixture indent) so the slash
+        # lands at character 45 exactly as in retained record #349.
+        record349_line = ("// \u2191\u2193 move \u00b7 Tab/Enter \u2192 the repository "
+                          "docs/ubs-staged-baseline-inventory.json")
+        char349 = record349_line.index("docs/") + 5
+        byte349 = len(record349_line.encode("utf-8"))
+        assert char349 == 45 and len(record349_line) < byte349, (char349, byte349)
+        assert record349_line[char349 - 1] == "/"
+        record349_body = body.replace("        risky();", record349_line)
+        source_path.write_bytes(record349_body.encode())
+        git("add", "--", "src/fixture.rs")
+        record349_snapshot = capture_scan_snapshot(root)
+        record349 = Finding(**dict(vars(finding), column=char349))
+        record349_scan = decode_native_scan(root, record349_snapshot, _self_test_native_jsonl(
+            root, record349_snapshot, [record349]), 1)
+        check("record349-shaped multibyte-prefix slash at character 45 accepted",
+              record349_scan.findings == [record349])
+        byte_offset_column = Finding(**dict(vars(finding), column=byte349))
+        rejected("positive byte-offset column past character length rejects",
+                 lambda: decode_native_scan(root, record349_snapshot, _self_test_native_jsonl(
+                     root, record349_snapshot, [byte_offset_column]), 1))
+        # Malformed staged UTF-8 is rejected at snapshot capture (strict decode).
+        source_path.write_bytes(record349_body.encode() + b"\xff\xfe")
+        git("add", "--", "src/fixture.rs")
+        rejected("malformed staged UTF-8 rejects", lambda: capture_scan_snapshot(root))
         source_path.write_bytes(body.encode())
         git("add", "--", "src/fixture.rs")
 
