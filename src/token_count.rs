@@ -50,16 +50,33 @@ pub struct BpeCounter;
 #[cfg(feature = "bpe-tokens")]
 impl TokenCounter for BpeCounter {
     fn count(&self, text: &str, table: TokenTable) -> u64 {
+        let table_id = match table {
+            TokenTable::O200k => 1,
+            TokenTable::Cl100k => 2,
+        };
+        let bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        let first = crate::latency_trace::first_observed_table(table_id);
+        let acquire = crate::latency_trace::Span::new(
+            crate::latency_trace::Event::TokenAcquire,
+            [table_id, bytes, u64::from(first)],
+        );
         let bpe = match table {
             TokenTable::O200k => tiktoken_rs::o200k_base_singleton(),
             TokenTable::Cl100k => tiktoken_rs::cl100k_base_singleton(),
         };
+        acquire.finish();
+        let count = crate::latency_trace::Span::new(
+            crate::latency_trace::Event::TokenCount,
+            [table_id, bytes, 0],
+        );
         // These are message bodies, not a tokenizer's wire-format stream.
         // A literal <|endoftext|> in source, tool output, or a user message
         // must not collapse to one control token and understate the context
         // budget. The counting API also avoids retaining a token-ID vector
         // for every message during long-session compaction scans.
-        bpe.count_ordinary(text) as u64
+        let tokens = bpe.count_ordinary(text) as u64;
+        count.finish();
+        tokens
     }
 }
 
@@ -109,6 +126,37 @@ pub fn count_all_tables(text: &str) -> Vec<(TokenTable, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "bpe-tokens", feature = "ftui"))]
+    #[test]
+    fn traced_count_preserves_tokens_and_separates_acquisition_from_counting() {
+        let (plain, absent) = crate::latency_trace::testing(false, || {
+            BpeCounter.count("hello world", TokenTable::O200k)
+        });
+        let (traced, rows) = crate::latency_trace::testing(true, || {
+            let first = BpeCounter.count("hello world", TokenTable::O200k);
+            assert_eq!(first, BpeCounter.count("hello world", TokenTable::O200k));
+            first
+        });
+        assert_eq!(plain, traced);
+        assert!(absent.is_empty());
+        assert_eq!(rows.len(), 8);
+        let begins: Vec<_> = rows.iter().filter(|row| row[3] == 1).collect();
+        assert_eq!(
+            begins.iter().map(|row| row[2]).collect::<Vec<_>>(),
+            [12, 13, 12, 13]
+        );
+        assert_eq!(begins[0][10], 1);
+        assert_eq!(begins[2][10], 0);
+        for row in begins {
+            assert_eq!(row[8], 1);
+            assert_eq!(row[9], 11);
+        }
+        for pair in rows.as_chunks::<2>().0 {
+            assert_eq!(pair[0][7], pair[1][7]);
+            assert_eq!(pair[1][3], 2);
+        }
+    }
 
     #[test]
     fn table_selection() {

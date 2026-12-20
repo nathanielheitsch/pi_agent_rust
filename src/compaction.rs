@@ -2710,11 +2710,29 @@ where
         let bound = upper_bound_context_tokens(&usage_messages);
         let threshold = u64::from(settings.context_window_tokens)
             .saturating_sub(u64::from(settings.reserve_tokens));
+        crate::latency_trace::point(
+            crate::latency_trace::Event::CheapBound,
+            crate::latency_trace::current(),
+            [
+                bound,
+                threshold,
+                u64::from(!(settings.enabled && bound < threshold)),
+            ],
+        );
         if settings.enabled && bound < threshold {
             return None;
         }
     }
+    let exact_span = crate::latency_trace::Span::new(
+        crate::latency_trace::Event::ExactEstimate,
+        [
+            u64::try_from(usage_messages.len()).unwrap_or(u64::MAX),
+            0,
+            0,
+        ],
+    );
     let tokens_before = exact_estimator(&usage_messages).tokens;
+    exact_span.finish();
 
     if !force && !should_compact(tokens_before, settings.context_window_tokens, &settings) {
         return None;

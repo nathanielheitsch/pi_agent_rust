@@ -4730,6 +4730,8 @@ impl Agent {
             stream_options.before_provider_request =
                 Some(Self::build_before_provider_request_hook(extensions.clone()));
         }
+        let request_context_span =
+            crate::latency_trace::Span::new(crate::latency_trace::Event::RequestContext, [0; 3]);
         let (system_prompt, tools, base_messages) = {
             let context = self.build_context();
             (
@@ -4756,6 +4758,7 @@ impl Agent {
         // (block) before any provider sees them. The vault is in-memory and
         // dies with the session.
         let context = self.apply_secrets_outbound(context)?;
+        request_context_span.finish();
 
         if checkpoint_cx.checkpoint().is_err()
             || abort.as_ref().is_some_and(AbortSignal::is_aborted)
@@ -4780,6 +4783,8 @@ impl Agent {
             ));
         }
 
+        let provider_span =
+            crate::latency_trace::Span::new(crate::latency_trace::Event::ProviderOpen, [0; 3]);
         let stream_fut = provider.stream(&context, &stream_options);
         let mut stream = if let Some(signal) = abort.as_ref() {
             let abort_fut = signal.wait().fuse();
@@ -4812,6 +4817,7 @@ impl Agent {
             stream_fut.await?
         };
 
+        provider_span.finish();
         let mut added_partial = false;
         // Track whether we've already emitted `MessageStart` for this streaming response.
         // Avoids cloning the full message on every event just to re-emit a redundant start.
@@ -16661,7 +16667,11 @@ impl AgentSession {
     }
 
     pub(crate) fn ensure_provider_reentry_allowed(&self) -> Result<()> {
-        self.provider_admission.ensure_allowed()
+        let span =
+            crate::latency_trace::Span::new(crate::latency_trace::Event::AdmissionCheck, [0; 3]);
+        self.provider_admission.ensure_allowed()?;
+        span.finish();
+        Ok(())
     }
 
     fn quarantine_provider_reentry(&self, reason: String) {
@@ -20624,9 +20634,16 @@ impl AgentSession {
     ) -> Result<AssistantMessage> {
         let turn = AdvisorTurn::new(self, Arc::new(on_event));
         let on_event = turn.event_handler();
+        let selection_span =
+            crate::latency_trace::Span::new(crate::latency_trace::Event::SelectionSync, [0; 3]);
         self.sync_runtime_selection_from_session_header().await?;
-
+        selection_span.finish();
+        let compact_span =
+            crate::latency_trace::Span::new(crate::latency_trace::Event::MaybeCompact, [0; 3]);
         self.maybe_compact(Arc::clone(&on_event)).await?;
+        compact_span.finish();
+        let history_span =
+            crate::latency_trace::Span::new(crate::latency_trace::Event::History, [0; 3]);
         let history = {
             let cx = crate::agent_cx::AgentCx::for_request();
             let session = self
@@ -20637,6 +20654,7 @@ impl AgentSession {
             session.to_messages_for_current_path()
         };
         self.agent.replace_messages(history);
+        history_span.finish();
 
         let start_len = self.agent.messages().len();
 
@@ -20673,6 +20691,8 @@ impl AgentSession {
                 );
             }
             if self.save_enabled {
+                let save_span =
+                    crate::latency_trace::Span::new(crate::latency_trace::Event::InputSave, [0; 3]);
                 let persist_result = flush_turn_autosave(
                     &mut session,
                     &self.provider_admission,
@@ -20680,6 +20700,7 @@ impl AgentSession {
                 )
                 .await;
                 finish_turn_persistence(&self.provider_admission, Ok(()), persist_result)?;
+                save_span.finish();
             }
         }
 

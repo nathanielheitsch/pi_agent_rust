@@ -233,6 +233,7 @@ pub mod jobs;
 pub mod judgment;
 #[doc(hidden)]
 pub mod keybindings;
+pub(crate) mod latency_trace;
 #[doc(hidden)]
 pub mod lsp;
 #[doc(hidden)]

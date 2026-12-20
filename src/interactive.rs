@@ -2014,6 +2014,13 @@ pub enum PiMsg {
     AutocompleteCatalog(crate::autocomplete::AutocompleteCatalog),
     /// Text delta from assistant.
     TextDelta(String),
+    /// Opt-in numeric correlation for a moved text delta; never nests envelopes.
+    #[doc(hidden)]
+    LatencyTextDelta {
+        turn: u64,
+        delivery: u64,
+        delta: String,
+    },
     /// Thinking delta from assistant.
     ThinkingDelta(String),
     /// Tool execution started.

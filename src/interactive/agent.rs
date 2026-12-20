@@ -915,7 +915,7 @@ impl PiApp {
                 self.autocomplete.provider.refresh_background();
                 return Self::autocomplete_refresh_cmd();
             }
-            PiMsg::TextDelta(text) => {
+            PiMsg::TextDelta(text) | PiMsg::LatencyTextDelta { delta: text, .. } => {
                 self.current_response.push_str(&text);
                 // While tail-following, `view()` computes the bottom slice
                 // directly, so we can skip full viewport rebuilds on every
@@ -4580,6 +4580,29 @@ mod stream_delta_batcher_tests {
             ));
             assert_eq!(calls.load(Ordering::SeqCst), expected_calls + 1);
         }
+    }
+
+    #[test]
+    fn classic_numeric_text_envelope_is_transparent_to_response_and_state() {
+        let mut plain = build_test_app();
+        let mut traced = build_test_app();
+        let _ = plain.handle_pi_message(PiMsg::AgentStart);
+        let _ = traced.handle_pi_message(PiMsg::AgentStart);
+        for (delivery, text) in [(1, "first "), (2, "second")] {
+            let _ = plain.handle_pi_message(PiMsg::TextDelta(text.to_string()));
+            let _ = traced.handle_pi_message(PiMsg::LatencyTextDelta {
+                turn: 17,
+                delivery,
+                delta: text.to_string(),
+            });
+            assert_eq!(traced.current_response, plain.current_response);
+            assert_eq!(traced.agent_state, plain.agent_state);
+            assert_eq!(
+                traced.current_assistant_start,
+                plain.current_assistant_start
+            );
+        }
+        assert_eq!(traced.current_response, "first second");
     }
 
     #[test]

@@ -116,14 +116,13 @@ const AGENT_EVENTS_SUB_ID: SubId = 0x5049_4147; // "PIAG"
 ///
 /// The runtime calls [`Subscription::run`] once on a background thread it
 /// owns; the receiver is handed over via interior mutability because `run`
-/// takes `&self`. The loop wakes every 50ms to observe `StopSignal`, matching
-/// the runtime's bounded-join teardown.
+/// takes `&self`. The receive timeout observes `StopSignal`; it is not proof
+/// that the runtime's bounded join cannot time out and detach this thread.
 ///
 /// The receiver slot is an `Arc` shared with [`PiFtuiModel`]:
-/// `Model::subscriptions()` is called after every update and returns fresh
-/// boxes each cycle, but the runtime deduplicates by [`Subscription::id`] and
-/// only ever starts one instance — the started instance takes the receiver,
-/// and the never-run duplicates see an empty slot.
+/// `Model::subscriptions()` returns fresh boxes after updates, deduplicated by
+/// [`Subscription::id`]. Only the run that takes the receiver can drain/mark.
+/// Unused descriptors and duplicate no-op runs cannot certify trace completion.
 pub struct AgentEventSubscription {
     rx: Arc<Mutex<Option<Receiver<PiMsg>>>>,
 }
@@ -135,6 +134,25 @@ impl AgentEventSubscription {
 
     const fn from_shared(rx: Arc<Mutex<Option<Receiver<PiMsg>>>>) -> Self {
         Self { rx }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn forward(
+        &self,
+        send: impl Fn(PiFtuiMsg) -> std::result::Result<(), std::sync::mpsc::SendError<PiFtuiMsg>>,
+        stopped: impl Fn() -> bool,
+    ) {
+        let Some(rx) = self.rx.lock().ok().and_then(|mut slot| slot.take()) else {
+            // A duplicate/poisoned slot has no producer ownership. In particular,
+            // returning here must NOT complete an active or not-started bridge.
+            return;
+        };
+        // Guard only the unique receiver-consuming invocation, through all
+        // drain scope drops/last marks. A normal stop/disconnect/send failure
+        // returns here; unwind instead fails the trace-only lifetime guard.
+        crate::latency_trace::observe_bridge_producer(move || {
+            drain_agent_events(&rx, send, stopped);
+        });
     }
 }
 
@@ -408,9 +426,25 @@ fn drain_agent_events(
         }
         match rx.recv_timeout(AGENT_EVENT_POLL) {
             Ok(msg) => {
+                let context = delivery_context(&msg, 3);
+                let span = (context.delivery != 0).then(|| {
+                    crate::latency_trace::point(
+                        crate::latency_trace::Event::BridgeReceive,
+                        context,
+                        [0; 3],
+                    );
+                    crate::latency_trace::Span::at(
+                        crate::latency_trace::Event::BridgeSend,
+                        context,
+                        [0; 3],
+                    )
+                });
                 if send(PiFtuiMsg::Agent(msg)).is_err() {
                     // The runtime disconnected or cancelled a full-queue wait.
                     return;
+                }
+                if let Some(span) = span {
+                    span.finish();
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -571,14 +605,8 @@ impl Subscription<PiFtuiMsg> for AgentEventSubscription {
 
     #[allow(clippy::result_large_err)]
     fn run(&self, sender: SubscriptionSender<PiFtuiMsg>, stop: StopSignal) {
-        let Some(rx) = self.rx.lock().ok().and_then(|mut slot| slot.take()) else {
-            // Already consumed (or poisoned): nothing to drain. The runtime
-            // only calls run() once per running subscription, so this is a
-            // defensive no-op rather than an expected path.
-            return;
-        };
         // Forward through the runtime's bounded, stop-aware sender directly.
-        drain_agent_events(&rx, |message| sender.send(message), || stop.is_stopped());
+        self.forward(|message| sender.send(message), || stop.is_stopped());
     }
 }
 
@@ -1499,6 +1527,9 @@ impl std::fmt::Debug for LoginInput {
 pub enum UiCommand {
     /// Run an agent turn with this prompt.
     Prompt(String),
+    /// Numeric attribution for a moved prompt; never nests commands.
+    #[doc(hidden)]
+    LatencyPrompt { turn: u64, prompt: String },
     /// Consume the driver's prepared CLI attachment message exactly once.
     InitialPrompt,
     /// Switch the session's active model (`/model provider/model`).
@@ -2975,7 +3006,7 @@ impl PiFtuiModel {
                 // same self-limiting pattern as the bubbletea spinner gate).
                 return Cmd::tick(SPINNER_INTERVAL);
             }
-            PiMsg::TextDelta(delta) => {
+            PiMsg::TextDelta(delta) | PiMsg::LatencyTextDelta { delta, .. } => {
                 // Adversarial-content safety: agent/tool text is sanitized
                 // before it can ever reach a frame.
                 self.streaming.push_str(&sanitize(&delta));
@@ -5643,6 +5674,15 @@ impl Model for PiFtuiModel {
     type Message = PiFtuiMsg;
 
     fn update(&mut self, msg: PiFtuiMsg) -> Cmd<PiFtuiMsg> {
+        let context = match &msg {
+            PiFtuiMsg::Agent(agent) => delivery_context(agent, 1),
+            _ => crate::latency_trace::Context {
+                role: 1,
+                ..Default::default()
+            },
+        };
+        let update_span =
+            crate::latency_trace::Span::at(crate::latency_trace::Event::UiUpdate, context, [0; 3]);
         let probe = self.watchdog.start();
         let phase = match &msg {
             PiFtuiMsg::Term(_) | PiFtuiMsg::Edited { .. } | PiFtuiMsg::PastedImage(_) => {
@@ -5672,7 +5712,21 @@ impl Model for PiFtuiModel {
                 self.insert_pasted_image(reference);
                 Cmd::none()
             }
-            PiFtuiMsg::Agent(agent) => self.handle_agent(agent),
+            PiFtuiMsg::Agent(agent) => {
+                let span = (context.delivery != 0).then(|| {
+                    crate::latency_trace::Span::at(
+                        crate::latency_trace::Event::UiHandle,
+                        context,
+                        [0; 3],
+                    )
+                });
+                let cmd = self.handle_agent(agent);
+                crate::latency_trace::ui_handled(context);
+                if let Some(span) = span {
+                    span.finish();
+                }
+                cmd
+            }
             // Back from a SIGTSTP stop: the suspend task already re-acquired
             // raw mode / alt screen / mouse; the next frame repaints the
             // freshly-cleared alternate buffer in full.
@@ -5682,13 +5736,16 @@ impl Model for PiFtuiModel {
             }
         };
         self.watchdog.finish(phase, probe);
+        update_span.finish();
         cmd
     }
 
     fn view(&self, frame: &mut Frame) {
+        let span = crate::latency_trace::view();
         let probe = self.watchdog.start();
         self.render_frame(frame);
         self.watchdog.finish(LoopPhase::Render, probe);
+        span.finish();
     }
 
     fn subscriptions(&self) -> Vec<Box<dyn Subscription<PiFtuiMsg>>> {
@@ -6225,9 +6282,116 @@ impl SubmitSender {
         &self,
         command: UiCommand,
     ) -> std::result::Result<(), std::sync::mpsc::SendError<UiCommand>> {
-        self.tx.send(command)?;
+        let command = match command {
+            UiCommand::Prompt(prompt) => {
+                let turn = crate::latency_trace::new_id();
+                if turn == 0 {
+                    UiCommand::Prompt(prompt)
+                } else {
+                    crate::latency_trace::point(
+                        crate::latency_trace::Event::SubmitAccepted,
+                        crate::latency_trace::Context {
+                            turn,
+                            delivery: 0,
+                            role: 1,
+                        },
+                        [0; 3],
+                    );
+                    UiCommand::LatencyPrompt { turn, prompt }
+                }
+            }
+            command => command,
+        };
+        let span = match &command {
+            UiCommand::LatencyPrompt { turn, .. } => Some(crate::latency_trace::Span::at(
+                crate::latency_trace::Event::SubmitSend,
+                crate::latency_trace::Context {
+                    turn: *turn,
+                    delivery: 0,
+                    role: 1,
+                },
+                [0; 3],
+            )),
+            _ => None,
+        };
+        self.tx.send(command).map_err(|err| {
+            let (command, _) = untrace_prompt(err.0);
+            std::sync::mpsc::SendError(command)
+        })?;
         self.wake.signal_after_send();
+        if let Some(span) = span {
+            span.finish();
+        }
         Ok(())
+    }
+}
+
+fn untrace_prompt(command: UiCommand) -> (UiCommand, crate::latency_trace::Context) {
+    match command {
+        UiCommand::LatencyPrompt { turn, prompt } => (
+            UiCommand::Prompt(prompt),
+            crate::latency_trace::Context {
+                turn,
+                delivery: 0,
+                role: 2,
+            },
+        ),
+        command => (command, crate::latency_trace::Context::default()),
+    }
+}
+
+fn delivery_context(message: &PiMsg, role: u64) -> crate::latency_trace::Context {
+    match message {
+        PiMsg::LatencyTextDelta { turn, delivery, .. } => crate::latency_trace::Context {
+            turn: *turn,
+            delivery: *delivery,
+            role,
+        },
+        _ => crate::latency_trace::Context {
+            role,
+            ..Default::default()
+        },
+    }
+}
+
+/// Preserve the original send on the disabled/non-text paths. The traced
+/// variant owns the SAME String allocation; there is no Box or nested message.
+fn send_agent_message(
+    sender: &Sender<PiMsg>,
+    message: PiMsg,
+    context: crate::latency_trace::Context,
+) {
+    let (message, span) = match message {
+        PiMsg::TextDelta(delta) if context.turn != 0 => {
+            let delivery = crate::latency_trace::new_id();
+            if delivery == 0 {
+                (PiMsg::TextDelta(delta), None)
+            } else {
+                let context = crate::latency_trace::Context {
+                    delivery,
+                    ..context
+                };
+                let span = crate::latency_trace::Span::at(
+                    crate::latency_trace::Event::DeltaSend,
+                    context,
+                    [0; 3],
+                );
+                (
+                    PiMsg::LatencyTextDelta {
+                        turn: context.turn,
+                        delivery,
+                        delta,
+                    },
+                    Some(span),
+                )
+            }
+        }
+        message => (message, None),
+    };
+    if sender.send(message).is_ok()
+        && let Some(span) = span
+    {
+        span.finish();
     }
 }
 
@@ -6820,9 +6984,10 @@ async fn run_controlled_turn(
         blocks.extend(attachments);
         crate::model::UserContent::Blocks(blocks)
     };
+    let context = crate::latency_trace::current();
     let turn = handle.prompt_controlled_input(content, move |event| {
         for msg in agent_event_to_pi_msgs(&event) {
-            let _ = tx.send(msg);
+            send_agent_message(&tx, msg, context);
         }
     });
     let control = turn.control();
@@ -9385,6 +9550,7 @@ pub fn run(
     settings: FtuiSettings,
     mut autocomplete: AutocompleteLaunch,
 ) -> std::io::Result<()> {
+    let latency_trace = crate::latency_trace::Run::from_env()?;
     const DRIVER_STACK_BYTES: usize = 16 * 1024 * 1024;
     // This synchronous boundary precedes terminal ownership and driver
     // creation. Native metadata I/O uses its own workers; no provider,
@@ -9565,12 +9731,22 @@ pub fn run(
                 // future sits near clippy's large_futures threshold).
                 let mut login: Option<Box<DriverLogin>> = None;
                 loop {
-                    let received = submit_rx.try_recv();
+                    let mut trace_context = crate::latency_trace::Context::default();
+                    let received = submit_rx.try_recv().map(|command| {
+                        let (command, context) = untrace_prompt(command);
+                        trace_context = context;
+                        if context.turn != 0 {
+                            crate::latency_trace::point(
+                                crate::latency_trace::Event::DriverDequeue, context, [0; 3],
+                            );
+                        }
+                        command
+                    });
                     // Every handled command may change what the status line
                     // shows (model, thinking, mode, session, usage).
                     let mut refresh_status = received.is_ok();
                     match received {
-                        Ok(UiCommand::Prompt(prompt)) => {
+                        Ok(UiCommand::Prompt(prompt) | UiCommand::LatencyPrompt { prompt, .. }) => {
                             if initial_messages_remaining > 0 {
                                 initial_messages_remaining -= 1;
                                 if !publish_submitted_input(
@@ -9584,16 +9760,22 @@ pub fn run(
                                     continue;
                                 }
                             }
-                            run_typed_prompt(
-                                &mut handle,
-                                prompt,
-                                driver_resources.as_ref(),
-                                &bash_cwd,
-                                auto_resize_images,
-                                &agent_tx,
-                                &driver_turn_control,
-                            )
-                            .await;
+                            crate::latency_trace::scope(trace_context, async {
+                                let span = crate::latency_trace::Span::new(
+                                    crate::latency_trace::Event::Turn, [0; 3],
+                                );
+                                run_typed_prompt(
+                                    &mut handle,
+                                    prompt,
+                                    driver_resources.as_ref(),
+                                    &bash_cwd,
+                                    auto_resize_images,
+                                    &agent_tx,
+                                    &driver_turn_control,
+                                )
+                                .await;
+                                span.finish();
+                            }).await;
                         }
                         Ok(UiCommand::InitialPrompt) => {
                             run_initial_prompt(
@@ -10243,7 +10425,16 @@ pub fn run(
     // The UI (and with it the submit sender) is gone; the driver's next poll
     // sees Disconnected and unwinds. Await the teardown result so final save
     // or resource-shutdown failures cannot be reported as a successful exit.
-    finish_ftui_run(result, driver.join())?;
+    let outcome = finish_ftui_run(result, driver.join());
+    // App success does not prove its subscription thread joined. Trace export
+    // separately requires affirmative completion through the bridge's last mark;
+    // it never waits for a detached/late producer or changes ordinary teardown.
+    let trace_outcome = latency_trace.finish(outcome.is_ok());
+    if outcome.is_err() && trace_outcome.is_err() {
+        eprintln!("latency trace incomplete, export failed or events lost during failed teardown");
+    }
+    outcome?;
+    trace_outcome?;
     // Restart only after a clean teardown: the session is saved and the
     // terminal is the user's again.
     if restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
@@ -10364,6 +10555,245 @@ const fn key_event_is_input(key: &ftui::KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[expect(
+        clippy::result_large_err,
+        reason = "Exercises the unchanged unboxed mpsc SendError<PiFtuiMsg> channel contract"
+    )]
+    fn latency_bridge_descriptors_and_noop_runs_cannot_complete_the_active_drainer() {
+        let ((), rows) = crate::latency_trace::testing(true, || {
+            let (tx, rx) = mpsc::channel();
+            let sub = AgentEventSubscription::new(rx);
+            let duplicate = AgentEventSubscription::from_shared(Arc::clone(&sub.rx));
+            drop(AgentEventSubscription::from_shared(Arc::clone(&sub.rx)));
+            assert!(!crate::latency_trace::testing_bridge_complete());
+            tx.send(PiMsg::LatencyTextDelta {
+                turn: 7,
+                delivery: 9,
+                delta: "synthetic".into(),
+            })
+            .unwrap();
+            drop(tx);
+            sub.forward(
+                |_| {
+                    assert!(!crate::latency_trace::testing_bridge_complete());
+                    duplicate.forward(|_| panic!("duplicate consumed"), || false);
+                    assert!(!crate::latency_trace::testing_bridge_complete());
+                    Ok(())
+                },
+                || false,
+            );
+            assert!(crate::latency_trace::testing_bridge_complete());
+            duplicate.forward(|_| panic!("completed receiver consumed twice"), || false);
+            assert!(crate::latency_trace::testing_bridge_complete());
+        });
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.last().unwrap()[2], 16);
+        assert_eq!(rows.last().unwrap()[3], 2);
+    }
+
+    #[test]
+    #[expect(
+        clippy::result_large_err,
+        reason = "Exercises the unchanged unboxed mpsc SendError<PiFtuiMsg> channel contract"
+    )]
+    fn latency_bridge_normal_exit_paths_complete_after_the_last_scope_drop() {
+        for mode in 0..3 {
+            let ((), rows) = crate::latency_trace::testing(true, || {
+                let (tx, rx) = mpsc::channel();
+                let sub = AgentEventSubscription::new(rx);
+                if mode == 2 {
+                    tx.send(PiMsg::LatencyTextDelta {
+                        turn: 7,
+                        delivery: 9,
+                        delta: "synthetic".into(),
+                    })
+                    .unwrap();
+                }
+                drop(tx);
+                sub.forward(
+                    |message| Err(std::sync::mpsc::SendError(message)),
+                    || mode == 0,
+                );
+                assert!(crate::latency_trace::testing_bridge_complete());
+            });
+            if mode == 2 {
+                // Ended producer is not successful delivery: the existing
+                // abandoned-send record remains mandatory invalid evidence.
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows.last().unwrap()[2], 16);
+                assert_eq!(rows.last().unwrap()[3], 3);
+            } else {
+                assert!(rows.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::result_large_err,
+        reason = "Exercises the unchanged unboxed mpsc SendError<PiFtuiMsg> channel contract"
+    )]
+    fn latency_bridge_unwind_does_not_certify_completion() {
+        let ((), rows) = crate::latency_trace::testing(true, || {
+            let (tx, rx) = mpsc::channel();
+            let sub = AgentEventSubscription::new(rx);
+            tx.send(PiMsg::LatencyTextDelta {
+                turn: 7,
+                delivery: 9,
+                delta: "synthetic".into(),
+            })
+            .unwrap();
+            drop(tx);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sub.forward(|_| panic!("synthetic bridge unwind"), || false);
+            }));
+            assert!(result.is_err());
+            assert!(!crate::latency_trace::testing_bridge_complete());
+            sub.forward(|_| panic!("failed receiver consumed twice"), || false);
+            assert!(!crate::latency_trace::testing_bridge_complete());
+        });
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.last().unwrap()[2], 16);
+        assert_eq!(rows.last().unwrap()[3], 3);
+    }
+
+    #[test]
+    #[expect(
+        clippy::result_large_err,
+        reason = "Exercises the unchanged unboxed mpsc SendError<PiFtuiMsg> channel contract"
+    )]
+    fn latency_envelope_preserves_identity_fifo_and_delivery_correlation() {
+        let ((), rows) = crate::latency_trace::testing(true, || {
+            let (submit, commands) = SubmitSender::channel();
+            let prompt = String::from("prompt identity");
+            let prompt_ptr = prompt.as_ptr();
+            submit.send(UiCommand::Prompt(prompt)).unwrap();
+            let (command, context) = untrace_prompt(commands.recv().unwrap());
+            let UiCommand::Prompt(prompt) = command else {
+                panic!("prompt variant");
+            };
+            assert_eq!(prompt.as_ptr(), prompt_ptr);
+            assert_ne!(context.turn, 0);
+            let (sender, receiver) = mpsc::channel();
+            let delta = String::from("hello ");
+            let delta_ptr = delta.as_ptr();
+            send_agent_message(&sender, PiMsg::TextDelta(delta), context);
+            send_agent_message(&sender, PiMsg::TextDelta("world".into()), context);
+            let first = receiver.recv().unwrap();
+            let PiMsg::LatencyTextDelta {
+                delta,
+                delivery,
+                turn,
+            } = &first
+            else {
+                panic!("traced text variant");
+            };
+            assert_eq!(delta.as_ptr(), delta_ptr);
+            assert_eq!(*turn, context.turn);
+            assert_ne!(*delivery, 0);
+            // Put the already-traced payload back through a separate queue;
+            // the sender must pass it through, never nest/reassign its ID.
+            let (bridge_tx, bridge_rx) = mpsc::channel();
+            send_agent_message(&bridge_tx, first, context);
+            bridge_tx.send(receiver.recv().unwrap()).unwrap();
+            drop(bridge_tx);
+            let (ui_tx, ui_rx) = mpsc::channel();
+            drain_agent_events(&bridge_rx, |message| ui_tx.send(message), || false);
+            let (_tx, mut model) = new_model();
+            let _ = model.update(PiFtuiMsg::Agent(PiMsg::AgentStart));
+            let _ = model.update(ui_rx.recv().unwrap());
+            let _ = model.update(ui_rx.recv().unwrap());
+            assert_eq!(model.streaming, "hello world");
+            let _ = model.update(PiFtuiMsg::Agent(PiMsg::AgentDone {
+                usage: None,
+                stop_reason: StopReason::Stop,
+                error_message: None,
+            }));
+            assert_eq!(model.state, AgentUiState::Ready);
+            assert_eq!(model.transcript.last().unwrap().text, "hello world");
+        });
+        let sends: Vec<_> = rows
+            .iter()
+            .filter(|row| row[2] == 14 && row[3] == 1)
+            .collect();
+        assert_eq!(sends.len(), 2);
+        assert_ne!(sends[0][6], sends[1][6]);
+        for send in sends {
+            for event in [15, 16, 17] {
+                let target = rows
+                    .iter()
+                    .find(|row| row[2] == event && row[6] == send[6])
+                    .unwrap();
+                assert_eq!(target[5], send[5]);
+                assert!(target[0] > send[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn latency_disabled_keeps_original_variants_and_send_error_payload() {
+        let ((), rows) = crate::latency_trace::testing(false, || {
+            let (submit, receiver) = SubmitSender::channel();
+            submit.send(UiCommand::Prompt("plain".into())).unwrap();
+            assert_eq!(receiver.recv().unwrap(), UiCommand::Prompt("plain".into()));
+            drop(receiver);
+            assert_eq!(
+                submit
+                    .send(UiCommand::Prompt("failed".into()))
+                    .unwrap_err()
+                    .0,
+                UiCommand::Prompt("failed".into())
+            );
+            let (sender, receiver) = mpsc::channel();
+            let delta = String::from("unchanged");
+            let ptr = delta.as_ptr();
+            send_agent_message(
+                &sender,
+                PiMsg::TextDelta(delta),
+                crate::latency_trace::Context::default(),
+            );
+            let PiMsg::TextDelta(delta) = receiver.recv().unwrap() else {
+                panic!("plain delta");
+            };
+            assert_eq!(delta.as_ptr(), ptr);
+        });
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn latency_failed_send_is_abandoned_and_prompt_error_is_unwrapped() {
+        let ((), rows) = crate::latency_trace::testing(true, || {
+            let (submit, receiver) = SubmitSender::channel();
+            drop(receiver);
+            assert_eq!(
+                submit
+                    .send(UiCommand::Prompt("failed".into()))
+                    .unwrap_err()
+                    .0,
+                UiCommand::Prompt("failed".into())
+            );
+            let (sender, receiver) = mpsc::channel();
+            drop(receiver);
+            send_agent_message(
+                &sender,
+                PiMsg::TextDelta("failed".into()),
+                crate::latency_trace::Context {
+                    turn: 7,
+                    delivery: 0,
+                    role: 2,
+                },
+            );
+        });
+        for event in [2, 14] {
+            let stages: Vec<_> = rows.iter().filter(|row| row[2] == event).collect();
+            assert_eq!(stages.len(), 2);
+            assert_eq!(stages[0][3], 1);
+            assert_eq!(stages[1][3], 3);
+            assert_eq!(stages[0][7], stages[1][7]);
+        }
+    }
 
     #[derive(Default)]
     struct CountingWake(std::sync::atomic::AtomicUsize);
