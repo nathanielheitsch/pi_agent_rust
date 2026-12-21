@@ -531,7 +531,7 @@ tui = [
 ]
 # Default FrankenTUI stack. Requires `tui` because the bridge reuses PiMsg
 # and shared interactive helpers while --classic remains available.
-ftui = ["dep:ftui", "dep:ftui-extras", "tui"]
+ftui = ["dep:ftui", "dep:ftui-extras", "tui", "crossterm/poll-wake"]
 image-resize = ["image"]
 clipboard = ["dep:arboard"]
 wasm-host = ["dep:wasmtime"]
@@ -716,5 +716,7 @@ suboptimal_flops = "allow"
 # `src/bindings/` (verified from its `build.rs`), not `target/`; this vendored tree preserves
 # that actual layout and has no `target/` directory.
 [patch.crates-io]
+# Pi must wake the same global event reader that ftui-core polls.
+crossterm = { git = "https://github.com/nathanielheitsch/crossterm.git", rev = "0530d1db13da727ea6a91b7e8e6fc63dcb9ec4c2" }
 rquickjs-sys = { path = "vendor/rquickjs-sys" }
 rquickjs-core = { path = "vendor/rquickjs-core" }
