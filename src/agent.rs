@@ -46,7 +46,7 @@ use crate::models::{
 };
 use crate::provider::{Context, Provider, StreamOptions, ToolDef};
 use crate::semantic_workspace_graph::{ContextBundleItem, SemanticContextBundle};
-use crate::session::{AutosaveFlushTrigger, Session, SessionHandle};
+use crate::session::{AutosaveFlushTrigger, PersistenceTimer, Session, SessionHandle};
 use crate::tools::{Tool, ToolEffects, ToolOutput, ToolRegistry, ToolUpdate};
 use asupersync::runtime::{Runtime, RuntimeBuilder, RuntimeHandle};
 use asupersync::sync::{Mutex, Notify, OwnedMutexGuard};
@@ -21007,6 +21007,7 @@ impl AgentSession {
         run_failed: bool,
         run_incomplete: bool,
     ) -> Result<()> {
+        let _artifacts = PersistenceTimer::start("agent_turn_artifacts");
         let mut new_messages = self.agent.messages()[start_len..]
             .iter()
             .cloned()
@@ -21023,9 +21024,11 @@ impl AgentSession {
         };
         {
             let cx = crate::agent_cx::AgentCx::for_request();
+            let lock = PersistenceTimer::start("agent_session_lock");
             let mut session = OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
                 .await
                 .map_err(|e| Error::session(e.to_string()))?;
+            drop(lock);
             let repairs = self.agent.drain_repair_ledger()?;
             let activations = self.agent.drain_keyword_ledger();
             for (message_index, message) in new_messages {

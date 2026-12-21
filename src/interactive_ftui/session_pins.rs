@@ -71,11 +71,17 @@ pub fn sort_pinned_first<T, S: std::hash::BuildHasher>(
 /// Read from the session index each time, so sessions saved and pins set
 /// during this run show up. Index failures degrade to an empty list.
 pub fn resume_entries(cwd: &str, pins_dir: &Path) -> Vec<(String, String)> {
+    resume_entries_from_index(cwd, pins_dir, &crate::session_index::SessionIndex::new())
+}
+
+fn resume_entries_from_index(
+    cwd: &str,
+    pins_dir: &Path,
+    index: &crate::session_index::SessionIndex,
+) -> Vec<(String, String)> {
     let pinned = load_pinned(pins_dir);
     sort_pinned_first(
-        crate::session_index::SessionIndex::new()
-            .list_sessions(Some(cwd))
-            .unwrap_or_default(),
+        index.list_sessions(Some(cwd)).unwrap_or_default(),
         &pinned,
         |meta| meta.id.as_str(),
     )
@@ -131,5 +137,41 @@ mod tests {
         // A corrupt file reads as nothing pinned rather than failing.
         std::fs::write(pins_path(dir.path()), "not json").expect("write");
         assert!(load_pinned(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn resume_picker_reads_current_workspace_and_pins_on_each_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index = crate::session_index::SessionIndex::for_sessions_root(dir.path());
+        let rows = || resume_entries_from_index("/demo", dir.path(), &index);
+        assert!(rows().is_empty());
+
+        for (id, cwd, modified) in [
+            ("old", "/demo", 1),
+            ("new", "/demo", 2),
+            ("other", "/alt", 3),
+        ] {
+            index
+                .upsert_session_meta(crate::session_index::SessionMeta {
+                    path: format!("/{id}.jsonl"),
+                    id: id.to_string(),
+                    cwd: cwd.to_string(),
+                    timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                    message_count: 2,
+                    last_modified_ms: modified,
+                    size_bytes: 1,
+                    name: None,
+                })
+                .expect("seed session index");
+        }
+        let sessions = rows();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].1, "/new.jsonl");
+        assert!(toggle_pin(dir.path(), "old").expect("pin old"));
+        let pinned = rows();
+        assert_eq!(pinned.len(), 2);
+        assert_eq!(pinned[0].0, "📌 old · 2 msgs");
+        assert_eq!(pinned[0].1, "/old.jsonl");
+        assert_eq!(pinned[1], sessions[0]);
     }
 }

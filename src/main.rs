@@ -1911,8 +1911,9 @@ async fn run(
         // builds its model list: without it the setting was silently
         // ignored on this frontend and every catalog provider still
         // appeared in the picker.
-        let ftui_models = model_registry
-            .get_available()
+        // Borrow the catalog: the picker needs only identities and display names.
+        let (ftui_model_names, ftui_models) = model_registry
+            .available_models()
             .into_iter()
             .filter(|entry| {
                 !pi::failover::provider_is_disabled(
@@ -1922,37 +1923,15 @@ async fn run(
                 )
             })
             .map(|entry| {
-                (
-                    format!("{}/{}", entry.model.provider, entry.model.id),
-                    entry.model.name,
-                )
+                let id = format!("{}/{}", entry.model.provider, entry.model.id);
+                ((id.clone(), entry.model.name.clone()), id)
             })
-            .collect::<Vec<_>>();
-        // The picker shows each model's display name beside its identity
-        // (GH #214); switching still uses the identity.
-        let ftui_model_names = ftui_models
-            .iter()
-            .cloned()
-            .collect::<std::collections::HashMap<_, _>>();
-        let ftui_models = ftui_models
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect::<Vec<_>>();
-        // /resume picker entries: this cwd's saved sessions, newest first
-        // (same index the session picker uses). Failures degrade to an
-        // empty list — /resume then reports "no saved sessions".
-        // Sessions pinned with /pin come first, marked (OMP). /resume
-        // re-reads the index itself; this is the initial list.
-        let ftui_sessions = pi::interactive_ftui::session_pins::resume_entries(
-            &cwd.display().to_string(),
-            &Config::global_dir(),
-        );
+            .unzip();
         return pi::interactive_ftui::run(
             options,
             &theme,
             cli.inline,
             ftui_models,
-            ftui_sessions,
             pi::interactive_ftui::FtuiSettings {
                 markdown_spacing: config.markdown_spacing(),
                 // Resolved exactly as the classic stack resolves it; the

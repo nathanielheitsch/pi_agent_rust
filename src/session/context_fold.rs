@@ -23,6 +23,11 @@ fn integrity() -> Error {
     Error::session("PI_FOLD_INTEGRITY: invalid context fold archive or overlay")
 }
 
+#[cfg(test)]
+thread_local! {
+    static ARCHIVE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FoldOperation {
@@ -112,6 +117,8 @@ impl ContextFoldEntry {
                 {
                     return Err(integrity());
                 }
+                #[cfg(test)]
+                ARCHIVE_DECODES.set(ARCHIVE_DECODES.get() + 1);
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(&archive.encoded)
                     .map_err(|_| integrity())?;
@@ -291,9 +298,19 @@ impl FoldReplay {
         fold: &ContextFoldEntry,
         messages: &mut Vec<(Message, bool)>,
     ) -> Result<()> {
-        match fold.operation {
-            FoldOperation::Fold => {
-                let payload = fold.decode()?.ok_or_else(integrity)?;
+        self.apply_decoded(fold, fold.decode()?, messages)
+    }
+
+    // Let source-chain validation compare the native prefix and then move
+    // that same decoded payload into replay, without a second decode.
+    fn apply_decoded(
+        &mut self,
+        fold: &ContextFoldEntry,
+        payload: Option<ArchivePayload>,
+        messages: &mut Vec<(Message, bool)>,
+    ) -> Result<()> {
+        match (fold.operation, payload) {
+            (FoldOperation::Fold, Some(payload)) => {
                 let bytes = fold.archive.as_ref().ok_or_else(integrity)?.source_bytes;
                 if fold.depth != self.stack.len() + 1
                     || fold.prefix_message_count >= messages.len()
@@ -316,8 +333,7 @@ impl FoldReplay {
                     messages: payload.messages,
                 });
             }
-            FoldOperation::Unfold => {
-                fold.decode()?;
+            (FoldOperation::Unfold, None) => {
                 let active = self.stack.pop().ok_or_else(integrity)?;
                 if active.entry.fold_id != fold.fold_id
                     || fold.depth != active.entry.depth
@@ -340,6 +356,7 @@ impl FoldReplay {
                 );
                 messages.splice(..1, active.messages);
             }
+            _ => return Err(integrity()),
         }
         Ok(())
     }
@@ -464,8 +481,9 @@ impl ValidationBudget {
 
     /// Reserve before cloning messages, shifting prefixes, or decoding archives.
     /// Each transform can rescan/shift a whole path; eight base passes cover
-    /// boundary checks and metadata/reminder rebuilds. Source checks decode each
-    /// archive twice (native comparison and replay); retained replay does once.
+    /// boundary checks and metadata/reminder rebuilds. Keep charging both
+    /// source checks (native comparison and replay) against the existing
+    /// admission limit even though they now share the decoded payload.
     fn reserve_projection(&mut self, path: &[&SessionEntry], archive_copies: usize) -> Result<()> {
         self.charge(path.len(), 0)?; // Pay for the metadata-only reservation scan.
         let mut transforms = 0_usize;
@@ -596,7 +614,8 @@ fn validate_source_chains(
                     }
                 }
                 SessionEntry::ContextFold(fold) => {
-                    if let Some(payload) = fold.decode()?
+                    let payload = fold.decode()?;
+                    if let Some(payload) = &payload
                         && (fold.source_message_count >= native.len()
                             || native
                                 .get(fold.source_message_count)
@@ -609,7 +628,7 @@ fn validate_source_chains(
                     {
                         return Err(integrity());
                     }
-                    replay.apply(fold, &mut messages)?;
+                    replay.apply_decoded(fold, payload, &mut messages)?;
                 }
                 // A lossy transform or a checkpoint/rewind collapse threatens
                 // replay only when it sits INSIDE an archived prefix, where the
@@ -1276,6 +1295,39 @@ mod validation_budget_tests {
         session.append_compaction("invalid sibling cut".to_string(), kept, 1000, None, None);
         let error = validate_entries(session.header.version, &session.entries)
             .expect_err("adequate budget still checks every retained window");
+        assert!(error.to_string().contains("PI_FOLD_INTEGRITY"), "{error}");
+    }
+
+    #[test]
+    fn source_chain_decodes_once_per_archive_visit() {
+        let mut session = fanout_session(2, 1);
+        session.unfold_latest("").expect("unfold");
+        let index = session
+            .entries
+            .iter()
+            .filter_map(|entry| entry.base_id().map(|id| (id.as_str(), entry)))
+            .collect::<HashMap<_, _>>();
+
+        ARCHIVE_DECODES.set(0);
+        validate_source_chains(&session.entries, &index, &mut ValidationBudget::default())
+            .expect("valid fold and unfold");
+        // The fold is visited on its own path and again on the unfold path.
+        // Unfold has no payload. The independent terminal replay is not counted.
+        assert_eq!(ARCHIVE_DECODES.get(), 2);
+    }
+
+    #[test]
+    fn source_chain_rejects_changed_native_prefix() {
+        let mut session = fanout_session(2, 1);
+        let SessionEntry::Message(first) = &mut session.entries[0] else {
+            panic!("expected source message");
+        };
+        first.message = SessionMessage::User {
+            content: UserContent::Text("changed source".to_string()),
+            timestamp: Some(0),
+        };
+        let error = validate_entries(session.header.version, &session.entries)
+            .expect_err("archive must match the original source");
         assert!(error.to_string().contains("PI_FOLD_INTEGRITY"), "{error}");
     }
 }

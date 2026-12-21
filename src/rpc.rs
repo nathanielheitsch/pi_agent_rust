@@ -6102,10 +6102,12 @@ async fn run_prompt_with_retry_owned(
             }
         };
         let durability_cx = AgentCx::for_request();
+        let durable_ack = crate::session::PersistenceTimer::start("rpc_durable_ack");
         let result = finish_rpc_turn_durability(
             result,
             acknowledge_durable_rpc_in_flight(&session, &shared_state, &durability_cx).await,
         );
+        drop(durable_ack);
 
         if matches!(
             &result,

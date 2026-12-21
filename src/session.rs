@@ -44,6 +44,32 @@ use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
+/// Opt-in elapsed time, not an entered tracing span: safe across async yields.
+/// Drop records even partial phases (errors or cancellation), never their data.
+pub(crate) struct PersistenceTimer {
+    phase: &'static str,
+    start: Instant,
+}
+
+impl PersistenceTimer {
+    pub(crate) fn start(phase: &'static str) -> Option<Self> {
+        tracing::enabled!(target: "pi_persistence", tracing::Level::TRACE).then(|| Self {
+            phase,
+            start: Instant::now(),
+        })
+    }
+}
+
+impl Drop for PersistenceTimer {
+    fn drop(&mut self) {
+        tracing::trace!(
+            target: "pi_persistence",
+            phase = self.phase,
+            elapsed_us = self.start.elapsed().as_micros(),
+        );
+    }
+}
+
 /// Current session file format version.
 pub const SESSION_VERSION: u8 = 3;
 const MAX_JSONL_LINE_BYTES: usize = 100 * 1024 * 1024;
@@ -1471,6 +1497,7 @@ fn persist_jsonl_snapshot_locked(
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temp_file = tempfile::NamedTempFile::new_in(parent)?;
     let mut attachments = attachments::EntryEncoder::new(path);
+    let serialize = PersistenceTimer::start("jsonl_rewrite_serialize");
     {
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, temp_file.as_file());
         serde_json::to_writer(&mut writer, header)?;
@@ -1481,20 +1508,24 @@ fn persist_jsonl_snapshot_locked(
         }
         writer.flush()?;
     }
+    drop(serialize);
     if let Some(perms) = original_perms {
         temp_file
             .as_file()
             .set_permissions(perms)
             .map_err(|e| crate::Error::Io(Box::new(e)))?;
     }
+    let sync = PersistenceTimer::start("jsonl_rewrite_sync");
     temp_file
         .as_file_mut()
         .sync_all()
         .map_err(|e| crate::Error::Io(Box::new(e)))?;
+    drop(sync);
     // The authoritative JSONL has not changed yet. Mark any current V2
     // sidecar dirty immediately before the atomic source replacement.
     attachments.validate()?;
     mark_v2_sidecar_dirty_before_jsonl_mutation(path)?;
+    let _rename = PersistenceTimer::start("jsonl_rewrite_rename_parent_sync");
     temp_file
         .persist(path)
         .map_err(|e| crate::Error::Io(Box::new(e.error)))?;
@@ -1512,6 +1543,7 @@ fn save_jsonl_full_rewrite_blocking(
     header_dirty: bool,
 ) -> Result<(SessionHeader, Vec<SessionEntry>)> {
     validate_jsonl_full_rewrite_lines(header, entries)?;
+    let _rewrite = PersistenceTimer::start("session_jsonl_rewrite");
     let resolved_path = resolve_session_persistence_path(path)?;
     let path = resolved_path.as_path();
     ensure_session_parent_durable_writable(path).map_err(|err| crate::Error::Io(Box::new(err)))?;
@@ -1519,8 +1551,10 @@ fn save_jsonl_full_rewrite_blocking(
         ensure_session_file_read_write(path).map_err(|err| crate::Error::Io(Box::new(err)))?;
     }
     let _lock = lock_session_persistence(path)?;
+    let prepare = PersistenceTimer::start("jsonl_rewrite_prepare");
     let (header_to_write, entries_to_write) =
         prepare_jsonl_full_rewrite(path, header, entries, header_dirty)?;
+    drop(prepare);
     let index_generation = begin_session_index_namespace_change(sessions_root)?;
     persist_jsonl_snapshot_locked(path, &header_to_write, &entries_to_write)?;
     let mut entries_for_stats = entries_to_write.clone();
@@ -1734,10 +1768,12 @@ fn append_jsonl_entries_blocking(
     reusable: &HashMap<String, JsonlReusableEntry>,
 ) -> Result<JsonlAppendOutcome> {
     validate_jsonl_entries_for_write(&new_entries)?;
+    let _append = PersistenceTimer::start("session_jsonl_append");
     let resolved_path = resolve_session_persistence_path(path)?;
     let path = resolved_path.as_path();
     ensure_session_file_writable(path).map_err(|err| crate::Error::Io(Box::new(err)))?;
     let _lock = lock_session_persistence(path)?;
+    let open = PersistenceTimer::start("jsonl_append_open_validate");
     let (header, stored_entries) = open_jsonl_for_append(path)?;
     if header.id != expected_session_id {
         return Err(Error::session(
@@ -1747,6 +1783,7 @@ fn append_jsonl_entries_blocking(
     // An append must respect the durable header's kind/version pairing too:
     // fold rows cannot be appended onto a v3 file.
     validate_fold_entry_version_pairing(&header, &new_entries)?;
+    drop(open);
 
     let JsonlAppendPlan {
         stored_entries,
@@ -1766,11 +1803,13 @@ fn append_jsonl_entries_blocking(
         .collect::<Vec<_>>();
 
     let mut attachments = attachments::EntryEncoder::new(path);
+    let serialize = PersistenceTimer::start("jsonl_append_serialize");
     let mut serialized_entries = Vec::new();
     for entry in &entries_appended {
         serde_json::to_writer(&mut serialized_entries, &attachments.encode(entry)?)?;
         serialized_entries.push(b'\n');
     }
+    drop(serialize);
 
     let rewrite_unterminated = !serialized_entries.is_empty() && !jsonl_ends_with_newline(path)?;
     let persisted_entries = if rewrite_unterminated {
@@ -1839,9 +1878,12 @@ fn append_jsonl_entries_blocking(
         if !serialized_entries.is_empty() {
             attachments.validate()?;
             mark_v2_sidecar_dirty_before_jsonl_mutation(path)?;
+            let write = PersistenceTimer::start("jsonl_append_write");
             let mut file = open_existing_session_file_for_append(path)?;
             file.write_all(&serialized_entries)?;
+            drop(write);
             persistence_test_failpoint("jsonl_append_after_write_before_sync", None)?;
+            let _sync = PersistenceTimer::start("jsonl_append_sync");
             file.sync_all().map_err(|e| crate::Error::Io(Box::new(e)))?;
             persistence_test_failpoint(
                 "jsonl_append_after_sync",
@@ -4807,6 +4849,7 @@ impl Session {
 
     /// Save the session to disk.
     pub async fn save(&mut self) -> Result<()> {
+        let _save = PersistenceTimer::start("session_save");
         let ticket = self
             .autosave_queue
             .begin_flush(AutosaveFlushTrigger::Manual);
@@ -4826,6 +4869,11 @@ impl Session {
         let Some(ticket) = self.autosave_queue.begin_flush(trigger) else {
             return Ok(());
         };
+        let _flush = PersistenceTimer::start(match trigger {
+            AutosaveFlushTrigger::Manual => "session_flush_manual",
+            AutosaveFlushTrigger::Periodic => "session_flush_periodic",
+            AutosaveFlushTrigger::Shutdown => "session_flush_shutdown",
+        });
         let result = self.save_inner().await;
         self.autosave_queue.finish_flush(ticket, result.is_ok());
         result
@@ -9771,6 +9819,10 @@ mod tests {
     /// target is emitted, formatted, and then dropped for every user who has
     /// not set `RUST_LOG`, which is exactly the failure being pinned.
     fn logged_on_target(target: &str, emit: impl FnOnce()) -> String {
+        capture_log(&format!("{target}=warn"), emit)
+    }
+
+    fn capture_log(filter: &str, emit: impl FnOnce()) -> String {
         use std::sync::{Arc, Mutex};
 
         #[derive(Clone)]
@@ -9804,7 +9856,7 @@ mod tests {
 
         let captured = Buffer(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::new(format!("{target}=warn")))
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
             .with_ansi(false)
             .with_writer(captured.clone())
             .finish();
@@ -9847,6 +9899,57 @@ mod tests {
             );
         });
         assert!(seen.is_empty(), "a correct setting must be quiet: {seen:?}");
+    }
+
+    #[test]
+    fn persistence_timing_is_opt_in_and_excludes_session_data() {
+        let disabled = logged_on_target("pi_persistence", || {
+            assert!(PersistenceTimer::start("test").is_none());
+        });
+        assert!(disabled.is_empty());
+
+        let dir = tempfile::tempdir().expect("temporary session directory");
+        let path = dir.path().join("private-session.jsonl");
+        let mut session = Session::in_memory();
+        session.append_message(make_test_message("private message"));
+        let seen = capture_log("pi_persistence=trace", || {
+            save_jsonl_full_rewrite_blocking(
+                &path,
+                dir.path(),
+                &session.header,
+                &session.entries,
+                false,
+            )
+            .expect("save session");
+            session.append_message(make_test_message("second private message"));
+            append_jsonl_entries_blocking(
+                &path,
+                dir.path(),
+                &session.header.id,
+                session.entries.split_off(1),
+                &HashMap::new(),
+            )
+            .expect("append to session");
+        });
+        for phase in [
+            "jsonl_rewrite_serialize",
+            "jsonl_rewrite_sync",
+            "jsonl_rewrite_rename_parent_sync",
+            "session_index_generation",
+            "session_index_upsert",
+            "session_jsonl_rewrite",
+            "jsonl_append_open_validate",
+            "jsonl_append_serialize",
+            "jsonl_append_write",
+            "jsonl_append_sync",
+            "session_jsonl_append",
+        ] {
+            assert!(seen.contains(phase), "missing {phase}: {seen}");
+        }
+        assert!(seen.contains("elapsed_us="));
+        assert!(!seen.contains(&session.header.id));
+        assert!(!seen.contains("private-session"));
+        assert!(!seen.contains("private message"));
     }
 
     macro_rules! test_fail {

@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::session::{Session, SessionEntry, SessionHeader};
+use crate::session::{PersistenceTimer, Session, SessionEntry, SessionHeader};
 use crate::session_sqlite::{SqliteConnection, run_on_sqlite_thread};
 use crate::session_workdir::{WORKDIR_BINDING_PREFIX, binding_path_from_entries};
 use fsqlite::SqliteValue as Value;
@@ -148,6 +148,7 @@ impl SessionIndex {
     }
 
     fn upsert_meta(&self, meta: SessionMeta, generation: Option<u64>) -> Result<()> {
+        let _upsert = PersistenceTimer::start("session_index_upsert");
         self.with_lock(|conn| {
             init_schema(conn)?;
 
@@ -573,11 +574,14 @@ impl SessionIndex {
         // `self.lock_path` is `<sessions>/session-index.lock` — the same path
         // upstream TS pi locks with `proper-lockfile`. Use the directory-based
         // protocol (see `crate::file_lock`) so the two interoperate.
+        let wait = PersistenceTimer::start("session_index_lock");
         let _lock = crate::file_lock::DirLock::acquire(&self.lock_path, SESSION_INDEX_LOCK_TIMEOUT)
             .map_err(|e| Error::session(format!("session index lock: {e}")))?;
+        drop(wait);
 
         run_on_sqlite_thread(|| {
             // Opens with strict multi-process refusal and a 5s busy timeout.
+            let open = PersistenceTimer::start("session_index_open");
             let conn = SqliteConnection::open_read_write(&self.db_path)
                 .map_err(|e| Error::session(format!("SQLite open: {e}")))?;
 
@@ -590,8 +594,12 @@ impl SessionIndex {
                 .map_err(|e| Error::session(format!("PRAGMA wal_autocheckpoint: {e}")))?;
             conn.execute_raw("PRAGMA foreign_keys = ON")
                 .map_err(|e| Error::session(format!("PRAGMA foreign_keys: {e}")))?;
+            drop(open);
 
+            let apply = PersistenceTimer::start("session_index_apply");
             let result = f(&conn)?;
+            drop(apply);
+            let _close = PersistenceTimer::start("session_index_close");
             conn.close()
                 .map_err(|e| Error::session(format!("SQLite close: {e}")))?;
             Ok(result)
@@ -887,6 +895,7 @@ fn open_session_namespace_generation_for_lock(path: &Path) -> std::io::Result<st
 }
 
 fn note_session_namespace_change(sessions_root: &Path) -> Result<u64> {
+    let _generation = PersistenceTimer::start("session_index_generation");
     fs::create_dir_all(sessions_root)?;
     let path = session_namespace_generation_path(sessions_root);
     let mut generation = open_session_namespace_generation_for_lock(&path)?;

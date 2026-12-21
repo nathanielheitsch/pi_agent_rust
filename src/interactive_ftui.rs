@@ -9714,7 +9714,6 @@ pub fn run(
     theme: &crate::theme::Theme,
     inline: bool,
     available_models: Vec<String>,
-    available_sessions: Vec<(String, String)>,
     settings: FtuiSettings,
     mut autocomplete: AutocompleteLaunch,
 ) -> std::io::Result<()> {
@@ -10557,7 +10556,9 @@ pub fn run(
         .with_available_models(available_models)
         .with_model_names(model_names)
         .with_restart_request(Arc::clone(&restart_requested))
-        .with_available_sessions(available_sessions)
+        // No launch-time session list: `resume_cwd` below makes `/resume`
+        // and `/r` re-read the index for the live workspace the first time
+        // the picker opens, so the launch path no longer scans it eagerly.
         .with_resume_cwd(resume_cwd)
         .with_alt_screen(!inline)
         .with_mouse_enabled(!disable_mouse_capture)

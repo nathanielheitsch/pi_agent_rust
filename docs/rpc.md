@@ -311,3 +311,32 @@ in-memory content; session resume still hydrates saved sidecar payloads.
   `auth.no_models_available`, `auth.invalid_api_key`, …). It is not a `response`
   envelope — there is no request to answer — so clients should treat it as
   a terminal event.
+
+## Diagnosing persistence latency
+
+Set `RUST_LOG=pi_persistence=trace` for an isolated diagnostic run. The CLI
+logs a fixed `phase` and `elapsed_us` to stderr, not RPC stdout. These fields
+contain no prompt text, session identifiers, paths, credentials or error text.
+The timers skip clock reads when the target is disabled.
+
+- On a saved prompt, look for `session_flush_manual` before provider work
+  and `session_flush_periodic` inside `agent_turn_artifacts` at the end.
+  The latter includes `agent_session_lock` wait and message bookkeeping.
+  Flush labels identify triggers, not exclusive callers. Empty queues skip
+  the flush timer. `session_save` covers explicit saves;
+  `session_flush_shutdown` covers a pending shutdown flush.
+- `session_jsonl_rewrite` and `session_jsonl_append` time blocking work after
+  initial validation. `jsonl_rewrite_*` separates preparation, serialization
+  (including buffered writes), file sync and rename with parent sync.
+  `jsonl_append_*` separates open/validation, serialization, write and sync.
+- `session_index_generation` includes the namespace counter lock, write and
+  sync. `session_index_upsert` includes the index lock, SQLite thread handoff,
+  open with pragmas, operation and close. The `session_index_lock`, `_open`,
+  `_apply` and `_close` phases also occur for other index operations.
+- `rpc_durable_ack` times the post-turn check and acknowledgement of durable
+  queued input, not the initial prompt response or the entire finalization.
+
+Durations overlap: **do not add parent and child times**. Events are emitted
+on scope exit, including errors or cancellation, and do not prove success.
+Concurrent operations may interleave. Logging itself costs time. Keep client
+`get_state` polling delay separate and disable tracing for paired benchmarks.
