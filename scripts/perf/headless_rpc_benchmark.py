@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -285,7 +286,9 @@ class Plan:
 
 
 class Pipe:
-    def __init__(self, record):
+    def __init__(self, record, arm=None):
+        self.arm = arm
+        self.capacity_session = None
         self.record = record
         self.frames = record["frames"] = []
         self.inbox = queue.Queue()
@@ -310,6 +313,17 @@ class Pipe:
                 require(isinstance(frame, dict) and isinstance(frame.get("type"), str), "invalid frame")
                 received = time.monotonic()
                 self.frames.append({"at_s": received-self.start, "frame": frame})
+                # pi-fold emits fire-and-forget status changes even during EOF
+                # shutdown. Retain them in the bounded raw log, not as replies.
+                if frame["type"] == "extension_ui_request":
+                    require(self.arm == "typescript" and frame.get("method") == "setStatus"
+                            and frame.get("statusKey") == "pi-fold-active-context"
+                            and isinstance(frame.get("statusText", ""), str)
+                            and isinstance(frame.get("id"), str)
+                            and set(frame) <= {"type", "id", "method", "statusKey", "statusText"},
+                            "unexpected extension UI request")
+                    require(str(uuid.UUID(frame["id"])) == frame["id"], "invalid status ID")
+                    continue
                 self.inbox.put((received, frame))
             raise Invalid("too many frames")
         except Exception as exc:
@@ -359,6 +373,22 @@ class Pipe:
                         and frame.get("success") is True,
                         "uncorrelated or failed response")
                 return sent, at, frame.get("data")
+            if (self.arm == "typescript" and kind == "get_state" and self.seq == 1
+                    and frame["type"] == "entry_appended"):
+                # Extension binding precedes the first get_state reply. Check
+                # this startup record against the session in that actual reply.
+                entry = frame.get("entry")
+                require(set(frame) == {"type", "entry"} and isinstance(entry, dict)
+                        and entry.get("type") == "custom" and "error" not in entry
+                        and entry.get("customType") == "pi-fold-context-event", "unexpected startup entry")
+                data = entry.get("data")
+                require(self.capacity_session is None and isinstance(data, dict) and "error" not in data
+                        and data.get("v") == 1 and data.get("kind") == "context.capacity"
+                        and data.get("window_tokens") == 128000 and data.get("mode") == "descriptor"
+                        and isinstance(data.get("session_id"), str) and data["session_id"],
+                        "unexpected capacity record")
+                self.capacity_session = data["session_id"]
+                continue
             require(frame["type"] == "agent_settled" or (kind == "prompt" and
                     frame["type"] in ("agent_start", "turn_start", "message_start")),
                     f"unexpected {frame['type']} before {kind} acknowledgement")
@@ -369,6 +399,7 @@ class Pipe:
             path, sid, model = data["sessionFile"], data["sessionId"], data["model"]
             require(isinstance(path, str) and Path(path).is_absolute() and isinstance(sid, str) and sid.strip(),
                     "missing session identity")
+            require(self.capacity_session in (None, sid), "capacity record for another session")
             require((model["provider"], model["id"]) == ("replay", "fixture"), "wrong model")
             if data["isStreaming"] is False and data["isCompacting"] is False:
                 return at, (path, sid)
@@ -526,7 +557,7 @@ def run_arm(plan, record):
             record[phase] = {}
             launch = plan.launch(key, previous[0] if previous else None)
             try:
-                identity, events = Pipe(record[phase]).run(launch, server.sentinel, previous)
+                identity, events = Pipe(record[phase], plan.arm).run(launch, server.sentinel, previous)
             finally:
                 record["provider_failure"] = server.failure
                 record["snapshots"] = [raw.hex() for raw in server.snapshot_bytes]
@@ -651,6 +682,31 @@ for line in sys.stdin:
         observed = {}
         reject(bad_peer, peer, observed)
         require(observed["exit"] is not None, "synthetic client left alive")
+
+    status = dict(type="extension_ui_request", id=str(uuid.uuid4()), method="setStatus",
+                  statusKey="pi-fold-active-context")
+    capacity = dict(type="entry_appended", entry=dict(type="custom", customType="pi-fold-context-event",
+                    data=dict(v=1, kind="context.capacity", session_id="s", window_tokens=128000, mode="descriptor")))
+
+    def startup(notices, tail, arm="typescript", peer=fake):
+        argv, cwd, env = launch([], terminal(DONE))
+        argv[3] = "".join(f"print({canonical(f)!r},flush=True)\n" for f in notices) + peer + (
+            f"\nprint({canonical(tail)!r},flush=True)\n")
+        observed = {}
+        Pipe(observed, arm).run((argv, cwd, env), "sentinel", sampler=fabricated, idle=0)
+        frames = [row["frame"] for row in observed["frames"]]
+        require(frames[:len(notices)] == notices and frames[-1] == tail, "missing raw startup/shutdown events")
+
+    startup([status, capacity], status)
+    reject(startup, [status], status, "rust")
+    reject(startup, [capacity], status, "typescript", fake.replace("'sessionId':'s'", "'sessionId':'other'"))
+    reject(startup, [status, capacity], status, "typescript", fake.replace("id=req['id']", "id='wrong'"))
+    reject(startup, [capacity, capacity], status)
+    reject(startup, [dict(type="entry_appended", entry={"type": "message"})], status)
+    for invalid in ({**status, "method": "confirm"}, {**status, "statusKey": "other"},
+                    {**status, "error": "failed"}, {"type": "extension_error"}):
+        reject(startup, [invalid], status)
+        reject(startup, [status], invalid)
 
     for arm in ARMS:
         edit = tool_name(arm)

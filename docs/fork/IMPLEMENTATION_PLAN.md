@@ -8,7 +8,24 @@
 > The port-all-15 material below is historical reconnaissance, not a work order.
 > Every completion claim requires its named source and evidence; a build is not a speedup.
 
-## Current checkpoint and next steps — 2026-12-17
+## Current checkpoint and next steps — 2026-12-21
+
+The [preview results](README.md#current-development-checkpoint--2026-12-21)
+record both paired comparisons and the seven-lane local gate at `2eae90df9`
+with the headless driver correction. The earlier quality hold below does not
+describe this run. Rust used less CPU and memory and reached an editable prompt
+sooner. Interactive turn ranges overlapped; direct RPC turns consistently
+finished later in Rust. Keep these protocols separate.
+
+1. Check practical preview reports against that binary and retain the paired
+   workflow as a regression check. Do not extrapolate to real providers.
+2. Trace RPC input and final persistence separately from provider work and
+   idle polling before choosing a fix. Preserve session durability, branch
+   history and index consistency. Requalify and remeasure changed builds.
+3. Evaluate bounded fold archive reuse (`bd-wiw80`) on a fold-heavy fixture.
+   The short edit workflow does not exercise it. Keep `bd-wbg2d` open.
+
+## Historical checkpoint — 2026-12-17
 
 - `fda44f88c` commits native defaults, shared settings, per-model compaction,
   native model-store discovery, standard Pi theme mapping and quiet startup.
@@ -23,7 +40,7 @@
   and
   `/Users/nathanielheitsch/orca/archives/pi_agent_rust/config-startup-8rzRmi6b/RESULTS.md`.
 
-Small dependency-aware plan:
+Plan at that checkpoint (superseded):
 
 1. Resolve the full local quality hold before claiming a green checkpoint.
    Latest run captured a since-corrected Clippy needless borrow and timed out

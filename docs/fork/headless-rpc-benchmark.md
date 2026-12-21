@@ -41,6 +41,11 @@ The wrapper must establish the following before calling the driver:
    can check the adapter, but cannot qualify or measure the daily incumbent.
    Bind the effective profile by reviewed digest, not a version label. Verify
    immutable inputs before and after execution. Use JSONL persistence in both.
+   The TypeScript arm logs `pi-fold-active-context` status updates, including
+   the one at shutdown, without answering them. Before the first `get_state`
+   reply it also accepts one `pi-fold-context-event` capacity record for the
+   fixture window, checking its session ID against the reply. Neither event
+   counts as an acknowledgement. Dialogs and other UI requests fail the run.
 3. Supply a reviewed, hash-pinned macOS `sandbox-exec` policy per root. It must
    exclude unrelated files, credentials, forks and nonfixture network access,
    permitting the pinned binaries/resources, private fixture writes and only
@@ -51,8 +56,10 @@ The wrapper must establish the following before calling the driver:
 4. Pin `schema_sha256` per arm over UTF-8 canonical JSON of the ordered array of
    `[type, function.name, function.parameters]` from the approved Chat tool
    schemas (`canonical()` in the driver). Include any additional advertised
-   tools, e.g. Rust `xdev`; never silently drop extras. No additional calls are
-   allowed. Report tool/profile differences with results. `fixture_id` binds
+   tools. Pin the RPC surface, not a PTY capture: Rust can advertise both
+   `xdev` and `submit_plan` alongside `read` and `hashline_edit`. Never silently
+   drop extras. No additional calls are allowed. Report tool/profile differences
+   with results. `fixture_id` binds
    common fixture and replay inputs. The wrapper, not the driver, verifies those
    input digests, lifetime count and host policy. The driver writes fixture
    bytes and a synthetic `models.json`, so leave both absent.

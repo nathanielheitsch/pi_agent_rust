@@ -1,4 +1,4 @@
-# Fork scope of record (2026-11-28; updated 2026-12-17) - supersedes historical notes below
+# Fork scope of record (2026-11-28; updated 2026-12-21) - supersedes historical notes below
 >
 > The owner's direction is the specification, not the inherited feature set: a compiled Rust
 > Pi that is measurably faster and lighter than the owner's TypeScript setup on daily
@@ -18,12 +18,56 @@
 >    tests together - never to weaken a safety mechanism or add shipped machinery to keep
 >    an inherited design alive.
 
-## Current development checkpoint — 2026-12-17
+## Current development checkpoint — 2026-12-21
+
+[Try the preview](#try-the-development-binary-without-changing-your-usual-pi).
+The default-feature local `target/release/pi` from `2eae90df9` is 43,690,128 bytes,
+SHA-256 `79f1fbc3f84e0bcef5c390377e9f22caae69ba72994b95c8235a8ee3c08eb868`.
+This is not a distribution build. The full local gate passed all seven lanes
+on that source with the RPC benchmark correction: 45,403 passed, zero failed,
+33 ignored. The previously timed-out real-pipe test passed in this run.
+
+**Interactive offline replay.** Both clients read once, used returned anchors
+for two edits, produced identical file bytes, quit, restored the conversation
+and answered a fresh prompt. The table reports medians from ten alternating
+pairs on one arm64 Mac, excluding qualification and warm-up. Pi 1.8.0 used
+the usual 11-extension configuration and warmed Node/jiti caches.
+
+| Interactive metric | Rust | TypeScript | Rust lower |
+| --- | ---: | ---: | ---: |
+| Start to editable prompt | 101.2 ms | 300.8 ms | 10/10 |
+| Restart to editable prompt | 119.6 ms | 299.7 ms | 10/10 |
+| Idle RSS after five seconds | 46.8 MiB | 147.1 MiB | 10/10 |
+| Sampled peak RSS | 49.3 MiB | 171.9 MiB | 10/10 |
+| CPU through both exits | 271.1 ms | 1,071.5 ms | 10/10 |
+| Enter to visible edit reply | 95.4 ms | 102.2 ms | 8/10 |
+| Enter to visible resumed reply | 46.5 ms | 54.0 ms | 8/10 |
+
+Editable means a random insertion rendered with terminal echo off, not that
+every extension had loaded. RSS samples about 100 ms apart can miss spikes.
+Process-family sampling observed only the client; fork was denied. CPU sums
+root user and system time from `wait4`. These small turn differences do not
+establish a general speedup or isolate the effect of the FTUI wake change.
+
+**[Direct RPC](headless-rpc-benchmark.md)** used fresh temporary caches per
+pair and different completion criteria. Rust started faster and used less CPU
+and memory in all ten pairs, but TypeScript finished both turns sooner in all
+ten. Median prompt-to-idle was 101.5 vs 52.9 ms for edits and 75.5 vs 26.1 ms
+on resume (Rust vs TypeScript). Neither test measures real provider latency,
+Orca startup, long-context folding or every plugin behavior.
+
+Private reports, raw samples, source identities and reproduction instructions
+under `/Users/nathanielheitsch/orca/archives/pi_agent_rust/`:
+
+- `native-wake-pty-20261221-OOGev5Wb/RESULTS.md` (interactive)
+- `rpc-notices-20261221-58EqEtXx/RESULTS.md` (RPC; see also `gate/` and `LATENCY_CORRECTION.md`)
+
+### Historical development checkpoint — 2026-12-17
 
 Native defaults and shared-configuration support are committed in `fda44f88c`.
 The owner has opened the preview; isolated startup checks also passed for quiet
 startup, all 11 Crew themes, model-store discovery and verbose diagnostics.
-The latest preview is 43,623,520 bytes, SHA-256
+That preview was 43,623,520 bytes, SHA-256
 `59ca707866f6a34a202a2fb051dd8b98a2214e8ef6474a177f440e0368b527d0`.
 It predates only the redundant-reference correction in the classic model switch.
 It is a local development artifact, not a release.
@@ -37,7 +81,7 @@ speedup claims, and they do not measure the newer shared-configuration build.
 Private method, raw results and build identities:
 `/Users/nathanielheitsch/orca/archives/pi_agent_rust/native-defaults-20261217T132359Z-BmrNm4/RESULTS.md`.
 
-The current full local gate is not green: its Clippy lane captured a redundant
+The full local gate at that point was not green: its Clippy lane captured a redundant
 reference before correction, and a real-pipe LSP test timed out at
 `src/lsp/jsonrpc/outbound.rs:1486`. New configuration tests passed.
 Preview evidence and the continuing full-gate log:
@@ -149,7 +193,7 @@ fold; a short session may have nothing to fold.
 
 | Capability | Status | Anchor / note |
 |---|---|---|
-| Hash-anchored read + edit | fresh returned-tag chaining validated; paired workflow pending | `7ce2a6b69`, `bd-t2xdz`; `hashline_edit` remains an essential native tool |
+| Hash-anchored read + edit | fresh returned-tag chaining and paired edit/resume verified | `7ce2a6b69`, `bd-t2xdz`; `hashline_edit` remains an essential native tool |
 | Lossless context folding | functional coverage and gate passed; umbrella still open | v4 work from `c66998b90` through `7ce2a6b69`; remaining `bd-wbg2d` / `bd-wiw80` are not closed by UI card collapse or the default gate |
 | AST structural search/edit | native; carries no prompt guidance yet | `src/ast_tools.rs`; small gap |
 | MCP servers | native, independent of plugin hosting | `src/mcp.rs`, `src/mcp/`; owner runs MCP (`~/.pi/agent/mcp.json`) |
