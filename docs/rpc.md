@@ -46,12 +46,19 @@ Communication is via **JSON Lines** over stdin/stdout. Each line must be a valid
 
 ### Chat
 
-- **prompt**: Send a user message.
-  - Params: `message` (string), `images` (optional array), `media` (optional array), or an exclusive `content` array; `streamingBehavior` ("steer" or "follow-up").
-- **steer**: Interrupt current generation and steer.
-  - Params: `message`, `images` (optional array), `media` (optional array), or an exclusive `content` array.
-- **follow_up**: Queue a message to follow current turn.
-  - Params: `message`, `images` (optional array), `media` (optional array), or an exclusive `content` array.
+`prompt`, `steer`, and `follow_up` accept a `message` string with optional
+`images` and `media` arrays, or an exclusive `content` array. When idle,
+all three start a turn. While a turn is streaming:
+
+- **prompt**: Specify `streamingBehavior` (`"steer"` or `"followUp"`); otherwise the request is rejected.
+- **steer**: Queue input for the next steering opportunity.
+- **follow_up**: Queue input for after the current turn.
+
+A successful response echoes the request ID and reports `data.disposition`:
+`"started"` for a new turn or `"queued"` for input accepted during a turn.
+This acknowledges admission, not completion. Continue reading events through
+`agent_end`; a queued request does not imply a separate `agent_end`.
+
 - **retry**: Rerun the last durable user turn, preserving its text, images, and media.
 - **abort**: Stop generation.
 
@@ -235,6 +242,9 @@ in-memory content; session resume still hydrates saved sidecar payloads.
 
 ### State & Config
 - **get_state**: Get current model, settings, token usage, and `outputMode`.
+  For a new persistent session, `sessionFile` is the absolute destination for
+  its first save. The handshake alone does not create the file. Wait for a
+  successful save before resuming it. In-memory sessions return `null`.
 - **get_messages**: Get conversation history in the negotiated output mode.
 - **get_fork_messages**: Get `{entryId, text}` previews of branchable user messages.
 - **set_output_mode**: Negotiate `full` (default) or `compact` output while idle.

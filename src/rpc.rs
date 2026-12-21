@@ -1930,11 +1930,14 @@ pub async fn run(
             let mut state = OwnedMutexGuard::lock(Arc::clone(&shared_state), &cx)
                 .await
                 .map_err(|err| Error::session(format!("shared state lock failed: {err}")))?;
-            let inner = guard
+            let mut inner = guard
                 .session
                 .lock(&cx)
                 .await
                 .map_err(|err| Error::session(format!("inner session lock failed: {err}")))?;
+            if guard.save_enabled() {
+                inner.prepare_rpc_session_path()?;
+            }
             state.reconstruct_failover_from_session(
                 &inner,
                 options.config.failover_cooldown_secs(),
@@ -2428,7 +2431,11 @@ pub async fn run(
 
                         match queued_result {
                             Ok(()) => {
-                                let _ = out_tx.send(response_ok(id, "prompt", None));
+                                let _ = out_tx.send(response_ok(
+                                    id,
+                                    "prompt",
+                                    Some(json!({"disposition": "queued"})),
+                                ));
                             }
                             Err(err) => {
                                 let resp = response_error_with_hints(id, "prompt", &err);
@@ -2465,7 +2472,11 @@ pub async fn run(
                 // it sees acceptance, before the spawned turn is first polled.
                 retry_abort.store(false, Ordering::SeqCst);
                 // Acknowledge only after all pre-turn fallible transitions.
-                let _ = out_tx.send(response_ok(id, "prompt", None));
+                let _ = out_tx.send(response_ok(
+                    id,
+                    "prompt",
+                    Some(json!({"disposition": "started"})),
+                ));
 
                 is_streaming.store(true, Ordering::SeqCst);
 
@@ -2590,7 +2601,11 @@ pub async fn run(
 
                         match result {
                             Ok(()) => {
-                                let _ = out_tx.send(response_ok(id, "steer", None));
+                                let _ = out_tx.send(response_ok(
+                                    id,
+                                    "steer",
+                                    Some(json!({"disposition": "queued"})),
+                                ));
                             }
                             Err(err) => {
                                 let _ = out_tx.send(response_error_with_hints(id, "steer", &err));
@@ -2618,7 +2633,11 @@ pub async fn run(
                 }
 
                 retry_abort.store(false, Ordering::SeqCst);
-                let _ = out_tx.send(response_ok(id, "steer", None));
+                let _ = out_tx.send(response_ok(
+                    id,
+                    "steer",
+                    Some(json!({"disposition": "started"})),
+                ));
 
                 is_streaming.store(true, Ordering::SeqCst);
 
@@ -2714,7 +2733,11 @@ pub async fn run(
 
                         match result {
                             Ok(()) => {
-                                let _ = out_tx.send(response_ok(id, "follow_up", None));
+                                let _ = out_tx.send(response_ok(
+                                    id,
+                                    "follow_up",
+                                    Some(json!({"disposition": "queued"})),
+                                ));
                             }
                             Err(err) => {
                                 let _ =
@@ -2743,7 +2766,11 @@ pub async fn run(
                 }
 
                 retry_abort.store(false, Ordering::SeqCst);
-                let _ = out_tx.send(response_ok(id, "follow_up", None));
+                let _ = out_tx.send(response_ok(
+                    id,
+                    "follow_up",
+                    Some(json!({"disposition": "started"})),
+                ));
 
                 is_streaming.store(true, Ordering::SeqCst);
 
@@ -4465,6 +4492,9 @@ pub async fn run(
                         .header
                         .thinking_level
                         .clone_from(&thinking_level);
+                    if guard.save_enabled() {
+                        new_session.prepare_rpc_session_path()?;
+                    }
 
                     let session_id = new_session.header.id.clone();
                     guard.invalidate_background_compaction();
@@ -14668,8 +14698,7 @@ fn session_state(
     state.insert(
         "sessionFile".to_string(),
         session
-            .path
-            .as_ref()
+            .rpc_session_path()
             .map_or(Value::Null, |p| Value::String(p.display().to_string())),
     );
     state.insert(
@@ -14799,8 +14828,7 @@ fn session_stats(session: &crate::session::Session, save_enabled: bool) -> Value
     data.insert(
         "sessionFile".to_string(),
         session
-            .path
-            .as_ref()
+            .rpc_session_path()
             .map_or(Value::Null, |p| Value::String(p.display().to_string())),
     );
     data.insert(
@@ -22197,6 +22225,19 @@ export default function init(pi) {
             let out_rx = Arc::new(Mutex::new(out_rx));
             let server = runtime_handle
                 .spawn(async move { Box::pin(run(agent_session, options, in_rx, out_tx)).await });
+            let handshake = send_recv(
+                &in_tx,
+                &out_rx,
+                r#"{"id":"ready","type":"get_state"}"#,
+                "persistent RPC handshake",
+            )
+            .await;
+            assert_ok(&handshake, "get_state");
+            let advertised = handshake
+                .pointer("/data/sessionFile")
+                .and_then(Value::as_str)
+                .map(std::path::Path::new);
+            assert!(advertised.is_some_and(|path| path.is_absolute() && !path.exists()));
             let data = base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
                 vec![7_u8; 64 * 1024 + 1],
@@ -22239,6 +22280,10 @@ export default function init(pi) {
                 )
                 .await;
                 assert_ok(&response, command);
+                assert_eq!(response["id"], payload["id"]);
+                if *command != "retry" {
+                    assert_eq!(response["data"]["disposition"], "started");
+                }
                 loop {
                     let line = recv_line(&out_rx, "native attachment completion")
                         .await
@@ -22269,6 +22314,7 @@ export default function init(pi) {
                 .path
                 .clone()
                 .expect("durable path");
+            assert_eq!(advertised, Some(path.as_path()));
             let wire = std::fs::read_to_string(&path).expect("session JSONL");
             assert!(wire.contains("$piBlob"));
             assert!(
@@ -22278,6 +22324,7 @@ export default function init(pi) {
             let reopened = Session::open(path.to_string_lossy().as_ref())
                 .await
                 .expect("reopen native RPC session");
+            assert_eq!(handshake["data"]["sessionId"], reopened.header.id);
             let durable: Vec<_> = reopened
                 .to_messages_for_current_path()
                 .into_iter()
@@ -22374,6 +22421,7 @@ export default function init(pi) {
                 )
                 .await;
                 assert_eq!(rejected["success"], false);
+                assert!(rejected["data"].get("disposition").is_none());
                 assert!(rejected["error"].as_str().unwrap().contains("media[0]"));
                 payload["id"] = json!("valid");
                 payload[attachment_field][0]["data"] = json!("YQ==");
@@ -22385,6 +22433,8 @@ export default function init(pi) {
                 )
                 .await;
                 assert_ok(&accepted, command);
+                assert_eq!(accepted["id"], "valid");
+                assert_eq!(accepted["data"]["disposition"], "queued");
                 release
                     .send(AgentCx::for_request().cx(), ())
                     .expect("release provider");

@@ -2961,6 +2961,9 @@ pub struct Session {
     pub entries: Vec<SessionEntry>,
     /// Path to the session file (None for in-memory)
     pub path: Option<PathBuf>,
+    /// RPC advertises the first-save destination before it exists. Keep this
+    /// separate from `path` so first-save validation and directory creation run.
+    planned_path: Option<PathBuf>,
     /// Current leaf entry ID. Direct modification outside of `session.rs`
     /// is forbidden because it can desynchronize the `is_linear` optimization cache.
     pub(crate) leaf_id: Option<String>,
@@ -3020,6 +3023,7 @@ impl Clone for Session {
             header: self.header.clone(),
             entries: self.entries.clone(),
             path: self.path.clone(),
+            planned_path: self.planned_path.clone(),
             leaf_id: self.leaf_id.clone(),
             session_dir: self.session_dir.clone(),
             store_kind: self.store_kind,
@@ -3983,6 +3987,7 @@ impl Session {
             header: SessionHeader::new(),
             entries: Vec::new(),
             path: None,
+            planned_path: None,
             leaf_id: None,
             session_dir: None,
             store_kind: SessionStoreKind::Jsonl,
@@ -4025,6 +4030,7 @@ impl Session {
             header,
             entries: Vec::new(),
             path: None,
+            planned_path: None,
             leaf_id: None,
             session_dir,
             store_kind,
@@ -4046,6 +4052,24 @@ impl Session {
             v2_sidecar_stale: false,
             v2_message_count_offset: 0,
         }
+    }
+
+    /// Pin an absolute identity for a persistent RPC client without writing a
+    /// session on handshake. Cloned save candidates must use the same target.
+    pub(crate) fn prepare_rpc_session_path(&mut self) -> Result<()> {
+        if let Some(path) = &self.path {
+            if path.is_relative() {
+                self.path = Some(std::env::current_dir()?.join(path));
+            }
+        } else if self.planned_path.is_none() {
+            let path = self.new_session_path()?;
+            self.planned_path = Some(std::env::current_dir()?.join(path));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rpc_session_path(&self) -> Option<&Path> {
+        self.path.as_deref().or(self.planned_path.as_deref())
     }
 
     /// Open an existing session.
@@ -4550,6 +4574,7 @@ impl Session {
             header,
             entries,
             path: None,
+            planned_path: None,
             leaf_id: leaf_id.clone(),
             session_dir: None,
             store_kind: SessionStoreKind::Jsonl,
@@ -4625,6 +4650,7 @@ impl Session {
             header,
             entries,
             path: Some(path.to_path_buf()),
+            planned_path: None,
             leaf_id: leaf_id.clone(),
             session_dir: None,
             store_kind: SessionStoreKind::Sqlite,
@@ -5060,6 +5086,46 @@ impl Session {
         false
     }
 
+    /// Compute a new session's persistence path without creating its parent or file.
+    fn new_session_path(&self) -> Result<PathBuf> {
+        let base_dir = self
+            .session_dir
+            .clone()
+            .unwrap_or_else(Config::sessions_dir);
+        let cwd = if self.header.cwd.trim().is_empty() {
+            std::env::current_dir()?
+        } else {
+            let configured_cwd = PathBuf::from(self.header.cwd.trim());
+            if configured_cwd.is_absolute() {
+                configured_cwd
+            } else {
+                std::env::current_dir()?.join(configured_cwd)
+            }
+        };
+        let project_session_dir = base_dir.join(encode_cwd(&cwd));
+        let timestamp = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%S%.3fZ");
+        let short_id = self
+            .header
+            .id
+            .chars()
+            .take(8)
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let short_id = if short_id.trim_matches('_').is_empty() {
+            "session"
+        } else {
+            &short_id
+        };
+        let extension = self.store_kind.extension();
+        Ok(project_session_dir.join(format!("{timestamp}_{short_id}.{extension}")))
+    }
+
     /// Save the session to disk.
     #[allow(clippy::too_many_lines)]
     async fn save_inner(&mut self) -> Result<()> {
@@ -5116,24 +5182,14 @@ impl Session {
             .map_err(|reason| Error::session(format!("Invalid session header: {reason}")))?;
 
         if self.path.is_none() {
-            // Create a new path
-            let base_dir = self
-                .session_dir
-                .clone()
-                .unwrap_or_else(Config::sessions_dir);
-            let cwd = if self.header.cwd.trim().is_empty() {
-                std::env::current_dir()?
-            } else {
-                let configured_cwd = PathBuf::from(self.header.cwd.trim());
-                if configured_cwd.is_absolute() {
-                    configured_cwd
-                } else {
-                    std::env::current_dir()?.join(configured_cwd)
-                }
+            let path = match &self.planned_path {
+                Some(path) => path.clone(),
+                None => self.new_session_path()?,
             };
-            let encoded_cwd = encode_cwd(&cwd);
-            let project_session_dir = base_dir.join(&encoded_cwd);
-
+            let project_session_dir = path
+                .parent()
+                .ok_or_else(|| Error::session("Session path has no parent directory"))?
+                .to_path_buf();
             let directory_to_check = project_session_dir.clone();
             asupersync::runtime::spawn_blocking(move || {
                 ensure_session_directory_creation_access(&directory_to_check)
@@ -5141,31 +5197,8 @@ impl Session {
             })
             .await?;
             asupersync::fs::create_dir_all(&project_session_dir).await?;
-
-            let timestamp = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%S%.3fZ");
-            // Robust against malformed/legacy session ids: keep a short, filename-safe suffix.
-            let short_id = {
-                let prefix: String = self
-                    .header
-                    .id
-                    .chars()
-                    .take(8)
-                    .map(|ch| {
-                        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
-                            ch
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                if prefix.trim_matches('_').is_empty() {
-                    "session".to_string()
-                } else {
-                    prefix
-                }
-            };
-            let filename = format!("{}_{}.{}", timestamp, short_id, store_kind.extension());
-            self.path = Some(project_session_dir.join(filename));
+            self.path = Some(path);
+            self.planned_path = None;
         }
 
         let session_dir_clone = self.session_dir.clone();
@@ -8416,6 +8449,7 @@ fn open_jsonl_blocking_with_entry_limit(
         header,
         entries,
         path: Some(path_buf),
+        planned_path: None,
         leaf_id: leaf_id.clone(),
         session_dir: None,
         store_kind: SessionStoreKind::Jsonl,
@@ -11486,6 +11520,51 @@ mod tests {
             session.autosave_durability_mode(),
             AutosaveDurabilityMode::Throughput
         );
+    }
+
+    #[test]
+    fn rpc_session_path_is_absolute_stable_and_lazy() -> Result<()> {
+        let relative = PathBuf::from("relative-rpc-sessions");
+        let mut session = Session::create_with_dir(Some(relative.clone()));
+        session.prepare_rpc_session_path()?;
+        let path = session
+            .rpc_session_path()
+            .ok_or_else(|| Error::session("missing planned JSONL path"))?
+            .to_path_buf();
+        assert!(path.starts_with(std::env::current_dir()?.join(relative)));
+        assert!(session.path.is_none());
+        session.prepare_rpc_session_path()?;
+        assert_eq!(session.clone().rpc_session_path(), Some(path.as_path()));
+        Ok(())
+    }
+
+    #[cfg(feature = "sqlite-sessions")]
+    #[test]
+    fn rpc_session_path_preserves_sqlite_and_reopens() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut session = Session::create_with_dir_and_store(
+            Some(temp.path().to_path_buf()),
+            SessionStoreKind::Sqlite,
+        );
+        session.prepare_rpc_session_path()?;
+        let path = session
+            .rpc_session_path()
+            .ok_or_else(|| Error::session("missing planned SQLite path"))?
+            .to_path_buf();
+        assert_eq!(path.extension(), Some(std::ffi::OsStr::new("sqlite")));
+        assert!(path.parent().is_some_and(|dir| !dir.exists()));
+        run_async(async {
+            session.save().await?;
+            assert_eq!(session.path.as_ref(), Some(&path));
+            let filename = path
+                .to_str()
+                .ok_or_else(|| Error::session("non-UTF-8 SQLite fixture path"))?;
+            let mut reopened = Session::open(filename).await?;
+            reopened.prepare_rpc_session_path()?;
+            assert_eq!(reopened.rpc_session_path(), Some(path.as_path()));
+            assert_eq!(reopened.header.id, session.header.id);
+            Ok(())
+        })
     }
 
     #[test]

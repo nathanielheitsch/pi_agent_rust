@@ -97,6 +97,9 @@ pub enum PiFtuiMsg {
     /// A clipboard image paste finished off the loop thread (WSL): the
     /// `@file` reference to insert, or `None` when there was no image.
     PastedImage(Option<String>),
+    /// A post-admission native wake failed; the shared control owns the error.
+    /// This subscription message is not terminal input and carries no payload.
+    OutputWakeFailed,
 }
 
 impl From<Event> for PiFtuiMsg {
@@ -110,6 +113,126 @@ impl From<Event> for PiFtuiMsg {
 /// the runtime deduplicates by id across update cycles and must treat the
 /// bridge as the same long-lived source every time.
 const AGENT_EVENTS_SUB_ID: SubId = 0x5049_4147; // "PIAG"
+
+/// Opt-in output wake for the real terminal launcher. Construction is inert:
+/// only `Model::init`, after FTUI's probes, may acquire the global poll handle.
+#[derive(Default)]
+struct OutputWake {
+    state: Mutex<OutputWakeState>,
+    #[cfg(test)]
+    factory: Option<OutputWakeFactory>,
+}
+
+#[cfg(test)]
+type OutputWakeFactory = Box<dyn Fn() -> std::io::Result<OutputPollWake> + Send + Sync>;
+
+#[derive(Default)]
+enum OutputWakeState {
+    #[default]
+    Uninitialized,
+    Ready(OutputPollWake),
+    // Taking the error after shutdown must not re-enable failed wake attempts.
+    Failed(Option<std::io::Error>),
+}
+
+enum OutputPollWake {
+    Native(crossterm::event::PollWakeHandle),
+    #[cfg(test)]
+    Test(Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>),
+}
+
+impl OutputPollWake {
+    fn wake(&self) -> std::io::Result<()> {
+        match self {
+            Self::Native(handle) => handle.wake(),
+            #[cfg(test)]
+            Self::Test(wake) => wake(),
+        }
+    }
+}
+
+impl OutputWake {
+    fn initialize(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*state {
+            OutputWakeState::Ready(_) => return true,
+            OutputWakeState::Failed(_) => return false,
+            OutputWakeState::Uninitialized => {}
+        }
+        #[cfg(test)]
+        let handle = self
+            .factory
+            .as_ref()
+            .map_or_else(Self::native_handle, |factory| factory());
+        #[cfg(not(test))]
+        let handle = Self::native_handle();
+        match handle {
+            Ok(handle) => {
+                *state = OutputWakeState::Ready(handle);
+                true
+            }
+            Err(error) => {
+                *state = OutputWakeState::Failed(Some(std::io::Error::new(
+                    error.kind(),
+                    format!("FTUI output wake initialization: {error}"),
+                )));
+                false
+            }
+        }
+    }
+
+    fn native_handle() -> std::io::Result<OutputPollWake> {
+        crossterm::event::poll_wake_handle().map(OutputPollWake::Native)
+    }
+
+    /// True exactly once on failure: enqueue a fault notification, not the
+    /// already-admitted payload again. No pending-bit suppression of wakes.
+    fn after_enqueue(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = match &*state {
+            OutputWakeState::Ready(handle) => handle.wake(),
+            OutputWakeState::Failed(_) => return false,
+            OutputWakeState::Uninitialized => Err(std::io::Error::other(
+                "subscription started before UI wake initialization",
+            )),
+        };
+        if let Err(error) = result {
+            *state = OutputWakeState::Failed(Some(std::io::Error::new(
+                error.kind(),
+                format!("FTUI output wake: {error}"),
+            )));
+            return true;
+        }
+        false
+    }
+
+    /// Called only after ordinary terminal cleanup and the driver join.
+    fn finish(&self, result: std::io::Result<()>) -> std::io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let OutputWakeState::Failed(error) = &mut *state else {
+            return result;
+        };
+        let failure = error.take();
+        drop(state);
+        match (result, failure) {
+            (Ok(()), Some(error)) => Err(error),
+            (Err(primary), Some(error)) => Err(std::io::Error::new(
+                primary.kind(),
+                format!("{primary}; {error}"),
+            )),
+            (result, None) => result,
+        }
+    }
+}
 
 /// Bridges the existing async agent-event channel (`std::sync::mpsc` carrying
 /// [`PiMsg`]) into the ftui runtime as a `Subscription`.
@@ -125,6 +248,7 @@ const AGENT_EVENTS_SUB_ID: SubId = 0x5049_4147; // "PIAG"
 /// Unused descriptors and duplicate no-op runs cannot certify trace completion.
 pub struct AgentEventSubscription {
     rx: Arc<Mutex<Option<Receiver<PiMsg>>>>,
+    output_wake: Option<Arc<OutputWake>>,
 }
 
 impl AgentEventSubscription {
@@ -133,7 +257,10 @@ impl AgentEventSubscription {
     }
 
     const fn from_shared(rx: Arc<Mutex<Option<Receiver<PiMsg>>>>) -> Self {
-        Self { rx }
+        Self {
+            rx,
+            output_wake: None,
+        }
     }
 
     #[allow(clippy::result_large_err)]
@@ -151,8 +278,28 @@ impl AgentEventSubscription {
         // drain scope drops/last marks. A normal stop/disconnect/send failure
         // returns here; unwind instead fails the trace-only lifetime guard.
         crate::latency_trace::observe_bridge_producer(move || {
-            drain_agent_events(&rx, send, stopped);
+            drain_agent_events(&rx, |message| self.send_and_wake(&send, message), stopped);
         });
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn send_and_wake(
+        &self,
+        send: &impl Fn(PiFtuiMsg) -> std::result::Result<(), std::sync::mpsc::SendError<PiFtuiMsg>>,
+        message: PiFtuiMsg,
+    ) -> std::result::Result<(), std::sync::mpsc::SendError<PiFtuiMsg>> {
+        send(message)?;
+        if let Some(wake) = &self.output_wake
+            && wake.after_enqueue()
+        {
+            // The payload may already have been handled before wake failed.
+            // An idle model need not have a tick scheduled, so a one-shot
+            // subscription message guarantees an update on the normal poll
+            // fallback. Admission remains bounded/stop-aware; a failed fault
+            // send means shutdown/disconnect, never an unsent original payload.
+            let _ = send(PiFtuiMsg::OutputWakeFailed);
+        }
+        Ok(())
     }
 }
 
@@ -1941,6 +2088,8 @@ pub struct PiFtuiModel {
     /// the bridge each cycle, and the one instance the runtime actually starts
     /// takes the receiver out of this slot (see [`AgentEventSubscription`]).
     agent_rx: Arc<Mutex<Option<Receiver<PiMsg>>>>,
+    /// Absent in standalone/headless models; initialized on the UI thread.
+    output_wake: Option<Arc<OutputWake>>,
     /// Whether the program owns the alternate screen (fullscreen launch).
     /// The suspend path mirrors only the features actually enabled.
     alt_screen: bool,
@@ -2253,6 +2402,7 @@ impl PiFtuiModel {
             scroll_from_tail: 0,
             rendered_total_lines: std::cell::Cell::new(0),
             agent_rx: Arc::new(Mutex::new(Some(agent_rx))),
+            output_wake: None,
 
             alt_screen: false,
             mouse: true,
@@ -5673,6 +5823,20 @@ impl PiFtuiModel {
 impl Model for PiFtuiModel {
     type Message = PiFtuiMsg;
 
+    fn init(&mut self) -> Cmd<PiFtuiMsg> {
+        // FTUI calls init after constructor probes and before subscription
+        // startup/live polling. Never acquire the native reader in a producer.
+        if self
+            .output_wake
+            .as_ref()
+            .is_some_and(|wake| !wake.initialize())
+        {
+            Cmd::Quit
+        } else {
+            Cmd::none()
+        }
+    }
+
     fn update(&mut self, msg: PiFtuiMsg) -> Cmd<PiFtuiMsg> {
         let context = match &msg {
             PiFtuiMsg::Agent(agent) => delivery_context(agent, 1),
@@ -5688,9 +5852,12 @@ impl Model for PiFtuiModel {
             PiFtuiMsg::Term(_) | PiFtuiMsg::Edited { .. } | PiFtuiMsg::PastedImage(_) => {
                 LoopPhase::Input
             }
-            PiFtuiMsg::Agent(_) | PiFtuiMsg::Resumed => LoopPhase::AgentEvent,
+            PiFtuiMsg::Agent(_) | PiFtuiMsg::Resumed | PiFtuiMsg::OutputWakeFailed => {
+                LoopPhase::AgentEvent
+            }
         };
         let cmd = match msg {
+            PiFtuiMsg::OutputWakeFailed => Cmd::Quit,
             PiFtuiMsg::Term(event) => self.handle_term(&event),
             PiFtuiMsg::Edited {
                 text,
@@ -5752,9 +5919,10 @@ impl Model for PiFtuiModel {
         // Re-declared every cycle under the stable AGENT_EVENTS_SUB_ID; the
         // runtime dedups by id, so exactly one instance runs and takes the
         // receiver from the shared slot.
-        vec![Box::new(AgentEventSubscription::from_shared(Arc::clone(
-            &self.agent_rx,
-        )))]
+        vec![Box::new(AgentEventSubscription {
+            rx: Arc::clone(&self.agent_rx),
+            output_wake: self.output_wake.clone(),
+        })]
     }
 }
 
@@ -10375,6 +10543,8 @@ pub fn run(
         );
     }
 
+    // Allocate only the shared control here; native acquisition belongs to init.
+    let output_wake = Arc::new(OutputWake::default());
     let mut model = PiFtuiModel::new(agent_rx)
         .with_keybindings(keybindings_result.bindings)
         .with_submit_sender(submit_tx)
@@ -10397,6 +10567,7 @@ pub fn run(
         .with_autocomplete(autocomplete)
         .with_ext_reply_channel(ext_reply_tx)
         .with_terminal_progress(terminal_progress);
+    model.output_wake = Some(Arc::clone(&output_wake));
     if let Some(workspace) = workspace {
         model.autocomplete.provider.set_workspace(workspace);
     }
@@ -10425,7 +10596,7 @@ pub fn run(
     // The UI (and with it the submit sender) is gone; the driver's next poll
     // sees Disconnected and unwinds. Await the teardown result so final save
     // or resource-shutdown failures cannot be reported as a successful exit.
-    let outcome = finish_ftui_run(result, driver.join());
+    let outcome = output_wake.finish(finish_ftui_run(result, driver.join()));
     // App success does not prove its subscription thread joined. Trace export
     // separately requires affirmative completion through the bridge's last mark;
     // it never waits for a detached/late producer or changes ordinary teardown.
@@ -10555,6 +10726,382 @@ const fn key_event_is_input(key: &ftui::KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_output_wake(
+        callback: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Arc<OutputWake> {
+        let callback: Arc<dyn Fn() -> std::io::Result<()> + Send + Sync> = Arc::new(callback);
+        Arc::new(OutputWake {
+            state: Mutex::new(OutputWakeState::Uninitialized),
+            factory: Some(Box::new(move || {
+                Ok(OutputPollWake::Test(Arc::clone(&callback)))
+            })),
+        })
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn output_wake_defaults_leave_standalone_model_and_bridge_inert() {
+        fn assert_handle_traits<T: Clone + Send + Sync>() {}
+        assert_handle_traits::<crossterm::event::PollWakeHandle>();
+        let (_tx, mut model) = new_model();
+        assert!(model.output_wake.is_none());
+        assert!(matches!(model.init(), Cmd::None));
+        let (_tx, rx) = mpsc::channel();
+        let sub = AgentEventSubscription::new(rx);
+        assert!(sub.output_wake.is_none());
+        let (tx, rx) = mpsc::channel();
+        sub.send_and_wake(
+            &|message| tx.send(message),
+            PiFtuiMsg::Agent(PiMsg::AgentStart),
+        )
+        .expect("standalone enqueue");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PiFtuiMsg::Agent(PiMsg::AgentStart))
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn output_wake_factory_runs_only_in_ui_init_before_bridge_delivery() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let init_order = Arc::clone(&order);
+        let ui_thread = std::thread::current().id();
+        let wake = Arc::new(OutputWake {
+            state: Mutex::new(OutputWakeState::Uninitialized),
+            factory: Some(Box::new(move || {
+                assert_eq!(std::thread::current().id(), ui_thread);
+                init_order.lock().unwrap().push("init");
+                let wake_order = Arc::clone(&init_order);
+                Ok(OutputPollWake::Test(Arc::new(move || {
+                    wake_order.lock().unwrap().push("wake");
+                    Ok(())
+                })))
+            })),
+        });
+        let (tx, mut model) = new_model();
+        model.output_wake = Some(Arc::clone(&wake));
+        drop(model.subscriptions());
+        assert!(
+            order.lock().unwrap().is_empty(),
+            "descriptors must not acquire input"
+        );
+        assert!(matches!(model.init(), Cmd::None));
+        assert!(
+            matches!(model.init(), Cmd::None),
+            "acquisition is idempotent"
+        );
+        let sub = AgentEventSubscription {
+            rx: Arc::clone(&model.agent_rx),
+            output_wake: model.output_wake.clone(),
+        };
+        tx.send(PiMsg::AgentStart).unwrap();
+        drop(tx);
+        sub.forward(
+            |_| {
+                order.lock().unwrap().push("enqueue");
+                Ok(())
+            },
+            || false,
+        );
+        assert_eq!(*order.lock().unwrap(), ["init", "enqueue", "wake"]);
+        assert!(wake.finish(Ok(())).is_ok());
+    }
+
+    #[test]
+    fn output_wake_init_failure_quits_and_survives_outer_cleanup_result() {
+        let wake = Arc::new(OutputWake {
+            state: Mutex::new(OutputWakeState::Uninitialized),
+            factory: Some(Box::new(|| {
+                Err(std::io::Error::other("synthetic init failure"))
+            })),
+        });
+        let (_tx, mut model) = new_model();
+        model.output_wake = Some(Arc::clone(&wake));
+        assert!(matches!(model.init(), Cmd::Quit));
+        assert!(matches!(model.init(), Cmd::Quit));
+        assert!(
+            model.agent_rx.lock().unwrap().is_some(),
+            "bridge never started"
+        );
+        let result = wake.finish(finish_ftui_run(Ok(()), Ok(Ok(()))));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("synthetic init failure")
+        );
+        assert!(
+            !wake.after_enqueue(),
+            "taken fault remains terminal, with no retry"
+        );
+    }
+
+    #[test]
+    fn output_wake_fault_preserves_app_and_driver_errors() {
+        for result in [
+            finish_ftui_run(Err(std::io::Error::other("app failure")), Ok(Ok(()))),
+            finish_ftui_run(Ok(()), Ok(Err(std::io::Error::other("driver failure")))),
+        ] {
+            let wake = test_output_wake(|| Err(std::io::Error::other("wake failure")));
+            assert!(wake.initialize());
+            assert!(wake.after_enqueue());
+            let text = wake.finish(result).unwrap_err().to_string();
+            assert!(text.contains("app failure") || text.contains("driver failure"));
+            assert!(text.contains("wake failure"));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn output_wake_failed_or_stopped_admission_never_wakes() {
+        let wake = test_output_wake(|| panic!("failed admission must not wake"));
+        assert!(wake.initialize());
+        let (agent_tx, agent_rx) = mpsc::channel();
+        let sub = AgentEventSubscription {
+            rx: Arc::new(Mutex::new(Some(agent_rx))),
+            output_wake: Some(Arc::clone(&wake)),
+        };
+        let (tx, rx) = mpsc::sync_channel(256);
+        for _ in 0..256 {
+            tx.send(PiFtuiMsg::Agent(PiMsg::AgentStart)).unwrap();
+        }
+        let text = String::from("unsent original allocation");
+        let original = text.as_ptr();
+        // A cancelled full SubscriptionSender returns this same unboxed error.
+        let error = sub
+            .send_and_wake(
+                &|message| {
+                    tx.try_send(message).map_err(|error| match error {
+                        mpsc::TrySendError::Full(message)
+                        | mpsc::TrySendError::Disconnected(message) => mpsc::SendError(message),
+                    })
+                },
+                PiFtuiMsg::Agent(PiMsg::TextDelta(text)),
+            )
+            .unwrap_err();
+        let PiFtuiMsg::Agent(PiMsg::TextDelta(text)) = error.0 else {
+            panic!("original payload must be returned");
+        };
+        assert_eq!(text.as_ptr(), original);
+        drop(rx);
+        assert!(
+            sub.send_and_wake(
+                &|message| tx.send(message),
+                PiFtuiMsg::Agent(PiMsg::AgentStart),
+            )
+            .is_err()
+        );
+        agent_tx.send(PiMsg::AgentStart).unwrap();
+        sub.forward(|_| panic!("stopped bridge must not send"), || true);
+        assert!(wake.finish(Ok(())).is_ok());
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn output_wake_coalescing_preserves_fifo_across_bounded_queue_drains() {
+        let pending = Arc::new(AtomicBool::new(false));
+        let wake_pending = Arc::clone(&pending);
+        let wake = test_output_wake(move || {
+            wake_pending.store(true, Ordering::Release);
+            Ok(())
+        });
+        assert!(wake.initialize());
+        let (agent_tx, agent_rx) = mpsc::channel();
+        for index in 0..320 {
+            agent_tx.send(PiMsg::TextDelta(index.to_string())).unwrap();
+        }
+        drop(agent_tx);
+        let sub = AgentEventSubscription {
+            rx: Arc::new(Mutex::new(Some(agent_rx))),
+            output_wake: Some(wake),
+        };
+        let (tx, rx) = mpsc::sync_channel(256);
+        let delivered = std::cell::RefCell::new(Vec::new());
+        let drains = Cell::new(0);
+        sub.forward(
+            |message| match tx.try_send(message) {
+                Ok(()) => Ok(()),
+                Err(mpsc::TrySendError::Full(message)) => {
+                    // Deterministic runtime-boundary fake: relieve backpressure
+                    // with one 64-message batch, retaining the unsent payload.
+                    assert!(pending.swap(false, Ordering::AcqRel));
+                    let batch: Vec<_> = rx.try_iter().take(64).collect();
+                    assert_eq!(batch.len(), 64);
+                    delivered.borrow_mut().extend(batch);
+                    drains.set(drains.get() + 1);
+                    tx.send(message)
+                }
+                Err(mpsc::TrySendError::Disconnected(message)) => Err(mpsc::SendError(message)),
+            },
+            || false,
+        );
+        assert_eq!(drains.get(), 1, "320 messages exceed the existing capacity");
+        assert!(
+            pending.swap(false, Ordering::AcqRel),
+            "wake persists before wait"
+        );
+        for _ in 0..4 {
+            let batch: Vec<_> = rx.try_iter().take(64).collect();
+            assert_eq!(batch.len(), 64);
+            delivered.borrow_mut().extend(batch);
+        }
+        assert!(rx.try_recv().is_err());
+        let actual: Vec<_> = delivered
+            .into_inner()
+            .into_iter()
+            .map(|message| {
+                let PiFtuiMsg::Agent(PiMsg::TextDelta(text)) = message else {
+                    panic!("only original payloads");
+                };
+                text
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            (0..320).map(|index| index.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn output_wake_failure_notifies_once_without_retrying_admitted_payload() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_attempts = Arc::clone(&attempts);
+        let wake = test_output_wake(move || {
+            wake_attempts.fetch_add(1, Ordering::Relaxed);
+            Err(std::io::Error::other("synthetic wake failure"))
+        });
+        let (_agent_tx, mut model) = new_model();
+        model.output_wake = Some(Arc::clone(&wake));
+        assert!(matches!(model.init(), Cmd::None));
+        let sub = AgentEventSubscription {
+            rx: Arc::clone(&model.agent_rx),
+            output_wake: Some(Arc::clone(&wake)),
+        };
+        let text = String::from("original allocation");
+        let original = text.as_ptr();
+        let (tx, rx) = mpsc::channel();
+        sub.send_and_wake(
+            &|message| tx.send(message),
+            PiFtuiMsg::Agent(PiMsg::TextDelta(text)),
+        )
+        .expect("wake error cannot become an unsent payload error");
+        sub.send_and_wake(
+            &|message| tx.send(message),
+            PiFtuiMsg::Agent(PiMsg::AgentStart),
+        )
+        .expect("failed wake does not change channel admission");
+        let PiFtuiMsg::Agent(PiMsg::TextDelta(text)) = rx.try_recv().unwrap() else {
+            panic!("original payload precedes fault");
+        };
+        assert_eq!(text.as_ptr(), original);
+        let fault = rx.try_recv().unwrap();
+        assert!(matches!(fault, PiFtuiMsg::OutputWakeFailed));
+        assert!(matches!(model.update(fault), Cmd::Quit));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PiFtuiMsg::Agent(PiMsg::AgentStart))
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "no repeated fault or duplicate payload"
+        );
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert!(
+            wake.finish(Ok(()))
+                .unwrap_err()
+                .to_string()
+                .contains("synthetic wake failure")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn output_wake_fault_message_covers_already_handled_payload_and_failed_notification() {
+        let wake = test_output_wake(|| Err(std::io::Error::other("late wake failure")));
+        let (_tx, mut model) = new_model();
+        model.output_wake = Some(Arc::clone(&wake));
+        assert!(matches!(model.init(), Cmd::None));
+        let sub = AgentEventSubscription {
+            rx: Arc::clone(&model.agent_rx),
+            output_wake: Some(Arc::clone(&wake)),
+        };
+        let model = std::cell::RefCell::new(model);
+        let quit = Cell::new(false);
+        sub.send_and_wake(
+            &|message| {
+                quit.set(matches!(model.borrow_mut().update(message), Cmd::Quit));
+                Ok(())
+            },
+            PiFtuiMsg::Agent(PiMsg::TextDelta("already handled".into())),
+        )
+        .unwrap();
+        assert!(
+            quit.get(),
+            "one-shot notification supplies an idle model update"
+        );
+
+        let wake = test_output_wake(|| Err(std::io::Error::other("wake then disconnect")));
+        assert!(wake.initialize());
+        let sub = AgentEventSubscription {
+            rx: Arc::clone(&sub.rx),
+            output_wake: Some(Arc::clone(&wake)),
+        };
+        let sends = Cell::new(0);
+        assert!(
+            sub.send_and_wake(
+                &|message| {
+                    sends.set(sends.get() + 1);
+                    if matches!(message, PiFtuiMsg::OutputWakeFailed) {
+                        Err(mpsc::SendError(message))
+                    } else {
+                        Ok(())
+                    }
+                },
+                PiFtuiMsg::Agent(PiMsg::AgentStart),
+            )
+            .is_ok(),
+            "notification failure cannot un-admit the original payload"
+        );
+        assert_eq!(sends.get(), 2);
+        assert!(wake.finish(Ok(())).is_err());
+    }
+
+    #[test]
+    fn output_wake_editor_roundtrip_keeps_synchronous_terminal_ownership() {
+        let thread = std::thread::current().id();
+        let wake = test_output_wake(move || {
+            assert_eq!(std::thread::current().id(), thread);
+            Ok(())
+        });
+        let editor_wake = Arc::clone(&wake);
+        let (_tx, mut model) = new_model();
+        model.output_wake = Some(wake);
+        let model = model.with_suspend_task(move || {
+            assert_eq!(std::thread::current().id(), thread);
+            assert!(!editor_wake.after_enqueue());
+            PiFtuiMsg::Edited {
+                text: Ok("edited draft".into()),
+                width: 100,
+                height: 30,
+            }
+        });
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.inject_event(key(KeyCode::Char('g'), Modifiers::CTRL));
+        assert_eq!(sim.model().input.text(), "edited draft");
+        assert!(!sim.model().suspending);
+        assert!(
+            !sim.command_log()
+                .iter()
+                .any(|record| matches!(record, CmdRecord::Task))
+        );
+        sim.send(PiFtuiMsg::Resumed);
+        assert!(!sim.model().suspending);
+    }
 
     #[test]
     #[expect(
