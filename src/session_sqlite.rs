@@ -103,6 +103,12 @@ impl SqliteConnection {
     pub(crate) fn close(self) -> std::result::Result<(), SqliteError> {
         futures::executor::block_on(self.conn.close())
     }
+
+    /// Leave committed frames in the WAL. Writers must sync at commit rather
+    /// than rely on a checkpoint at close for durability.
+    pub(crate) fn close_without_checkpoint(self) -> std::result::Result<(), SqliteError> {
+        futures::executor::block_on(self.conn.close_without_checkpoint())
+    }
 }
 
 const INIT_SQL: &str = r"
@@ -754,9 +760,7 @@ mod tests {
             ))?;
             assert_eq!(updated, 1, "WAL transaction must update one session header");
             map_sqlite_result(conn.execute_raw("COMMIT"))?;
-            map_sqlite_result(futures::executor::block_on(
-                conn.conn.close_without_checkpoint(),
-            ))?;
+            map_sqlite_result(conn.close_without_checkpoint())?;
             Ok(())
         })
     }

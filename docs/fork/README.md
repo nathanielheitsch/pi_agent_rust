@@ -1,4 +1,4 @@
-# Fork scope of record (2026-11-28; updated 2026-12-21) - supersedes historical notes below
+# Fork scope of record (2026-11-28; updated 2026-12-22) - supersedes historical notes below
 >
 > The owner's direction is the specification, not the inherited feature set: a compiled Rust
 > Pi that is measurably faster and lighter than the owner's TypeScript setup on daily
@@ -18,9 +18,46 @@
 >    tests together - never to weaken a safety mechanism or add shipped machinery to keep
 >    an inherited design alive.
 
-## Current development checkpoint — 2026-12-21
+## Current development checkpoint — 2026-12-22
 
 [Try the preview](#try-the-development-binary-without-changing-your-usual-pi).
+The local `target/release/pi` is 43,706,752 bytes, SHA-256
+`5a5910a24e2c531611a8e6876b73e6edfdb58e6c4055f1274bfdba4268a2086a`.
+Built from `751e4cc9f` plus the two-file index patch in this change. The full
+local gate passed all seven lanes (45,408 Rust tests passed, zero failed,
+33 ignored). This is a development binary, not a distribution build.
+
+**Saved direct RPC.** Rust started faster and used less CPU and memory in
+all ten pairs. TypeScript Pi 1.8.0 still finished both turns sooner in all ten.
+Medians on one arm64 Mac, using the [offline replay](headless-rpc-benchmark.md)
+with fresh temporary caches, alternating order and the usual 11 TS extensions:
+
+| Metric | Rust | TypeScript |
+| --- | ---: | ---: |
+| Launch to RPC ready | 40.7 ms | 1,588.6 ms |
+| Edit prompt to observed idle | 88.6 ms | 52.4 ms |
+| Restart to restored history | 35.3 ms | 289.7 ms |
+| Resumed prompt to observed idle | 53.7 ms | 26.0 ms |
+| CPU through both exits | 223.0 ms | 2,936.1 ms |
+| Sampled peak RSS | 59.7 MiB | 440.8 MiB |
+
+A separate ten-pair run before the patch measured Rust at 103.0 ms for edits
+and 71.8 ms on resume. These are sequential series, not randomized comparisons
+between Rust builds. Idle detection includes client polling. No interactive or
+real-provider results are inferred from RPC.
+
+Index upserts now sync each commit to the write-ahead log (WAL) rather than
+checkpointing the database at every close. Other index operations and automatic
+checkpoints still do that work. Session file syncs are unchanged. In three
+separate diagnostic runs per build, median edit-end index time fell from 15.6
+to 6.2 ms. An independent SQLite reader checked all 15 candidate index copies
+with their WALs against the saved sessions. This was not a power-loss test.
+
+Private report and raw data: `/Users/nathanielheitsch/orca/archives/pi_agent_rust/`
+under `persistence-candidate-6y44xw8H/RESULTS.md` and `persistence-rpc-I4go8LQ0/`.
+
+## Previous interactive and RPC checkpoint — 2026-12-21
+
 The default-feature local `target/release/pi` from `2eae90df9` is 43,690,128 bytes,
 SHA-256 `79f1fbc3f84e0bcef5c390377e9f22caae69ba72994b95c8235a8ee3c08eb868`.
 This is not a distribution build. The full local gate passed all seven lanes

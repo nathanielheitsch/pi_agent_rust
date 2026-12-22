@@ -8,20 +8,19 @@
 > The port-all-15 material below is historical reconnaissance, not a work order.
 > Every completion claim requires its named source and evidence; a build is not a speedup.
 
-## Current checkpoint and next steps — 2026-12-21
+## Current checkpoint and next steps — 2026-12-22
 
-The [preview results](README.md#current-development-checkpoint--2026-12-21)
-record both paired comparisons and the seven-lane local gate at `2eae90df9`
-with the headless driver correction. The earlier quality hold below does not
-describe this run. Rust used less CPU and memory and reached an editable prompt
-sooner. Interactive turn ranges overlapped; direct RPC turns consistently
-finished later in Rust. Keep these protocols separate.
+The [latest preview](README.md#current-development-checkpoint--2026-12-22)
+passed the full gate and saved RPC qualification. Syncing snapshot commits to
+the index WAL reduced repeated index costs. Rust still trails TypeScript on
+both prompt-to-idle clocks despite lower startup, CPU and sampled RSS. The
+interactive results below are for an older binary.
 
-1. Check practical preview reports against that binary and retain the paired
-   workflow as a regression check. Do not extrapolate to real providers.
-2. Trace RPC input and final persistence separately from provider work and
-   idle polling before choosing a fix. Preserve session durability, branch
-   history and index consistency. Requalify and remeasure changed builds.
+1. Recheck interactive edit/resume on this preview. Include session picker
+   latency after sustained writes: deferring checkpoints can shift work there.
+2. Investigate the first index open (about 23 ms including pragmas in three
+   traced launches) and distinguish resumed client polling from server work.
+   Keep session syncs, index consistency and turn admission intact.
 3. Evaluate bounded fold archive reuse (`bd-wiw80`) on a fold-heavy fixture.
    The short edit workflow does not exercise it. Keep `bd-wbg2d` open.
 

@@ -51,6 +51,12 @@ pub struct SessionIndex {
     lock_path: PathBuf,
 }
 
+#[derive(Clone, Copy)]
+enum IndexWriteback {
+    CheckpointOnClose,
+    SyncSnapshotCommit,
+}
+
 impl SessionIndex {
     pub fn new() -> Self {
         let root = Config::sessions_dir();
@@ -149,9 +155,7 @@ impl SessionIndex {
 
     fn upsert_meta(&self, meta: SessionMeta, generation: Option<u64>) -> Result<()> {
         let _upsert = PersistenceTimer::start("session_index_upsert");
-        self.with_lock(|conn| {
-            init_schema(conn)?;
-
+        self.with_locked_connection(IndexWriteback::SyncSnapshotCommit, |conn| {
             conn.execute_raw("BEGIN IMMEDIATE")
                 .map_err(|e| Error::session(format!("BEGIN failed: {e}")))?;
 
@@ -568,6 +572,14 @@ impl SessionIndex {
         &self,
         f: impl FnOnce(&SqliteConnection) -> Result<T> + Send,
     ) -> Result<T> {
+        self.with_locked_connection(IndexWriteback::CheckpointOnClose, f)
+    }
+
+    fn with_locked_connection<T: Send>(
+        &self,
+        writeback: IndexWriteback,
+        f: impl FnOnce(&SqliteConnection) -> Result<T> + Send,
+    ) -> Result<T> {
         if let Some(parent) = self.db_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -597,11 +609,23 @@ impl SessionIndex {
             drop(open);
 
             let apply = PersistenceTimer::start("session_index_apply");
+            if matches!(writeback, IndexWriteback::SyncSnapshotCommit) {
+                // Finish any schema migration before the snapshot transaction.
+                // FULL syncs its commit to the WAL, including prior schema frames.
+                // NORMAL would defer the sync and is not sufficient without the
+                // close checkpoint. Keep the automatic checkpoint threshold too.
+                init_schema(&conn)?;
+                conn.execute_raw("PRAGMA synchronous = FULL")
+                    .map_err(|e| Error::session(format!("PRAGMA synchronous: {e}")))?;
+            }
             let result = f(&conn)?;
             drop(apply);
             let _close = PersistenceTimer::start("session_index_close");
-            conn.close()
-                .map_err(|e| Error::session(format!("SQLite close: {e}")))?;
+            match writeback {
+                IndexWriteback::CheckpointOnClose => conn.close(),
+                IndexWriteback::SyncSnapshotCommit => conn.close_without_checkpoint(),
+            }
+            .map_err(|e| Error::session(format!("SQLite close: {e}")))?;
             Ok(result)
         })
     }
@@ -2266,6 +2290,47 @@ mod tests {
             listed[0].last_modified_ms,
             i64::try_from(wal_millis).expect("wal mtime fits in i64")
         );
+    }
+
+    #[test]
+    fn snapshot_upserts_survive_reopen_before_and_after_checkpoint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let path = root.join("session.jsonl");
+        let header = make_header("wal-id", "wal-cwd");
+        write_session_jsonl(&path, &header, &[]);
+        let index = SessionIndex::for_sessions_root(root);
+        index.reindex_all()?;
+        let checkpoint = fs::read(&index.db_path)?;
+
+        let entries = [
+            make_user_entry(None, "first", "hi"),
+            make_user_entry(Some("first".to_string()), "second", "again"),
+        ];
+        for (snapshot, count) in [(&entries[..1], 1), (&entries[..], 2)] {
+            let generation = begin_session_index_namespace_change(root)?;
+            write_session_jsonl(&path, &header, snapshot);
+            index.index_session_snapshot_at_generation(
+                &path, &header, snapshot, count, None, generation,
+            )?;
+        }
+        // Neither save should have copied the new row back to the base file.
+        assert!(fs::read(&index.db_path)? == checkpoint);
+        assert!(root.join("session-index.sqlite-wal").is_file());
+        for _ in 0..2 {
+            // The first read must recover the WAL and checkpoints on close.
+            let reopened = SessionIndex::for_sessions_root(root);
+            let rows = reopened.list_sessions(Some("wal-cwd"))?;
+            assert!(matches!(
+                rows.as_slice(),
+                [SessionMeta {
+                    message_count: 2,
+                    ..
+                }]
+            ));
+            assert!(!reopened.should_reindex(Duration::from_secs(3600)));
+        }
+        Ok(())
     }
 
     #[test]
