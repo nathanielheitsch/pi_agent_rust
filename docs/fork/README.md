@@ -21,11 +21,35 @@
 ## Current development checkpoint — 2026-12-23
 
 [Try the preview](#try-the-development-binary-without-changing-your-usual-pi).
-The local `target/release/pi` is 43,706,768 bytes, SHA-256
-`3370f74f5ade01c71f8694d312ae29be55c9be2b37f4c6b2e30e15b0ec41dbdb`.
-Built from `28c5d77af` plus the picker and index timing changes here. The
-full local gate passed all seven lanes (45,413 Rust tests passed, zero failed,
-33 ignored). This is a development binary, not a distribution build.
+The local `target/release/pi` from `fd6bc5e15` is 43,723,360 bytes, SHA-256
+`c371c1b463016ce4cdc8477b5fb1d9b6908ea4cfe7f61fe029c06bd3964bfbb7`.
+The full local gate passed all seven lanes (45,423 Rust tests passed, zero
+failed, 34 ignored). This is a development binary, not a distribution build.
+
+**Orca Codex sign-in (macOS, opt-in).** To use the managed host account
+without Pi `/login`, run this from the checkout with your normal `HOME`.
+The temporary-home preview below intentionally cannot see those credentials.
+
+```sh
+PI_ORCA_CODEX=1 PI_CODING_AGENT_DIR="$HOME/.pi-rust-preview" \
+  ./target/release/pi --no-migrations --provider openai-codex --model gpt-5.5
+```
+
+Pi checks the selected host account on each native request. It does not
+manage refresh or implement Orca's per-chat limit switching. See
+[setup and limitations](../providers.md#use-the-orca-hosts-codex-account-macos-cli-opt-in).
+The CLI metadata shape and synthetic credential flow were checked, not a
+live authenticated turn.
+
+**FTUI status.** On ordinary paths, status updates now sum assistant usage
+and find the last prompt size without rebuilding either transcript. Rewinds,
+compactions and folds still use model replay for the last prompt. In eight
+alternating-order samples on 4,000 synthetic entries, median computation time
+fell from 1.216 ms to 0.036 ms. This is a Rust test-profile microbenchmark
+(`status_usage_fold_long_history_comparison`), not a rendered frame, full
+turn or TypeScript comparison.
+
+### Previous picker and save measurements — `796cdd353`
 
 **Session picker.** FTUI `/resume` and `/r` honor `--session-dir`. Without
 that override they now follow the active session's storage directory,

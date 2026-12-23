@@ -18,12 +18,12 @@ schema setup took 1.08 ms and the row write 0.67 ms. A fresh driver open
 still took 27.87 ms. The last Rust/TypeScript comparison was on `f3ec910ea`,
 not this build. No save speedup is claimed.
 
-1. Look for work that can be removed before changing persistence. In FTUI,
-   `send_status_snapshot` builds a display conversation only to discard
-   its text, then projects model history to find the last prompt size.
-   Measure on long histories and preserve usage totals, branches, rewinds,
-   compaction and fold visibility. Keep full sync, generation ordering,
-   immediate index visibility and strict multi-process checks.
+1. FTUI status now avoids building a discarded transcript. A synthetic test
+   measured the calculation only. With owner authorization, check the
+   opt-in Orca Codex path on a real turn, including a host selection change
+   between requests. Do not assume a per-chat quota switch changes the host.
+   Keep full sync, generation ordering, immediate index visibility and
+   strict multi-process checks.
 2. Recheck interactive edit/resume and picker latency after sustained writes
    when authorized. Include attached workspaces, `/new` and deletion. The
    simulator and filtered index queries do not measure the rendered picker.
