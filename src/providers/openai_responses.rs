@@ -41,6 +41,8 @@ pub struct OpenAIResponsesProvider {
     provider: String,
     api: String,
     codex_mode: bool,
+    // Only the native CLI factory can attach this. Never hold an account or token.
+    orca_codex: Option<fn() -> futures::future::BoxFuture<'static, Result<String>>>,
     compat: Option<CompatConfig>,
     auth_header: bool,
     /// Whether the catalog entry declares this a reasoning model. When true,
@@ -62,6 +64,7 @@ impl OpenAIResponsesProvider {
             provider: "openai".to_string(),
             api: "openai-responses".to_string(),
             codex_mode: false,
+            orca_codex: None,
             compat: None,
             auth_header: true,
             reasoning: false,
@@ -94,6 +97,57 @@ impl OpenAIResponsesProvider {
     pub const fn with_codex_mode(mut self, enabled: bool) -> Self {
         self.codex_mode = enabled;
         self
+    }
+
+    #[must_use]
+    pub(super) fn with_orca_codex(mut self) -> Self {
+        self.orca_codex = Some(crate::orca_codex::resolve);
+        self
+    }
+
+    /// Return the header override and the default bearer, respectively. Both
+    /// streaming and native compaction must use the same account policy.
+    async fn request_auth(
+        &self,
+        options: &StreamOptions,
+    ) -> Result<(Option<String>, Option<String>)> {
+        if let Some(resolve) = self.orca_codex {
+            // Check the final destination and transport *before* borrowing.
+            // Custom headers could replace either half of the token/account pair.
+            if !self.codex_mode
+                || !self.auth_header
+                || self.base_url != CODEX_RESPONSES_API_URL
+                || !self.client.is_direct()
+                || !options.headers.is_empty()
+                || self
+                    .compat
+                    .as_ref()
+                    .and_then(|compat| compat.custom_headers.as_ref())
+                    .is_some_and(|headers| !headers.is_empty())
+            {
+                return Err(Error::auth(
+                    "Orca requires the direct Codex endpoint with no custom headers or recording",
+                ));
+            }
+            let token = resolve().await?;
+            return Ok((None, Some(token)));
+        }
+
+        let header = authorization_override(options, self.compat.as_ref());
+        if header.is_some() || !self.auth_header {
+            return Ok((header, None));
+        }
+        let key = options
+            .api_key
+            .clone()
+            .or_else(|| std::env::var("OPENAI_API_KEY").ok());
+        if key.is_none() && !crate::provider_metadata::provider_is_keyless_local(self.name()) {
+            return Err(Error::provider(
+                self.name(),
+                "Missing API key for provider. Configure credentials with /login <provider> or set the provider's API key env var.",
+            ));
+        }
+        Ok((None, key))
     }
 
     /// Create with a custom base URL.
@@ -306,26 +360,7 @@ impl OpenAIResponsesProvider {
             ));
         };
 
-        // Auth resolution: identical policy to `stream()` above.
-        let authorization_header_value = authorization_override(options, self.compat.as_ref());
-        let auth_value = if authorization_header_value.is_some() || !self.auth_header {
-            None
-        } else {
-            let resolved = options
-                .api_key
-                .clone()
-                .or_else(|| std::env::var("OPENAI_API_KEY").ok());
-            match resolved {
-                Some(key) => Some(key),
-                None if crate::provider_metadata::provider_is_keyless_local(self.name()) => None,
-                None => {
-                    return Err(Error::provider(
-                        self.name(),
-                        "Missing API key for provider. Configure credentials with /login <provider> or set the provider's API key env var.",
-                    ));
-                }
-            }
-        };
+        let (authorization_header_value, auth_value) = self.request_auth(options).await?;
 
         let mut request = self.client.post(&url).header("Accept", "application/json");
         if let Some(ref auth) = auth_value {
@@ -375,6 +410,12 @@ impl OpenAIResponsesProvider {
         let request = request.json(request_body)?;
         let response = Box::pin(request.send()).await?;
         let status = response.status();
+        if self.orca_codex.is_some() && !(200..300).contains(&status) {
+            return Err(Error::provider(
+                self.name(),
+                format!("OpenAI compact endpoint error (HTTP {status})"),
+            ));
+        }
         let body = response
             .text()
             .await
@@ -421,29 +462,7 @@ impl Provider for OpenAIResponsesProvider {
         context: &Context<'_>,
         options: &StreamOptions,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
-        let authorization_header_value = authorization_override(options, self.compat.as_ref());
-
-        let auth_value = if authorization_header_value.is_some() || !self.auth_header {
-            None
-        } else {
-            let resolved = options
-                .api_key
-                .clone()
-                .or_else(|| std::env::var("OPENAI_API_KEY").ok());
-            match resolved {
-                Some(key) => Some(key),
-                // Local / self-hosted providers (ollama, llamacpp, mistralrs, …)
-                // require NO API key; proceed without an Authorization header
-                // rather than failing. (#104)
-                None if crate::provider_metadata::provider_is_keyless_local(self.name()) => None,
-                None => {
-                    return Err(Error::provider(
-                        self.name(),
-                        "Missing API key for provider. Configure credentials with /login <provider> or set the provider's API key env var.",
-                    ));
-                }
-            }
-        };
+        let (authorization_header_value, auth_value) = self.request_auth(options).await?;
 
         let request_body = self.build_request(context, options);
 
@@ -546,6 +565,12 @@ impl Provider for OpenAIResponsesProvider {
         let response = Box::pin(request.send()).await?;
         let status = response.status();
         if !(200..300).contains(&status) {
+            if self.orca_codex.is_some() {
+                return Err(Error::provider(
+                    self.name(),
+                    format!("OpenAI API error (HTTP {status})"),
+                ));
+            }
             let body = response
                 .text()
                 .await
@@ -1919,7 +1944,7 @@ where
     }
 }
 
-fn extract_chatgpt_account_id(token: &str) -> Option<String> {
+pub(crate) fn extract_chatgpt_account_id(token: &str) -> Option<String> {
     let mut parts = token.split('.');
     let _header = parts.next()?;
     let payload = parts.next()?;
@@ -5680,6 +5705,68 @@ mod tests {
             .expect("payload json"),
         );
         format!("{header}.{payload}.sig")
+    }
+
+    #[test]
+    fn orca_resolves_once_per_request_without_using_or_replacing_stored_options() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let mut provider = OpenAIResponsesProvider::new("fixture")
+            .with_provider_name("openai-codex")
+            .with_codex_mode(true)
+            .with_base_url(CODEX_RESPONSES_API_URL);
+        provider.orca_codex = Some(|| {
+            Box::pin(async {
+                match CALLS.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(build_test_jwt("account-a")),
+                    1 => Ok(build_test_jwt("account-b")),
+                    _ => Err(Error::auth("unavailable")),
+                }
+            })
+        });
+        let options = StreamOptions {
+            api_key: Some(build_test_jwt("stale")),
+            ..Default::default()
+        };
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for expected in ["account-a", "account-b"] {
+                let (override_header, key) = provider.request_auth(&options).await.expect("auth");
+                assert!(override_header.is_none());
+                assert_eq!(
+                    key.as_deref()
+                        .and_then(extract_chatgpt_account_id)
+                        .as_deref(),
+                    Some(expected)
+                );
+            }
+            assert!(provider.request_auth(&options).await.is_err());
+        });
+        assert_eq!(CALLS.load(Ordering::SeqCst), 3);
+        assert_eq!(options.api_key, Some(build_test_jwt("stale")));
+    }
+
+    #[test]
+    fn orca_rejects_custom_destinations_and_headers_before_borrowing() {
+        let mut provider = OpenAIResponsesProvider::new("fixture")
+            .with_provider_name("openai-codex")
+            .with_codex_mode(true)
+            .with_base_url("https://example.invalid/responses");
+        provider.orca_codex = Some(|| panic!("must reject before resolving credentials"));
+        let mut options = StreamOptions::default();
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            assert!(provider.request_auth(&options).await.is_err());
+            provider.base_url = CODEX_RESPONSES_API_URL.to_string();
+            for name in ["Host", "Authorization", "chatgpt-account-id"] {
+                options.headers = HashMap::from([(name.to_string(), "override".to_string())]);
+                assert!(provider.request_auth(&options).await.is_err());
+            }
+            options.headers.clear();
+            provider.auth_header = false;
+            assert!(provider.request_auth(&options).await.is_err());
+        });
     }
 
     #[test]

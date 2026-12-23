@@ -366,6 +366,10 @@ impl Client {
         self.vcr.as_ref()
     }
 
+    pub(crate) const fn is_direct(&self) -> bool {
+        self.transport.is_none() && self.vcr.is_none()
+    }
+
     #[must_use]
     pub(crate) fn with_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
         self.transport = Some(transport);

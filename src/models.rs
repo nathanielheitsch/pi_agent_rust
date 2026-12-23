@@ -1580,7 +1580,9 @@ pub fn model_requires_configured_credential(entry: &ModelEntry) -> bool {
     // These native adapters resolve structured credentials at request time. Requiring a generic
     // `api_key` here would either reject valid AWS/SAP credential chains before the provider can
     // consume them or tempt callers to flatten one component into a bogus bearer token.
-    if matches!(canonical_provider, "amazon-bedrock" | "sap-ai-core") {
+    if matches!(canonical_provider, "amazon-bedrock" | "sap-ai-core")
+        || crate::auth::uses_orca_codex(canonical_provider)
+    {
         return false;
     }
 

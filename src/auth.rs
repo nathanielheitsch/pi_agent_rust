@@ -368,6 +368,23 @@ pub enum AuthStorageLoadFailure {
     Other(Error),
 }
 
+// Capture the CLI decision once, before loading models or starting the FTUI
+// driver. Neither an SDK embedder nor a workspace can activate this by
+// changing the environment later. No account or token is cached here.
+static ORCA_CODEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn configure_cli_codex_auth(cli_key: Option<&str>) {
+    ORCA_CODEX.get_or_init(|| {
+        crate::orca_codex::requested(std::env::var("PI_ORCA_CODEX").ok().as_deref(), cli_key)
+    });
+}
+
+pub(crate) fn uses_orca_codex(provider: &str) -> bool {
+    ORCA_CODEX.get() == Some(&true)
+        && canonical_provider_id(provider).unwrap_or(provider) == "openai-codex"
+}
+
 // === Credential rotation (bd-cv653.3.2) ===
 //
 // Plural list env vars (`<FIRST_AUTH_ENV_KEY>S`, e.g. `OPENAI_API_KEYS`)
@@ -758,6 +775,17 @@ fn auth_parent_identity_matches(path: &Path, expected: &File) -> std::io::Result
         && expected_metadata.ino() == current_metadata.ino())
 }
 
+/// Read a credential file belonging to another application. Use the same
+/// bounded, descriptor-relative read as Pi auth, but never create a lock,
+/// repair a file, or propagate a path-bearing diagnostic.
+#[cfg(unix)]
+pub(crate) fn read_managed_auth(path: &Path) -> Option<serde_json::Value> {
+    let (parent, name) = auth_target_parts(path).ok()?;
+    let directory = open_auth_directory_nofollow(parent, false).ok()?;
+    let raw = read_auth_file_bounded_at(&directory, name, path).ok()??;
+    serde_json::from_str(&raw).ok()
+}
+
 #[cfg(unix)]
 fn read_auth_file_bounded_at(
     directory: &File,
@@ -767,7 +795,10 @@ fn read_auth_file_bounded_at(
     let descriptor = match rustix::fs::openat(
         directory,
         target_name,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     ) {
         Ok(descriptor) => descriptor,
@@ -1789,6 +1820,10 @@ impl AuthStorage {
         }
 
         let canonical_provider = canonical_provider_id(provider).unwrap_or(provider);
+        if uses_orca_codex(canonical_provider) {
+            // The native adapter borrows credentials only at request time.
+            return None;
+        }
 
         // Prefer explicit stored OAuth/Bearer credentials over ambient env vars.
         // This prevents stale shell env keys from silently overriding successful `/login` flows.
@@ -1796,21 +1831,18 @@ impl AuthStorage {
         // an ambient AWS bearer/key/profile and a stored fallback have one consistent precedence.
         if !canonical_provider.eq_ignore_ascii_case("amazon-bedrock")
             && let Some(credential) = self.credential_for_provider(provider)
-            && let Some(key) = match credential {
-                AuthCredential::OAuth { .. }
-                    if canonical_provider_id(provider)
-                        .unwrap_or(provider)
-                        .eq("anthropic") =>
-                {
-                    api_key_from_credential(credential, self.command_working_directory.as_deref())
-                        .map(|token| mark_anthropic_oauth_bearer_token(&token))
-                }
-                AuthCredential::OAuth { .. } | AuthCredential::BearerToken { .. } => {
-                    api_key_from_credential(credential, self.command_working_directory.as_deref())
-                }
-                _ => None,
-            }
+            && matches!(
+                credential,
+                AuthCredential::OAuth { .. } | AuthCredential::BearerToken { .. }
+            )
+            && let Some(key) =
+                api_key_from_credential(credential, self.command_working_directory.as_deref())
         {
+            if canonical_provider == "anthropic"
+                && matches!(credential, AuthCredential::OAuth { .. })
+            {
+                return Some(mark_anthropic_oauth_bearer_token(&key));
+            }
             return Some(key);
         }
 
@@ -1917,6 +1949,10 @@ impl AuthStorage {
         let mut refreshes: Vec<OAuthRefreshRequest> = Vec::new();
 
         for (provider, cred) in &self.entries {
+            // Only Orca/Codex owns refresh while using the managed account.
+            if uses_orca_codex(provider) {
+                continue;
+            }
             if let AuthCredential::OAuth {
                 access_token,
                 refresh_token,
@@ -2137,6 +2173,9 @@ impl AuthStorage {
         let mut pruned = Vec::new();
 
         self.entries.retain(|provider, cred| {
+            if uses_orca_codex(provider) {
+                return true;
+            }
             if let AuthCredential::OAuth {
                 expires,
                 token_url,
@@ -2663,7 +2702,7 @@ fn read_external_codex_openai_api_key() -> Option<String> {
     codex_openai_api_key_from_value(&value)
 }
 
-fn codex_access_token_from_value(value: &serde_json::Value) -> Option<String> {
+pub(crate) fn codex_access_token_from_value(value: &serde_json::Value) -> Option<String> {
     let candidates = [
         // Canonical codex CLI shape.
         value

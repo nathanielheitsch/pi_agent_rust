@@ -1244,6 +1244,9 @@ fn create_transport_provider(
         && let Some(provider_id) =
             extension_stream_simple_provider_id(manager, &entry.model.provider)?
     {
+        if crate::auth::uses_orca_codex(&entry.model.provider) {
+            return Err(Error::auth("Orca requires the native Codex provider"));
+        }
         let runtime = manager.runtime().ok_or_else(|| {
             Error::provider(
                 &provider_id,
@@ -1316,17 +1319,22 @@ fn create_transport_provider(
             ))
         }
         ProviderRouteKind::NativeOpenAICodexResponses
-        | ProviderRouteKind::ApiOpenAICodexResponses => Ok(Arc::new(
-            openai_responses::OpenAIResponsesProvider::new(entry.model.id.clone())
-                .with_provider_name(entry.model.provider.clone())
-                .with_api_name("openai-codex-responses")
-                .with_codex_mode(true)
-                .with_base_url(normalize_openai_codex_responses_base(&entry.model.base_url))
-                .with_compat(entry.compat.clone())
-                .with_auth_header(entry.auth_header)
-                .with_reasoning(entry.model.reasoning)
-                .with_client(client),
-        )),
+        | ProviderRouteKind::ApiOpenAICodexResponses => {
+            let mut provider =
+                openai_responses::OpenAIResponsesProvider::new(entry.model.id.clone())
+                    .with_provider_name(entry.model.provider.clone())
+                    .with_api_name("openai-codex-responses")
+                    .with_codex_mode(true)
+                    .with_base_url(normalize_openai_codex_responses_base(&entry.model.base_url))
+                    .with_compat(entry.compat.clone())
+                    .with_auth_header(entry.auth_header)
+                    .with_reasoning(entry.model.reasoning)
+                    .with_client(client);
+            if crate::auth::uses_orca_codex(&canonical_provider) {
+                provider = provider.with_orca_codex();
+            }
+            Ok(Arc::new(provider))
+        }
         ProviderRouteKind::NativeCursor => Ok(Arc::new(
             cursor::CursorProvider::new(entry.model.id.clone())
                 .with_provider_name(entry.model.provider.clone())

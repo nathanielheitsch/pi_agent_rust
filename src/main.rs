@@ -789,6 +789,7 @@ fn main_impl() -> Result<()> {
         cli.mode = Some("rpc".to_string());
     }
     note_machine_output_mode(cli.mode.as_deref());
+    pi::auth::configure_cli_codex_auth(cli.api_key.as_deref());
 
     let package_subcommand_trust = cli
         .command

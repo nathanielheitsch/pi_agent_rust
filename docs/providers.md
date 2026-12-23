@@ -32,6 +32,34 @@ This rule is guarded by `tests/traceability_staleness.rs::native_provider_module
 
 Extension-provided providers route through the extension provider bridge in `src/providers/mod.rs`; they are intentionally excluded from the native module count because they are discovered at runtime.
 
+## Use the Orca host’s Codex account (macOS CLI, opt-in)
+
+Select a managed Codex account in Orca, then run the Rust binary with:
+
+```sh
+PI_ORCA_CODEX=1 pi --provider openai-codex --model gpt-5.5
+```
+
+No Pi `/login` is required. For each native Codex request, including native
+compaction, Pi asks the local Orca CLI which account is selected on the host
+and reads its current access token. A selection change or token refresh takes
+effect on the next request, not mid-stream. This adds a local subprocess per
+request. Pi checks the sign-in when you send a request, not when the editor
+opens. It does not import, write, or refresh Orca credentials.
+
+This uses the standard `/Applications/Orca.app` installation and the managed
+Codex home layout observed in Orca 1.4.316. It requires the direct ChatGPT
+Codex endpoint without custom headers, recording or a custom transport.
+If the account is unavailable or expired, select or sign in to a managed
+account in Orca. Pi will not substitute a stored Pi login or system account.
+Unset `PI_ORCA_CODEX` to return to normal authentication. An explicit
+nonblank `--api-key` disables this mode for the launch.
+
+Orca’s per-chat auto-switch policy is separate from its host selection.
+Pi does not choose a fallback account or replay a turn on a usage limit.
+If Orca changes only a chat’s account, select the new host account in Orca
+before retrying in Pi.
+
 ## Implementation Modes
 
 | Mode | Meaning |

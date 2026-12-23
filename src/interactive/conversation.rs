@@ -234,7 +234,7 @@ pub(super) fn add_usage(total: &mut Usage, delta: &Usage) {
 /// Ordinary paths preserve every assistant. Let the existing replay code
 /// handle paths that can hide one, including failed fold replays.
 #[cfg(feature = "ftui")]
-pub(crate) fn status_snapshot_usage(session: &Session) -> (Usage, u64) {
+pub fn status_snapshot_usage(session: &Session) -> (Usage, u64) {
     let mut usage = Usage::default();
     let mut last = None;
     let mut needs_replay = false;

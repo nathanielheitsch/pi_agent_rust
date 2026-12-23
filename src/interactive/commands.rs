@@ -727,6 +727,9 @@ fn format_credential_status(status: &crate::auth::CredentialStatus) -> String {
 }
 
 fn format_provider_status(auth: &crate::auth::AuthStorage, provider: &str) -> String {
+    if crate::auth::uses_orca_codex(provider) {
+        return String::from("Managed by local Orca (checked at request time)");
+    }
     if let Some(source) = auth.external_setup_source(provider)
         && !auth.has_stored_credential(provider)
     {
@@ -910,6 +913,9 @@ pub(super) fn format_startup_oauth_hint(auth: &crate::auth::AuthStorage) -> Stri
 }
 
 pub(super) fn should_show_startup_oauth_hint(auth: &crate::auth::AuthStorage) -> bool {
+    if crate::auth::uses_orca_codex("openai-codex") {
+        return false;
+    }
     let has_any_credential = crate::provider_metadata::PROVIDER_METADATA
         .iter()
         .map(|meta| meta.canonical_id)
