@@ -11,20 +11,22 @@
 ## Current checkpoint and next steps — 2026-12-23
 
 The [latest preview](README.md#current-development-checkpoint--2026-12-23)
-passed the full gate. The picker now respects `--session-dir`. In five traced
-runs, opening a new index took 27.9 ms in the driver versus 0.1 ms for the
-explicit WAL command. The driver may initialize WAL itself. Populated-root
-measurements did not show a save speedup. The last Rust/TypeScript comparison
-was on `f3ec910ea`, not this build.
+passed the full gate. The FTUI picker honors `--session-dir` and otherwise
+follows the index root inferred by the active session. In five local traces,
+commit was the largest part of a repeat index update (5.40 ms of 12.71 ms);
+schema setup took 1.08 ms and the row write 0.67 ms. A fresh driver open
+still took 27.87 ms. The last Rust/TypeScript comparison was on `f3ec910ea`,
+not this build. No save speedup is claimed.
 
-1. Measure schema setup, row update and commit separately inside the index
-   transaction path. Repeat saves spent 11.9 ms in the index update, including
-   7.4 ms in setup and transaction work. Preserve the generation barrier,
-   full sync, immediate visibility and strict multi-process checks.
-2. Check `--session PATH` without `--session-dir`: storage can infer a root
-   while the picker uses the default. Cover workspace changes and deletion,
-   then recheck interactive edit/resume and picker latency after sustained
-   writes. Index query timings alone do not measure the interactive picker.
+1. Look for work that can be removed before changing persistence. In FTUI,
+   `send_status_snapshot` builds a display conversation only to discard
+   its text, then projects model history to find the last prompt size.
+   Measure on long histories and preserve usage totals, branches, rewinds,
+   compaction and fold visibility. Keep full sync, generation ordering,
+   immediate index visibility and strict multi-process checks.
+2. Recheck interactive edit/resume and picker latency after sustained writes
+   when authorized. Include attached workspaces, `/new` and deletion. The
+   simulator and filtered index queries do not measure the rendered picker.
 3. Evaluate bounded fold archive reuse (`bd-wiw80`) on a fold-heavy fixture.
    The short edit workflow does not exercise it. Keep `bd-wbg2d` open.
 

@@ -2006,7 +2006,7 @@ pub struct PiFtuiModel {
     /// `(display label, session path)` entries for the `/resume` picker.
     available_sessions: Vec<(String, String)>,
     /// Live picker source. Without one, keep the supplied launch list.
-    resume_source: Option<(String, crate::session_index::SessionIndex)>,
+    resume_source: Option<(String, Option<std::path::PathBuf>)>,
     /// Keybinding catalog, loaded from the user's config by the launch path
     /// via [`Self::with_keybindings`] and defaulting to the shipped bindings
     /// otherwise. Shared naming with the bubbletea stack via
@@ -2617,14 +2617,14 @@ impl PiFtuiModel {
         self
     }
 
-    /// Refresh `/resume` and `/r` from the launch session directory on each open.
+    /// Refresh `/resume` and `/r` in this workspace, honoring an explicit storage root.
     #[must_use]
     pub fn with_resume_source(
         mut self,
         cwd: String,
         session_dir: Option<&std::path::Path>,
     ) -> Self {
-        self.resume_source = Some((cwd, session_pins::index_for(session_dir)));
+        self.resume_source = Some((cwd, session_dir.map(std::path::Path::to_path_buf)));
         self
     }
 
@@ -4255,8 +4255,19 @@ impl PiFtuiModel {
         if canon == "/resume" || canon == "/r" {
             // Re-read the index: sessions saved (and pins set) since launch
             // belong in the list, as in OMP's picker.
-            if let Some((cwd, index)) = &self.resume_source {
-                self.available_sessions = session_pins::resume_entries(cwd, &self.pins_dir, index);
+            if let Some((cwd, configured)) = &self.resume_source {
+                // Without --session-dir, --session can infer an index root.
+                // Follow the live session, not the previous file after /new.
+                let dir = match (configured, &self.status_snapshot) {
+                    (Some(dir), _) => Some(dir.as_path()),
+                    (None, Some(status)) => status.session_dir.as_deref(),
+                    (None, None) => {
+                        self.push_entry(EntryRole::Error, String::from("session not ready yet"));
+                        return true;
+                    }
+                };
+                let index = session_pins::index_for(dir);
+                self.available_sessions = session_pins::resume_entries(cwd, &self.pins_dir, &index);
             }
             if self.available_sessions.is_empty() {
                 self.push_entry(EntryRole::Error, String::from("no saved sessions found"));
@@ -8587,10 +8598,11 @@ async fn send_status_snapshot(
                 last_prompt,
                 session.get_name().unwrap_or_default(),
                 session.has_active_fold(),
+                session.session_dir.clone(),
             )
         })
         .await;
-    let Ok((usage, last_prompt, session_name, has_active_fold)) = totals else {
+    let Ok((usage, last_prompt, session_name, has_active_fold, session_dir)) = totals else {
         return;
     };
     let _ = agent_tx.send(PiMsg::StatusSnapshot(
@@ -8604,6 +8616,7 @@ async fn send_status_snapshot(
             cost_usd: usage.cost.total,
             tokens: usage.input + usage.output,
             session_name,
+            session_dir,
             has_active_fold,
         },
     ));
@@ -12509,6 +12522,7 @@ mod tests {
             crate::agent::AgentConfig::default(),
         );
         let mut stored = crate::session::Session::in_memory();
+        stored.session_dir = Some(dir.path().to_path_buf());
         let window = u64::from(entry.model.context_window);
         stored.append_message(crate::session::SessionMessage::Assistant {
             message: crate::model::AssistantMessage {
@@ -12546,6 +12560,7 @@ mod tests {
         assert_eq!(snapshot.model, entry.model.status_label());
         assert_ne!(snapshot.model, "openai/gpt-4o");
         assert_eq!(snapshot.context_pct, 50);
+        assert_eq!(snapshot.session_dir.as_deref(), Some(dir.path()));
         assert_eq!(snapshot.mode, "act");
         assert!(
             !snapshot.has_active_fold,
@@ -17872,6 +17887,12 @@ mod tests {
         let mut sim = ProgramSimulator::new(model);
         sim.init();
         assert!(!sessions.try_exists()?);
+        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+            crate::interactive::FtuiStatusSnapshot {
+                session_dir: Some(dir.path().join("other")),
+                ..crate::interactive::FtuiStatusSnapshot::default()
+            },
+        )));
 
         let index = crate::session_index::SessionIndex::for_sessions_root(&sessions);
         let path = sessions.join("saved.jsonl").display().to_string();
@@ -17896,6 +17917,55 @@ mod tests {
             std::assert_eq!(picker.items, [expected]);
             std::assert_eq!(picker.values.as_slice(), std::slice::from_ref(&path));
             sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resume_picker_tracks_inferred_session_roots() -> crate::error::Result<()> {
+        use clap::Parser;
+
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path().canonicalize()?;
+        let model = PiFtuiModel::new(mpsc::channel().1)
+            .with_pins_dir(cwd.clone())
+            .with_resume_source(cwd.display().to_string(), None);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "/r");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert!(sim.model().picker.is_none());
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        for (command, id) in [("/resume", "first"), ("/r", "second")] {
+            let root = cwd.join(id);
+            let index = crate::session_index::SessionIndex::for_sessions_root(&root);
+            let path = root.join("--project--").join("saved.jsonl");
+            let cli = crate::cli::Cli::parse_from(["pi", "--session", &path.display().to_string()]);
+            let mut session = runtime.block_on(crate::session::Session::new(
+                &cli,
+                &crate::config::Config::default(),
+            ))?;
+            std::assert_eq!(session.session_dir.as_deref(), Some(root.as_path()));
+            session.header.cwd = cwd.display().to_string();
+            runtime.block_on(session.save())?;
+            sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+                crate::interactive::FtuiStatusSnapshot {
+                    session_dir: session.session_dir,
+                    ..crate::interactive::FtuiStatusSnapshot::default()
+                },
+            )));
+            type_str(&mut sim, command);
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            let picker = sim.model().picker.as_ref().expect("live session picker");
+            std::assert_eq!(picker.values, [path.display().to_string()]);
+            sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+            index.delete_session_path(&path)?;
+            type_str(&mut sim, command);
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            assert!(sim.model().picker.is_none());
         }
         Ok(())
     }

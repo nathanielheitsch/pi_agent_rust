@@ -336,6 +336,10 @@ The timers skip clock reads when the target is disabled.
   Within `_open`, `session_index_connect` includes the strict driver open
   and busy timeout; `session_index_journal_mode` measures just the explicit
   WAL pragma. The driver can already initialize WAL during connect.
+  For snapshot upserts, `_apply` includes `session_index_schema` (including
+  any migration), switching to FULL sync, `session_index_begin`,
+  `session_index_row`, `session_index_accept_generation` (when supplied)
+  and `session_index_commit`. The commit includes the driver's WAL sync.
 - `rpc_durable_ack` times the post-turn check and acknowledgement of durable
   queued input, not the initial prompt response or the entire finalization.
 

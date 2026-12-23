@@ -22,17 +22,26 @@
 
 [Try the preview](#try-the-development-binary-without-changing-your-usual-pi).
 The local `target/release/pi` is 43,706,768 bytes, SHA-256
-`63e06eef2760f9b7e69a4e3ba6be343632288214d6bbbc913082e959821f158e`.
-Built from `f3ec910ea` plus the picker and session-index changes here. The
-full local gate passed all seven lanes (45,412 Rust tests passed, zero failed,
+`3370f74f5ade01c71f8694d312ae29be55c9be2b37f4c6b2e30e15b0ec41dbdb`.
+Built from `28c5d77af` plus the picker and index timing changes here. The
+full local gate passed all seven lanes (45,413 Rust tests passed, zero failed,
 33 ignored). This is a development binary, not a distribution build.
 
-**Session picker.** FTUI `/resume` and `/r` now query the directory supplied
-with `--session-dir` on each open. Deletion updates the active session's index.
-Looking up sessions in an empty or missing directory no longer creates a
-database. A directory containing unindexed sessions still goes through normal
-discovery. The WAL regression test checks visibility before and after an
-explicit checkpoint, not just two reopens.
+**Session picker.** FTUI `/resume` and `/r` honor `--session-dir`. Without
+that override they now follow the active session's storage directory,
+including one inferred from `--session PATH`. The picker queries indexed
+sessions for the current workspace. It does not scan loose files or create
+a new database beside an unindexed file. Deletion uses the active index.
+
+**Where saves spend time.** In five traced runs of eight repeat saves each,
+the median repeat index update took 12.71 ms. The commit took 5.40 ms,
+schema setup 1.08 ms and the row write 0.67 ms. Commit includes the full
+WAL sync, which remains enabled. Five separate untraced runs measured
+24.13 ms per repeat save (median of run medians). These are Rust-only
+diagnostics, not a speedup or a new comparison with TypeScript. See the
+private `index-apply-yQlejLFr/RESULTS.md` for raw data and method.
+
+### Previous index measurements — `28c5d77af`
 
 **No measured save speedup.** In 20 alternating Rust-only pairs with two
 additional saves, median first save was 57.6 ms before and 58.7 ms after.

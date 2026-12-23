@@ -82,7 +82,7 @@ pub fn resume_entries(
 ) -> Vec<(String, String)> {
     let pinned = load_pinned(pins_dir);
     sort_pinned_first(
-        index.list_sessions(Some(cwd)).unwrap_or_default(),
+        index.list_existing_sessions(cwd).unwrap_or_default(),
         &pinned,
         |meta| meta.id.as_str(),
     )
@@ -145,7 +145,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let index = crate::session_index::SessionIndex::for_sessions_root(dir.path());
         let rows = || resume_entries("/demo", dir.path(), &index);
+        std::fs::write(dir.path().join("unindexed.jsonl"), b"").expect("standalone file");
         assert!(rows().is_empty());
+        assert!(!dir.path().join("session-index.sqlite").exists());
 
         for (id, cwd, modified) in [
             ("old", "/demo", 1),

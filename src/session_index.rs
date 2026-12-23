@@ -156,15 +156,20 @@ impl SessionIndex {
     fn upsert_meta(&self, meta: SessionMeta, generation: Option<u64>) -> Result<()> {
         let _upsert = PersistenceTimer::start("session_index_upsert");
         self.with_locked_connection(IndexWriteback::SyncSnapshotCommit, |conn| {
+            let begin = PersistenceTimer::start("session_index_begin");
             conn.execute_raw("BEGIN IMMEDIATE")
                 .map_err(|e| Error::session(format!("BEGIN failed: {e}")))?;
+            drop(begin);
 
             let result = (|| -> Result<()> {
                 // A row-local save cannot prove that every other session path
                 // was discovered successfully. Preserve the last complete-scan
                 // epoch (including its deliberate absence after a partial scan).
+                let row = PersistenceTimer::start("session_index_row");
                 upsert_meta_row(conn, meta)?;
+                drop(row);
                 if let Some(generation) = generation {
+                    let _accept = PersistenceTimer::start("session_index_accept_generation");
                     accept_namespace_generation_if_complete(conn, generation)?;
                 }
                 Ok(())
@@ -172,6 +177,7 @@ impl SessionIndex {
 
             match result {
                 Ok(()) => {
+                    let _commit = PersistenceTimer::start("session_index_commit");
                     conn.execute_raw("COMMIT")
                         .map_err(|e| Error::session(format!("COMMIT failed: {e}")))?;
                     Ok(())
@@ -199,6 +205,16 @@ impl SessionIndex {
             }
             Err(_) => false,
         }
+    }
+
+    /// An explicit session file can be anywhere. The FTUI picker only reads
+    /// indexed rows; do not initialize a database beside an unindexed file.
+    #[cfg(feature = "ftui")]
+    pub(crate) fn list_existing_sessions(&self, cwd: &str) -> Result<Vec<SessionMeta>> {
+        if !self.db_path.try_exists()? {
+            return Ok(Vec::new());
+        }
+        self.list_sessions(Some(cwd))
     }
 
     pub fn list_sessions(&self, cwd: Option<&str>) -> Result<Vec<SessionMeta>> {
@@ -641,7 +657,9 @@ impl SessionIndex {
                 // FULL syncs its commit to the WAL, including prior schema frames.
                 // NORMAL would defer the sync and is not sufficient without the
                 // close checkpoint. Keep the automatic checkpoint threshold too.
+                let schema = PersistenceTimer::start("session_index_schema");
                 init_schema(&conn)?;
+                drop(schema);
                 conn.execute_raw("PRAGMA synchronous = FULL")
                     .map_err(|e| Error::session(format!("PRAGMA synchronous: {e}")))?;
             }

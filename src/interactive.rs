@@ -1928,9 +1928,7 @@ pub(crate) enum InputCardKind {
     Extension,
 }
 
-/// Custom message types for async agent events.
-/// What the FTUI powerline status line shows (OMP-style: display name, not
-/// the provider/id identity), captured by the driver after every command.
+/// Live FTUI status and session metadata, captured after every command.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FtuiStatusSnapshot {
     /// The model's display label: catalog/`models.json` name, else the id.
@@ -1945,6 +1943,8 @@ pub struct FtuiStatusSnapshot {
     pub cost_usd: f64,
     pub tokens: u64,
     pub session_name: String,
+    /// Active storage root for the resume picker, not the displayed workspace.
+    pub session_dir: Option<PathBuf>,
     /// Whether the selected durable session currently has a restorable lossless fold.
     pub has_active_fold: bool,
 }
