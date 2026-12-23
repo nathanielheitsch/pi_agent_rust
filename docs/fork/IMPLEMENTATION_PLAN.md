@@ -11,16 +11,17 @@
 ## Current checkpoint and next steps — 2026-12-22
 
 The [latest preview](README.md#current-development-checkpoint--2026-12-22)
-passed the full gate and saved RPC qualification. Syncing snapshot commits to
-the index WAL reduced repeated index costs. Rust still trails TypeScript on
-both prompt-to-idle clocks despite lower startup, CPU and sampled RSS. The
-interactive results below are for an older binary.
+passed the full gate and saved RPC qualification. Rust delivered resumed text
+sooner in 7/10 pairs but still lost both prompt-to-idle comparisons in all ten.
+The resumed median fell from 53.7 to 37.6 ms across series. The first poll no
+longer caught finalization in progress in this sample. The interactive results
+below are for an older binary.
 
-1. Recheck interactive edit/resume on this preview. Include session picker
-   latency after sustained writes: deferring checkpoints can shift work there.
-2. Investigate the first index open (about 23 ms including pragmas in three
-   traced launches) and distinguish resumed client polling from server work.
-   Keep session syncs, index consistency and turn admission intact.
+1. Separate cold database creation from WAL setup (together about 23 ms in
+   three traces). Measure populated roots separately. Keep session syncs,
+   index visibility, generation proofs and turn admission intact.
+2. Recheck interactive edit/resume and picker latency after sustained writes.
+   Deferring checkpoints can shift work there.
 3. Evaluate bounded fold archive reuse (`bd-wiw80`) on a fold-heavy fixture.
    The short edit workflow does not exercise it. Keep `bd-wbg2d` open.
 

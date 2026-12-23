@@ -14398,15 +14398,19 @@ async fn maybe_auto_compact(
             ) else {
                 return;
             };
-            let origin_session_id = inner_session.header.id.clone();
-            let path_entries = inner_session
-                .entries_for_current_path()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>();
             let tokens = options
                 .config
                 .compaction_tokens_for(&entry.model.provider, &entry.model.id);
+            let path = inner_session.entries_for_current_path();
+            if crate::compaction::below_compaction_threshold(
+                &path,
+                entry.model.context_window,
+                tokens.0,
+            ) {
+                return;
+            }
+            let origin_session_id = inner_session.header.id.clone();
+            let path_entries = path.into_iter().cloned().collect::<Vec<_>>();
             (
                 origin_session_id,
                 path_entries,

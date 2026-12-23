@@ -1866,10 +1866,10 @@ fn estimate_context_tokens(messages: &[SessionMessage]) -> ContextUsageEstimate 
 /// usage and zero usage fall back to a full-history bound) and includes
 /// flat image/media costs, but it is NOT a token estimate and must never
 /// be logged as one or used for calibration.
-fn upper_bound_context_tokens(messages: &[SessionMessage]) -> u64 {
+fn upper_bound_context_tokens(messages: &[impl Borrow<SessionMessage>]) -> u64 {
     let mut last_usage: Option<(&Usage, usize)> = None;
     for (idx, msg) in messages.iter().enumerate().rev() {
-        if let Some(usage) = get_assistant_usage(msg) {
+        if let Some(usage) = get_assistant_usage(msg.borrow()) {
             last_usage = Some((usage, idx));
             break;
         }
@@ -1880,7 +1880,7 @@ fn upper_bound_context_tokens(messages: &[SessionMessage]) -> u64 {
             .iter()
             .map(|msg| {
                 let mut acc = EstimateAccumulator::new();
-                acc.add_message(msg);
+                acc.add_message(msg.borrow());
                 acc.upper_bound_tokens()
             })
             .fold(0u64, u64::saturating_add)
@@ -1901,7 +1901,7 @@ fn upper_bound_context_tokens(messages: &[SessionMessage]) -> u64 {
         .iter()
         .map(|msg| {
             let mut acc = EstimateAccumulator::new();
-            acc.add_message(msg);
+            acc.add_message(msg.borrow());
             acc.upper_bound_tokens()
         })
         .fold(0u64, u64::saturating_add);
@@ -1978,6 +1978,35 @@ struct CutPointResult {
     first_kept_entry_index: usize,
     turn_start_index: Option<usize>,
     is_split_turn: bool,
+}
+
+/// Screen ordinary RPC histories before copying a potentially large transcript
+/// out of the session lock. Leave summary boundaries and exact counting to
+/// normal preparation; neither tokenization nor a provider call belongs here.
+pub(crate) fn below_compaction_threshold(
+    path: &[&SessionEntry],
+    context_window: u32,
+    reserve: u32,
+) -> bool {
+    let mut messages = Vec::with_capacity(path.len());
+    for entry in path {
+        match entry {
+            SessionEntry::Message(row) => messages.push(&row.message),
+            SessionEntry::BranchSummary(_) | SessionEntry::Compaction(_) => return false,
+            _ => {}
+        }
+    }
+    let threshold = u64::from(context_window).saturating_sub(u64::from(reserve));
+    let bound = upper_bound_context_tokens(&messages);
+    if bound >= threshold {
+        return false;
+    }
+    crate::latency_trace::point(
+        crate::latency_trace::Event::CheapBound,
+        crate::latency_trace::current(),
+        [bound, threshold, 0],
+    );
+    true
 }
 
 fn message_from_entry(entry: &SessionEntry) -> Option<SessionMessage> {
@@ -6460,6 +6489,19 @@ mod tests {
         });
         assert!(result.is_none());
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn borrowed_rpc_screen_respects_usage_threshold_and_summary_boundaries() {
+        let measured = assistant_entry("1", "answer", 90, 0);
+        let tail = user_entry("2", "five!");
+        let path = [&measured, &tail];
+        assert!(below_compaction_threshold(&path, 101, 5));
+        assert!(!below_compaction_threshold(&path, 100, 5));
+        assert!(!below_compaction_threshold(&path, 0, 5));
+        for summary in [branch_entry("3", "branch"), compact_entry("3", "old", 3)] {
+            assert!(!below_compaction_threshold(&[&summary, &tail], 100, 5));
+        }
     }
 
     #[test]

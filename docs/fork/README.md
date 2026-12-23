@@ -22,29 +22,45 @@
 
 [Try the preview](#try-the-development-binary-without-changing-your-usual-pi).
 The local `target/release/pi` is 43,706,752 bytes, SHA-256
-`5a5910a24e2c531611a8e6876b73e6edfdb58e6c4055f1274bfdba4268a2086a`.
-Built from `751e4cc9f` plus the two-file index patch in this change. The full
-local gate passed all seven lanes (45,408 Rust tests passed, zero failed,
+`83a267abe7412c54a2fe4dae93ffd37d924dd243955ac2ac6da2cb0a6c633e2f`.
+Built from `6e3f713f5` plus the session and RPC compaction changes here. The
+full local gate passed all seven lanes (45,410 Rust tests passed, zero failed,
 33 ignored). This is a development binary, not a distribution build.
 
-**Saved direct RPC.** Rust started faster and used less CPU and memory in
-all ten pairs. TypeScript Pi 1.8.0 still finished both turns sooner in all ten.
+**Saved direct RPC.** Rust returned the first resumed text sooner in 7 of 10
+pairs. TypeScript Pi 1.8.0 reached idle sooner on both turns in all ten.
 Medians on one arm64 Mac, using the [offline replay](headless-rpc-benchmark.md)
 with fresh temporary caches, alternating order and the usual 11 TS extensions:
 
 | Metric | Rust | TypeScript |
 | --- | ---: | ---: |
-| Launch to RPC ready | 40.7 ms | 1,588.6 ms |
-| Edit prompt to observed idle | 88.6 ms | 52.4 ms |
-| Restart to restored history | 35.3 ms | 289.7 ms |
-| Resumed prompt to observed idle | 53.7 ms | 26.0 ms |
-| CPU through both exits | 223.0 ms | 2,936.1 ms |
-| Sampled peak RSS | 59.7 MiB | 440.8 MiB |
+| Launch to RPC ready | 43.3 ms | 1,650.9 ms |
+| Edit prompt to observed idle | 88.2 ms | 53.5 ms |
+| Restart to restored history | 38.6 ms | 295.7 ms |
+| Resumed prompt to first text | 22.4 ms | 24.4 ms |
+| Resumed prompt to observed idle | 37.6 ms | 26.3 ms |
+| CPU through both exits | 239.3 ms | 3,035.4 ms |
+| Sampled peak RSS | 59.7 MiB | 440.3 MiB |
 
-A separate ten-pair run before the patch measured Rust at 103.0 ms for edits
-and 71.8 ms on resume. These are sequential series, not randomized comparisons
-between Rust builds. Idle detection includes client polling. No interactive or
-real-provider results are inferred from RPC.
+Rust now saves branch defaults with the initial selection, so reopening a new
+session no longer forces a header rewrite. Three traced resumes all appended;
+median input flush was 16.6 ms, previously 22.2 ms. RPC also checks ordinary
+histories against the compaction threshold before cloning the transcript.
+The first post-turn poll saw finalization in progress on 0/10 resumes, down
+from 7/10. The previous median to idle (53.7 ms) included a client polling
+delay, so the entire reduction is not server time. These are separate series,
+not randomized comparisons between Rust builds. No interactive or real-provider
+result follows from this RPC comparison.
+
+Both clients restored history. The frozen TypeScript session writer uses
+synchronous writes without an explicit disk flush on this path. Rust waits for
+session and index syncs. The benchmark checks outcomes, not crash equivalence.
+See the private `saved-rpc-CXt1ozQJ/RESULTS.md` in the archive below.
+
+### Earlier index optimization — 2026-12-22
+
+Rust measured 88.6 ms for edits and 53.7 ms on resume after the index patch,
+compared with 103.0 and 71.8 ms before it.
 
 Index upserts now sync each commit to the write-ahead log (WAL) rather than
 checkpointing the database at every close. Other index operations and automatic

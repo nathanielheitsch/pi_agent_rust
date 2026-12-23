@@ -6031,6 +6031,12 @@ impl Session {
         model_id: Option<String>,
         thinking_level: Option<String>,
     ) {
+        let initial_selection = self.path.is_none()
+            && self.entries.is_empty()
+            && self.header.parent_session.is_none()
+            && self.header.provider.is_none()
+            && self.header.model_id.is_none()
+            && self.header.thinking_level.is_none();
         let mut changed = false;
         if let Some(provider) = provider
             && self.header.provider.as_deref() != Some(provider.as_str())
@@ -6051,6 +6057,17 @@ impl Session {
             changed = true;
         }
         if changed {
+            // Persist the initial selection as the branch defaults on the first
+            // write. Otherwise opening this very session synthesizes them, marks
+            // the header dirty and forces a full rewrite on the next message.
+            // Never infer defaults from a later branch tip or a partial update.
+            if initial_selection
+                && self.header.provider.is_some()
+                && self.header.model_id.is_some()
+                && self.header.thinking_level.is_some()
+            {
+                self.header.materialize_branch_fallbacks();
+            }
             self.header_dirty = true;
             self.enqueue_autosave_mutation(AutosaveMutationKind::Metadata);
         }
@@ -11883,6 +11900,40 @@ mod tests {
         assert!(session.header.provider.is_none());
         assert!(session.header.model_id.is_none());
         assert!(session.header.thinking_level.is_none());
+    }
+
+    #[test]
+    fn first_selection_survives_resume_without_a_header_rewrite() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut session = Session::in_memory();
+        session.session_dir = Some(dir.path().to_path_buf());
+        session.set_model_header(
+            Some("openai".into()),
+            Some("gpt-5.4".into()),
+            Some("high".into()),
+        );
+        session.append_model_change("openai".into(), "gpt-5.4".into());
+        session.append_thinking_level_change("high".into());
+        session.append_message(make_test_message("first"));
+        let path = dir.path().join("first.jsonl");
+        session.path = Some(path.clone());
+        run_async(session.save())?;
+
+        let mut resumed = run_async(Session::open(&path.to_string_lossy()))?;
+        resumed.session_dir = session.session_dir;
+        resumed.append_message(make_test_message("next"));
+        assert!(!resumed.should_full_rewrite());
+        run_async(resumed.save())?;
+        assert_eq!(resumed.appends_since_checkpoint, 1);
+        resumed.set_model_header(Some("another".into()), Some("other".into()), None);
+        assert!(resumed.should_full_rewrite());
+        assert_eq!(resumed.header.fallback_provider.as_deref(), Some("openai"));
+        assert_eq!(resumed.header.fallback_model_id.as_deref(), Some("gpt-5.4"));
+        assert_eq!(
+            resumed.header.fallback_thinking_level.as_deref(),
+            Some("high")
+        );
+        Ok(())
     }
 
     #[test]
