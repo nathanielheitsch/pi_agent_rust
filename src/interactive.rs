@@ -107,6 +107,10 @@ use self::commands::{
 // Session→conversation snapshot; re-exported for the ftui migration stack
 // (bd-cv653.9.1) to rebuild its transcript after /resume.
 pub use self::conversation::conversation_from_session;
+#[cfg(feature = "ftui")]
+// The ftui status snapshot folds assistant usage directly instead of
+// building a display transcript it discards.
+pub(crate) use self::conversation::status_snapshot_usage;
 pub(crate) use self::tree::{fork_candidates, format_fork_candidates, select_fork_candidate};
 
 /// Where `/export` writes when it is given no argument.

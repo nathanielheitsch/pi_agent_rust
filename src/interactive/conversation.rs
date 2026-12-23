@@ -230,6 +230,38 @@ pub(super) fn add_usage(total: &mut Usage, delta: &Usage) {
     total.cost.total += delta.cost.total;
 }
 
+/// Raw current-path totals and the last *projected* assistant's prompt size.
+/// Ordinary paths preserve every assistant. Let the existing replay code
+/// handle paths that can hide one, including failed fold replays.
+#[cfg(feature = "ftui")]
+pub(crate) fn status_snapshot_usage(session: &Session) -> (Usage, u64) {
+    let mut usage = Usage::default();
+    let mut last = None;
+    let mut needs_replay = false;
+    for entry in session.entries_for_current_path() {
+        match entry {
+            SessionEntry::Message(entry) => {
+                if let SessionMessage::Assistant { message } = &entry.message {
+                    add_usage(&mut usage, &message.usage);
+                    last = Some(message);
+                }
+            }
+            SessionEntry::Compaction(_) | SessionEntry::ContextFold(_) => needs_replay = true,
+            SessionEntry::Custom(entry) if entry.custom_type == "rewind" => needs_replay = true,
+            _ => {}
+        }
+    }
+    let projected;
+    if needs_replay {
+        projected = session.to_messages_for_current_path();
+        last = last_assistant_message(&projected);
+    }
+    let prompt = last.map_or(0, |message| {
+        message.usage.input + message.usage.cache_read + message.usage.cache_write
+    });
+    (usage, prompt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

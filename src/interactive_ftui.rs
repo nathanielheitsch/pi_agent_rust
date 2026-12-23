@@ -8579,20 +8579,7 @@ async fn send_status_snapshot(
     };
     let totals = handle
         .with_session(|session| {
-            let (_, usage) = crate::interactive::conversation_from_session(session);
-            let last_prompt = session
-                .to_messages_for_current_path()
-                .iter()
-                .rev()
-                .find_map(|message| match message {
-                    crate::model::Message::Assistant(assistant) => Some(
-                        assistant.usage.input
-                            + assistant.usage.cache_read
-                            + assistant.usage.cache_write,
-                    ),
-                    _ => None,
-                })
-                .unwrap_or(0);
+            let (usage, last_prompt) = crate::interactive::status_snapshot_usage(session);
             (
                 usage,
                 last_prompt,
@@ -12669,6 +12656,226 @@ mod tests {
             !snapshot(&handle).has_active_fold,
             "final unfold clears producer availability"
         );
+    }
+
+    /// Usage/cost fixture for a status-test assistant message: both cache
+    /// fields and non-zero cost, so the fold cannot pass on zero usage.
+    /// `text` sizes the assistant body; the benchmark uses a realistic
+    /// ~2 KiB reply.
+    fn status_test_assistant(round: u64, text: &str) -> crate::session::SessionMessage {
+        crate::session::SessionMessage::Assistant {
+            message: crate::model::AssistantMessage {
+                content: vec![crate::model::ContentBlock::Text(
+                    crate::model::TextContent::new(text.to_string()),
+                )],
+                api: String::from("openai-responses"),
+                provider: String::from("openai"),
+                model: String::from("gpt-4o"),
+                usage: crate::model::Usage {
+                    input: 100 + round,
+                    output: 50 + round,
+                    cache_read: 7 + round,
+                    cache_write: 3 + round,
+                    total_tokens: 160 + 4 * round,
+                    cost: crate::model::Cost {
+                        input: 0.1,
+                        output: 0.2,
+                        cache_read: 0.3,
+                        cache_write: 0.4,
+                        total: 1.0,
+                    },
+                },
+                stop_reason: crate::model::StopReason::Stop,
+                stop_details: None,
+                error_message: None,
+                timestamp: 0,
+            },
+        }
+    }
+
+    fn original_status_usage(session: &crate::session::Session) -> (crate::model::Usage, u64) {
+        let (_, usage) = crate::interactive::conversation_from_session(session);
+        let prompt = session
+            .to_messages_for_current_path()
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                crate::model::Message::Assistant(a) => {
+                    Some(a.usage.input + a.usage.cache_read + a.usage.cache_write)
+                }
+                _ => None,
+            })
+            .unwrap_or(0);
+        (usage, prompt)
+    }
+
+    fn assert_status_usage_matches_projection(session: &crate::session::Session) {
+        let oracle = original_status_usage(session);
+        let folded = crate::interactive::status_snapshot_usage(session);
+        assert_eq!(
+            serde_json::to_value(folded).expect("usage serializes"),
+            serde_json::to_value(oracle).expect("usage serializes"),
+            "status usage fold must equal the display transcript totals",
+        );
+    }
+
+    /// Mixed history: user, assistant, tool result, bash execution, and a
+    /// displayed custom entry. The fold must skip the non-assistant entries
+    /// exactly as the transcript projection does, with nonzero usage.
+    #[test]
+    fn status_usage_fold_matches_projection_on_mixed_history() {
+        let mut session = crate::session::Session::in_memory();
+        session.append_message(crate::session::SessionMessage::User {
+            content: crate::model::UserContent::Text(String::from("first prompt")),
+            timestamp: Some(0),
+        });
+        session.append_message(status_test_assistant(1, "first reply"));
+        session.append_message(crate::session::SessionMessage::ToolResult {
+            tool_call_id: String::from("tc_1"),
+            tool_name: String::from("bash"),
+            content: Vec::new(),
+            details: None,
+            is_error: false,
+            timestamp: Some(0),
+        });
+        session.append_message(crate::session::SessionMessage::BashExecution {
+            command: String::from("ls"),
+            output: String::from("ok"),
+            exit_code: 0,
+            cancelled: None,
+            truncated: None,
+            full_output_path: None,
+            timestamp: Some(0),
+            extra: std::collections::HashMap::new(),
+        });
+        session.append_message(status_test_assistant(2, "second reply"));
+        session.append_message(crate::session::SessionMessage::Custom {
+            custom_type: String::from("note"),
+            content: String::from("displayed"),
+            display: true,
+            details: None,
+            timestamp: Some(0),
+        });
+
+        // Totals follow the fixture components: input 101+102, output 51+52,
+        // cache_read 8+9, cache_write 4+5, total_tokens (101+51+8+4) + (102+52+9+5).
+        let (folded, prompt) = crate::interactive::status_snapshot_usage(&session);
+        assert_eq!((folded.input, folded.output, prompt), (203, 103, 116));
+        assert_eq!(
+            (folded.cache_read, folded.cache_write, folded.total_tokens),
+            (17, 9, 332)
+        );
+        assert_status_usage_matches_projection(&session);
+
+        // No assistant anywhere: the fold stays default, matching the oracle.
+        let mut empty = crate::session::Session::in_memory();
+        empty.append_message(crate::session::SessionMessage::User {
+            content: crate::model::UserContent::Text(String::from("only user")),
+            timestamp: Some(0),
+        });
+        let (_, prompt) = crate::interactive::status_snapshot_usage(&empty);
+        assert_eq!(prompt, 0);
+        assert_status_usage_matches_projection(&empty);
+    }
+
+    /// Nontrivial path shapes: a branch and a compaction row, then a fold
+    /// overlay built on a separate v4 history with four sizable turns, like
+    /// the adjacent nested fold test. The fold must handle all of them
+    /// exactly as the transcript projection does.
+    #[test]
+    fn status_usage_fold_matches_projection_on_branch_compaction_and_fold() -> crate::PiResult<()> {
+        let mut session = crate::session::Session::in_memory();
+        let first_user = session.append_message(crate::session::SessionMessage::User {
+            content: crate::model::UserContent::Text(String::from("root")),
+            timestamp: Some(0),
+        });
+        session.append_message(status_test_assistant(3, "third turn reply"));
+        session.append_message(crate::session::SessionMessage::User {
+            content: crate::model::UserContent::Text(String::from("second")),
+            timestamp: Some(0),
+        });
+
+        // Branch from the first user message: the current path now ends at
+        // the new leaf, dropping the original tail from the projection.
+        assert!(session.create_branch_from(&first_user));
+        session.append_message(status_test_assistant(4, "branch reply"));
+        let third_user = session.append_message(crate::session::SessionMessage::User {
+            content: crate::model::UserContent::Text(String::from("third")),
+            timestamp: Some(0),
+        });
+        session.append_message(status_test_assistant(5, "third turn reply"));
+        assert_status_usage_matches_projection(&session);
+
+        // Compaction changes the projected prefix but not the cumulative
+        // assistant usage on the current path.
+        session.append_compaction(String::from("summary"), third_user, 1000, None, None);
+        let checkpoint = session.append_custom_entry("checkpoint".into(), None);
+        session.append_message(status_test_assistant(6, "post-compaction reply"));
+        assert_status_usage_matches_projection(&session);
+        session.append_custom_entry(
+            "rewind".into(),
+            Some(serde_json::json!({"checkpointEntryId": checkpoint})),
+        );
+        assert_status_usage_matches_projection(&session);
+        let (total, prompt) = crate::interactive::status_snapshot_usage(&session);
+        assert_eq!((total.input, prompt), (315, 125));
+
+        // A fold overlay on a separate v4 history with four sizable turns.
+        let privacy = crate::compaction::CompactionPrivacy::from_settings(None);
+        let mut folded_session = crate::session::Session::in_memory();
+        folded_session.header.version = Some(4);
+        for turn in 0..4u64 {
+            folded_session.append_message(crate::session::SessionMessage::User {
+                content: crate::model::UserContent::Text(format!("turn {turn}")),
+                timestamp: Some(0),
+            });
+            folded_session.append_message(status_test_assistant(turn, &"filler ".repeat(200)));
+        }
+        folded_session.fold_oldest(1, &privacy)?;
+        assert_status_usage_matches_projection(&folded_session);
+        let id = folded_session.newest_active_fold_id().expect("active fold");
+        folded_session.unfold_latest(&id)?;
+        assert_status_usage_matches_projection(&folded_session);
+        Ok(())
+    }
+
+    /// Opt-in before/after comparison on a synthetic long history with
+    /// realistic ~2 KiB assistant replies. Each operation is timed
+    /// separately with `Instant`, results pass through `black_box`, AB/BA
+    /// order alternates per sample, and per-sample nanoseconds are reported
+    /// for both computations. No timing assertions.
+    #[test]
+    #[ignore = "opt-in long-history status snapshot comparison"]
+    fn status_usage_fold_long_history_comparison() {
+        const ROUNDS: u64 = 2_000;
+        const SAMPLES: u32 = 8;
+        const REPLY: &str = "the quick brown fox jumps over the lazy dog";
+        let mut session = crate::session::Session::in_memory();
+        for round in 0..ROUNDS {
+            session.append_message(crate::session::SessionMessage::User {
+                content: crate::model::UserContent::Text("sample prompt".into()),
+                timestamp: Some(0),
+            });
+            session.append_message(status_test_assistant(round, &REPLY.repeat(46)));
+        }
+        let entries = session.entries_for_current_path().len();
+        assert_status_usage_matches_projection(&session);
+        let run = |operation: fn(&crate::session::Session) -> (crate::model::Usage, u64)| {
+            let start = std::time::Instant::now();
+            std::hint::black_box(operation(std::hint::black_box(&session)));
+            start.elapsed().as_nanos()
+        };
+        for sample in 0..SAMPLES {
+            let old = || run(original_status_usage);
+            let new = || run(crate::interactive::status_snapshot_usage);
+            let (old_ns, new_ns) = if sample % 2 == 0 {
+                (old(), new())
+            } else {
+                let first = new();
+                (old(), first)
+            };
+            eprintln!("entries={entries} sample={sample} old_ns={old_ns} new_ns={new_ns}");
+        }
     }
 
     /// Mid-turn input on the default stack: Enter steers the running turn,
