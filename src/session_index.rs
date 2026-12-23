@@ -184,7 +184,27 @@ impl SessionIndex {
         })
     }
 
+    // A first lookup should not create a database just to return no rows.
+    // A missing index alone proves nothing: a populated root may need repair.
+    // Leave errors, lock directories and sidecars to the normal locked path.
+    fn empty_sessions_root(&self) -> bool {
+        if self.db_path.exists() {
+            return false;
+        }
+        let root = self.sessions_root();
+        match fs::read_dir(root) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::symlink_metadata(root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn list_sessions(&self, cwd: Option<&str>) -> Result<Vec<SessionMeta>> {
+        if self.empty_sessions_root() {
+            return Ok(Vec::new());
+        }
         self.with_lock(|conn| {
             init_schema(conn)?;
 
@@ -221,6 +241,9 @@ impl SessionIndex {
     /// managed session namespace if that cache cannot be read or repaired.
     /// A recovered session need not live in this workspace's storage folder.
     pub(crate) fn discover_sessions(&self, cwd: &str) -> Vec<SessionMeta> {
+        if self.empty_sessions_root() {
+            return Vec::new();
+        }
         let indexed = (|| -> Result<Vec<SessionMeta>> {
             self.reindex_if_stale(Duration::from_secs(60))?;
             let mut sessions = self.list_sessions(Some(cwd))?;
@@ -594,12 +617,16 @@ impl SessionIndex {
         run_on_sqlite_thread(|| {
             // Opens with strict multi-process refusal and a 5s busy timeout.
             let open = PersistenceTimer::start("session_index_open");
+            let connect = PersistenceTimer::start("session_index_connect");
             let conn = SqliteConnection::open_read_write(&self.db_path)
                 .map_err(|e| Error::session(format!("SQLite open: {e}")))?;
+            drop(connect);
 
-            // Set pragmas for performance
+            // A fresh database can already enter WAL mode inside the driver open.
+            let journal = PersistenceTimer::start("session_index_journal_mode");
             conn.execute_raw("PRAGMA journal_mode = WAL")
                 .map_err(|e| Error::session(format!("PRAGMA journal_mode: {e}")))?;
+            drop(journal);
             conn.execute_raw("PRAGMA synchronous = NORMAL")
                 .map_err(|e| Error::session(format!("PRAGMA synchronous: {e}")))?;
             conn.execute_raw("PRAGMA wal_autocheckpoint = 1000")
@@ -2293,6 +2320,27 @@ mod tests {
     }
 
     #[test]
+    fn empty_lookups_skip_database_creation_but_unindexed_files_are_discovered() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("sessions");
+        let index = SessionIndex::for_sessions_root(&root);
+        assert!(index.list_sessions(None)?.is_empty());
+        assert!(index.discover_sessions("demo").is_empty());
+        assert!(!root.try_exists()?);
+
+        fs::create_dir(&root)?;
+        assert!(index.list_sessions(Some("demo"))?.is_empty());
+        assert!(index.discover_sessions("demo").is_empty());
+        assert!(fs::read_dir(&root)?.next().is_none());
+
+        let path = root.join("saved.jsonl");
+        write_session_jsonl(&path, &make_header("saved", "demo"), &[]);
+        let rows = index.discover_sessions("demo");
+        assert!(matches!(rows.as_slice(), [row] if row.id == "saved"));
+        Ok(())
+    }
+
+    #[test]
     fn snapshot_upserts_survive_reopen_before_and_after_checkpoint() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -2317,8 +2365,7 @@ mod tests {
         // Neither save should have copied the new row back to the base file.
         assert!(fs::read(&index.db_path)? == checkpoint);
         assert!(root.join("session-index.sqlite-wal").is_file());
-        for _ in 0..2 {
-            // The first read must recover the WAL and checkpoints on close.
+        let check_reopen = || -> Result<()> {
             let reopened = SessionIndex::for_sessions_root(root);
             let rows = reopened.list_sessions(Some("wal-cwd"))?;
             assert!(matches!(
@@ -2329,8 +2376,25 @@ mod tests {
                 }]
             ));
             assert!(!reopened.should_reindex(Duration::from_secs(3600)));
-        }
-        Ok(())
+            Ok(())
+        };
+        check_reopen()?;
+
+        // A reader that never committed a write does not checkpoint on close.
+        // Require a real backfill, not a second successful WAL recovery.
+        assert!(fs::read(&index.db_path)? == checkpoint);
+        index.with_lock(|conn| {
+            let status = conn
+                .query_sync("PRAGMA wal_checkpoint(TRUNCATE)", &[])
+                .map_err(|err| Error::session(format!("Checkpoint failed: {err}")))?;
+            assert!(matches!(
+                status.first().and_then(|r| r.get(0)),
+                Some(&Value::Integer(0))
+            ));
+            Ok(())
+        })?;
+        assert!(fs::read(&index.db_path)? != checkpoint);
+        check_reopen()
     }
 
     #[test]

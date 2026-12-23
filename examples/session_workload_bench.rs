@@ -3,6 +3,8 @@
 //! - `workload`: open/resume, append messages, save, emit timing JSON
 //! - `prepare-realistic` / `workload-realistic`: daily-usage simulation with
 //!   compactions, extension activity, slash-like state changes, forks, and exports.
+//! - `index`: save two new sessions, save `--append` more messages one at a time,
+//!   then query the index twice. Always uses a temporary root, not `--session`.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -20,6 +22,7 @@ enum Mode {
     Workload,
     PrepareRealistic,
     WorkloadRealistic,
+    Index,
 }
 
 #[derive(Debug, Clone)]
@@ -78,9 +81,10 @@ fn parse_args() -> Result<Args> {
                     "workload" => Mode::Workload,
                     "prepare-realistic" => Mode::PrepareRealistic,
                     "workload-realistic" => Mode::WorkloadRealistic,
+                    "index" => Mode::Index,
                     _ => {
                         return Err(pi::Error::session(
-                            "invalid --mode; use prepare|workload|prepare-realistic|workload-realistic",
+                            "invalid --mode; use prepare|workload|prepare-realistic|workload-realistic|index",
                         ));
                     }
                 };
@@ -141,6 +145,7 @@ const fn mode_to_str(mode: &Mode) -> &'static str {
         Mode::Workload => "workload",
         Mode::PrepareRealistic => "prepare-realistic",
         Mode::WorkloadRealistic => "workload-realistic",
+        Mode::Index => "index",
     }
 }
 
@@ -148,6 +153,7 @@ const fn scenario_for_mode(mode: &Mode) -> &'static str {
     match mode {
         Mode::Prepare | Mode::Workload => "synthetic",
         Mode::PrepareRealistic | Mode::WorkloadRealistic => "realistic",
+        Mode::Index => "index",
     }
 }
 
@@ -372,24 +378,82 @@ fn seed_realistic_session(session: &mut Session, args: &Args) {
     }
 }
 
+// Use a private sessions root even if the invoking shell points at a real profile.
+// Time the same filtered index query the picker uses, not terminal rendering.
+fn run_index(append: usize) -> Result<()> {
+    if std::env::var("RUST_LOG").as_deref() == Ok("pi_persistence=trace") {
+        tracing_subscriber::fmt()
+            .with_env_filter("pi_persistence=trace")
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
+    }
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let index = pi::session_index::SessionIndex::for_sessions_root(&root);
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .map_err(|err| pi::Error::session(format!("runtime init failed: {err}")))?;
+    let save = |session: &mut Session| -> Result<u128> {
+        append_user_messages(session, 1, "index", 12);
+        let start = Instant::now();
+        runtime.block_on(async { session.save().await })?;
+        Ok(start.elapsed().as_micros())
+    };
+
+    let mut first = Session::create_with_dir(Some(root.clone()));
+    let fresh_us = save(&mut first)?;
+    let mut active = Session::create_with_dir(Some(root));
+    let populated_us = save(&mut active)?;
+    let mut append_us = Vec::new();
+    for _ in 0..append {
+        append_us.push(save(&mut active)?);
+    }
+
+    let mut list_us = Vec::new();
+    for _ in 0..2 {
+        let start = Instant::now();
+        let rows = index.list_sessions(Some(&active.header.cwd))?;
+        list_us.push(start.elapsed().as_micros());
+        // Index updates are best effort. Reject a fast but stale/missing result.
+        if rows.len() != 2
+            || !rows
+                .iter()
+                .any(|row| row.id == first.header.id && row.message_count == 1)
+            || !rows.iter().any(|row| {
+                row.id == active.header.id && row.message_count == active.entries.len() as u64
+            })
+        {
+            return Err(pi::Error::session("unexpected saved session index rows"));
+        }
+    }
+    let report = json!({
+        "mode": "index", "fresh_us": fresh_us, "populated_us": populated_us,
+        "subsequent_save_us": append_us, "list_us": list_us,
+    });
+    println!("{report}");
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let args = parse_args()?;
+    let prepare = match args.mode {
+        Mode::Index => return run_index(args.append),
+        Mode::Prepare | Mode::PrepareRealistic => true,
+        Mode::Workload | Mode::WorkloadRealistic => false,
+    };
     ensure_parent_dir(&args.session_path)?;
 
-    if matches!(args.mode, Mode::Prepare | Mode::PrepareRealistic) {
+    if prepare {
         let mut session = Session::create();
         session.path = Some(args.session_path.clone());
 
         let append_started = Instant::now();
-        match args.mode {
-            Mode::Prepare => {
-                let per_entry_tokens = per_entry_token_budget(args.target_tokens, args.messages);
-                append_seed_messages_mixed(&mut session, args.messages, per_entry_tokens);
-            }
-            Mode::PrepareRealistic => {
-                seed_realistic_session(&mut session, &args);
-            }
-            Mode::Workload | Mode::WorkloadRealistic => panic!(),
+        if args.mode == Mode::PrepareRealistic {
+            seed_realistic_session(&mut session, &args);
+        } else {
+            let per_entry_tokens = per_entry_token_budget(args.target_tokens, args.messages);
+            append_seed_messages_mixed(&mut session, args.messages, per_entry_tokens);
         }
         let append_ms = append_started.elapsed().as_secs_f64() * 1000.0;
 
@@ -435,20 +499,16 @@ fn run() -> Result<()> {
     let existing_entries = session.entries.len();
 
     let append_started = Instant::now();
-    match args.mode {
-        Mode::Workload => {
-            let per_entry_tokens = per_entry_token_budget(args.target_tokens, args.append);
-            append_user_messages(
-                &mut session,
-                args.append,
-                "workload append",
-                per_entry_tokens,
-            );
-        }
-        Mode::WorkloadRealistic => {
-            run_realistic_ops(&mut session, &args)?;
-        }
-        Mode::Prepare | Mode::PrepareRealistic => panic!(),
+    if args.mode == Mode::WorkloadRealistic {
+        run_realistic_ops(&mut session, &args)?;
+    } else {
+        let per_entry_tokens = per_entry_token_budget(args.target_tokens, args.append);
+        append_user_messages(
+            &mut session,
+            args.append,
+            "workload append",
+            per_entry_tokens,
+        );
     }
     let append_ms = append_started.elapsed().as_secs_f64() * 1000.0;
 

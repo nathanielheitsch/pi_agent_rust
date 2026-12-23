@@ -2005,8 +2005,8 @@ pub struct PiFtuiModel {
     restart_request: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// `(display label, session path)` entries for the `/resume` picker.
     available_sessions: Vec<(String, String)>,
-    /// The session-index cwd `/resume` re-reads (`None`: keep the launch list).
-    resume_cwd: Option<String>,
+    /// Live picker source. Without one, keep the supplied launch list.
+    resume_source: Option<(String, crate::session_index::SessionIndex)>,
     /// Keybinding catalog, loaded from the user's config by the launch path
     /// via [`Self::with_keybindings`] and defaulting to the shipped bindings
     /// otherwise. Shared naming with the bubbletea stack via
@@ -2386,7 +2386,7 @@ impl PiFtuiModel {
             pending_quit: false,
             restart_request: None,
             available_sessions: Vec::new(),
-            resume_cwd: None,
+            resume_source: None,
             keybindings: KeyBindings::default(),
             ext_status: None,
             active_ask: None,
@@ -2617,11 +2617,14 @@ impl PiFtuiModel {
         self
     }
 
-    /// Refresh the `/resume` list from the session index for `cwd` each
-    /// time the picker opens (otherwise the launch list is used as is).
+    /// Refresh `/resume` and `/r` from the launch session directory on each open.
     #[must_use]
-    pub fn with_resume_cwd(mut self, cwd: String) -> Self {
-        self.resume_cwd = Some(cwd);
+    pub fn with_resume_source(
+        mut self,
+        cwd: String,
+        session_dir: Option<&std::path::Path>,
+    ) -> Self {
+        self.resume_source = Some((cwd, session_pins::index_for(session_dir)));
         self
     }
 
@@ -4252,8 +4255,8 @@ impl PiFtuiModel {
         if canon == "/resume" || canon == "/r" {
             // Re-read the index: sessions saved (and pins set) since launch
             // belong in the list, as in OMP's picker.
-            if let Some(cwd) = &self.resume_cwd {
-                self.available_sessions = session_pins::resume_entries(cwd, &self.pins_dir);
+            if let Some((cwd, index)) = &self.resume_source {
+                self.available_sessions = session_pins::resume_entries(cwd, &self.pins_dir, index);
             }
             if self.available_sessions.is_empty() {
                 self.push_entry(EntryRole::Error, String::from("no saved sessions found"));
@@ -9813,6 +9816,7 @@ pub fn run(
     let (ask_reply_tx, ask_reply_rx) = std::sync::mpsc::channel::<AskUiReply>();
     let (ext_reply_tx, ext_reply_rx) = std::sync::mpsc::channel::<ExtensionUiResponse>();
     let resume_cwd = bash_cwd.display().to_string();
+    let resume_dir = session_options.session_dir.clone();
     let bash_shell = resource_source
         .as_ref()
         .map(|source| BashUiShell::from_config(&source.config))
@@ -10114,12 +10118,14 @@ pub fn run(
                             // Only a file that exists: a new or in-memory
                             // session has nothing to delete.
                             let doomed = handle
-                                .with_session(|session| session.path.clone())
+                                .with_session(|session| {
+                                    Some((session.path.clone()?, session.session_dir.clone()))
+                                })
                                 .await
                                 .ok()
                                 .flatten()
-                                .filter(|path| path.is_file());
-                            let Some(doomed) = doomed else {
+                                .filter(|(path, _)| path.is_file());
+                            let Some((doomed, session_dir)) = doomed else {
                                 let _ = agent_tx.send(PiMsg::AgentError(String::from(
                                     "No saved session file to delete (the session is new or in-memory).",
                                 )));
@@ -10162,7 +10168,7 @@ pub fn run(
                             // does, or /resume keeps listing the deleted file.
                             let _ = agent_tx.send(match crate::session_picker::delete_session_file(&doomed) {
                                 Ok(()) => {
-                                    let _ = crate::session_index::SessionIndex::new()
+                                    let _ = session_pins::index_for(session_dir.as_deref())
                                         .delete_session_path(&doomed);
                                     PiMsg::System(format!(
                                         "Deleted {}; this is a new session.",
@@ -10556,10 +10562,8 @@ pub fn run(
         .with_available_models(available_models)
         .with_model_names(model_names)
         .with_restart_request(Arc::clone(&restart_requested))
-        // No launch-time session list: `resume_cwd` below makes `/resume`
-        // and `/r` re-read the index for the live workspace the first time
-        // the picker opens, so the launch path no longer scans it eagerly.
-        .with_resume_cwd(resume_cwd)
+        // Resolve only the paths here; query the index when the picker opens.
+        .with_resume_source(resume_cwd, resume_dir.as_deref())
         .with_alt_screen(!inline)
         .with_mouse_enabled(!disable_mouse_capture)
         .with_markdown_spacing(markdown_spacing)
@@ -17856,6 +17860,44 @@ mod tests {
                 .any(|e| e.role == EntryRole::Error && e.text.contains("no models available")),
             "empty-registry error missing"
         );
+    }
+
+    #[test]
+    fn resume_picker_uses_launch_session_dir_for_both_commands() -> crate::error::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sessions = dir.path().join("saved");
+        let model = PiFtuiModel::new(mpsc::channel().1)
+            .with_pins_dir(dir.path().to_path_buf())
+            .with_resume_source("/demo".to_string(), Some(&sessions));
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        assert!(!sessions.try_exists()?);
+
+        let index = crate::session_index::SessionIndex::for_sessions_root(&sessions);
+        let path = sessions.join("saved.jsonl").display().to_string();
+        let cases = [
+            ("/resume", 1, "saved · 1 msgs"),
+            ("/r", 2, "saved · 2 msgs"),
+        ];
+        for (command, count, expected) in cases {
+            index.upsert_session_meta(crate::session_index::SessionMeta {
+                path: path.clone(),
+                id: "saved".to_string(),
+                cwd: "/demo".to_string(),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                message_count: count,
+                last_modified_ms: 1,
+                size_bytes: 1,
+                name: None,
+            })?;
+            type_str(&mut sim, command);
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            let picker = sim.model().picker.as_ref().expect("session picker");
+            std::assert_eq!(picker.items, [expected]);
+            std::assert_eq!(picker.values.as_slice(), std::slice::from_ref(&path));
+            sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        }
+        Ok(())
     }
 
     #[test]

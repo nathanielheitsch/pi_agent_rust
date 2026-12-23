@@ -1,4 +1,4 @@
-# Fork scope of record (2026-11-28; updated 2026-12-22) - supersedes historical notes below
+# Fork scope of record (2026-11-28; updated 2026-12-23) - supersedes historical notes below
 >
 > The owner's direction is the specification, not the inherited feature set: a compiled Rust
 > Pi that is measurably faster and lighter than the owner's TypeScript setup on daily
@@ -18,14 +18,36 @@
 >    tests together - never to weaken a safety mechanism or add shipped machinery to keep
 >    an inherited design alive.
 
-## Current development checkpoint — 2026-12-22
+## Current development checkpoint — 2026-12-23
 
 [Try the preview](#try-the-development-binary-without-changing-your-usual-pi).
-The local `target/release/pi` is 43,706,752 bytes, SHA-256
-`83a267abe7412c54a2fe4dae93ffd37d924dd243955ac2ac6da2cb0a6c633e2f`.
-Built from `6e3f713f5` plus the session and RPC compaction changes here. The
-full local gate passed all seven lanes (45,410 Rust tests passed, zero failed,
+The local `target/release/pi` is 43,706,768 bytes, SHA-256
+`63e06eef2760f9b7e69a4e3ba6be343632288214d6bbbc913082e959821f158e`.
+Built from `f3ec910ea` plus the picker and session-index changes here. The
+full local gate passed all seven lanes (45,412 Rust tests passed, zero failed,
 33 ignored). This is a development binary, not a distribution build.
+
+**Session picker.** FTUI `/resume` and `/r` now query the directory supplied
+with `--session-dir` on each open. Deletion updates the active session's index.
+Looking up sessions in an empty or missing directory no longer creates a
+database. A directory containing unindexed sessions still goes through normal
+discovery. The WAL regression test checks visibility before and after an
+explicit checkpoint, not just two reopens.
+
+**No measured save speedup.** In 20 alternating Rust-only pairs with two
+additional saves, median first save was 57.6 ms before and 58.7 ms after.
+In ten pairs with 64 additional saves, it was 58.5 and 57.4 ms. Median times
+for the repeated saves in the longer runs were 24.1 and 24.4 ms. The sum of
+save and query times was lower on the new build in 7/20 and 3/10 pairs.
+`session_workload_bench --mode index --append N` checks two current rows
+after the saves. It does not time an empty lookup or the rendered picker.
+See the private `cold-index-HBcTHoe0/RESULTS.md` for traces and methodology.
+
+### Previous saved RPC comparison — 2026-12-22
+
+These pairs used `f3ec910ea` (43,706,752 bytes, SHA-256
+`83a267abe7412c54a2fe4dae93ffd37d924dd243955ac2ac6da2cb0a6c633e2f`),
+not the current preview.
 
 **Saved direct RPC.** Rust returned the first resumed text sooner in 7 of 10
 pairs. TypeScript Pi 1.8.0 reached idle sooner on both turns in all ten.

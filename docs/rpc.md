@@ -333,6 +333,9 @@ The timers skip clock reads when the target is disabled.
   sync. `session_index_upsert` includes the index lock, SQLite thread handoff,
   open with pragmas, operation and close. The `session_index_lock`, `_open`,
   `_apply` and `_close` phases also occur for other index operations.
+  Within `_open`, `session_index_connect` includes the strict driver open
+  and busy timeout; `session_index_journal_mode` measures just the explicit
+  WAL pragma. The driver can already initialize WAL during connect.
 - `rpc_durable_ack` times the post-turn check and acknowledgement of durable
   queued input, not the initial prompt response or the entire finalization.
 

@@ -65,16 +65,17 @@ pub fn sort_pinned_first<T, S: std::hash::BuildHasher>(
     top
 }
 
+pub(super) fn index_for(session_dir: Option<&Path>) -> crate::session_index::SessionIndex {
+    use crate::session_index::SessionIndex;
+    session_dir.map_or_else(SessionIndex::new, SessionIndex::for_sessions_root)
+}
+
 /// The `/resume` picker rows for `cwd`, newest first with pinned sessions
 /// on top and marked, as `(label, session path)`.
 ///
 /// Read from the session index each time, so sessions saved and pins set
 /// during this run show up. Index failures degrade to an empty list.
-pub fn resume_entries(cwd: &str, pins_dir: &Path) -> Vec<(String, String)> {
-    resume_entries_from_index(cwd, pins_dir, &crate::session_index::SessionIndex::new())
-}
-
-fn resume_entries_from_index(
+pub fn resume_entries(
     cwd: &str,
     pins_dir: &Path,
     index: &crate::session_index::SessionIndex,
@@ -143,7 +144,7 @@ mod tests {
     fn resume_picker_reads_current_workspace_and_pins_on_each_open() {
         let dir = tempfile::tempdir().expect("tempdir");
         let index = crate::session_index::SessionIndex::for_sessions_root(dir.path());
-        let rows = || resume_entries_from_index("/demo", dir.path(), &index);
+        let rows = || resume_entries("/demo", dir.path(), &index);
         assert!(rows().is_empty());
 
         for (id, cwd, modified) in [

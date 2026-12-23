@@ -8,20 +8,23 @@
 > The port-all-15 material below is historical reconnaissance, not a work order.
 > Every completion claim requires its named source and evidence; a build is not a speedup.
 
-## Current checkpoint and next steps — 2026-12-22
+## Current checkpoint and next steps — 2026-12-23
 
-The [latest preview](README.md#current-development-checkpoint--2026-12-22)
-passed the full gate and saved RPC qualification. Rust delivered resumed text
-sooner in 7/10 pairs but still lost both prompt-to-idle comparisons in all ten.
-The resumed median fell from 53.7 to 37.6 ms across series. The first poll no
-longer caught finalization in progress in this sample. The interactive results
-below are for an older binary.
+The [latest preview](README.md#current-development-checkpoint--2026-12-23)
+passed the full gate. The picker now respects `--session-dir`. In five traced
+runs, opening a new index took 27.9 ms in the driver versus 0.1 ms for the
+explicit WAL command. The driver may initialize WAL itself. Populated-root
+measurements did not show a save speedup. The last Rust/TypeScript comparison
+was on `f3ec910ea`, not this build.
 
-1. Separate cold database creation from WAL setup (together about 23 ms in
-   three traces). Measure populated roots separately. Keep session syncs,
-   index visibility, generation proofs and turn admission intact.
-2. Recheck interactive edit/resume and picker latency after sustained writes.
-   Deferring checkpoints can shift work there.
+1. Measure schema setup, row update and commit separately inside the index
+   transaction path. Repeat saves spent 11.9 ms in the index update, including
+   7.4 ms in setup and transaction work. Preserve the generation barrier,
+   full sync, immediate visibility and strict multi-process checks.
+2. Check `--session PATH` without `--session-dir`: storage can infer a root
+   while the picker uses the default. Cover workspace changes and deletion,
+   then recheck interactive edit/resume and picker latency after sustained
+   writes. Index query timings alone do not measure the interactive picker.
 3. Evaluate bounded fold archive reuse (`bd-wiw80`) on a fold-heavy fixture.
    The short edit workflow does not exercise it. Keep `bd-wbg2d` open.
 
