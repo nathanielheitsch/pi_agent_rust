@@ -308,3 +308,96 @@ overridden. Check the staged UBS delta and module reachability before commit.
 6. **u16 saturation / >65535 lines.** The slice mechanism is the mitigation;
    the stress extension proves it. Never regress to whole-document text plus a
    `Paragraph::scroll` offset.
+
+## Results — 2026-12-25, `9b121df24`
+
+**Typing no longer slowed down as the hidden history grew in this test.**
+On the longest workload, median keystroke-to-PTY output went from 24.85 ms
+to 1.14 ms. The candidate had the lower per-process median in all 16 pairs
+at each of the three long-session workloads. The short control was close
+(11 of 16 wins). Opening a large session still requires measuring its rows.
+
+### Matched optimized Rust executables
+
+| Messages / paragraphs per older answer | Echo p50 ms, old → new | Echo p95 ms, old → new | Sampled RSS MiB, old → new | Launch to tail ms, old → new |
+|---|---:|---:|---:|---:|
+| 20 / no older answers | 1.27 → 1.19 | 1.54 → 1.46 | 40.2 → 40.3 | 652 → 652 |
+| 1,000 / 5 | 4.45 → 1.17 | 5.71 → 1.47 | 46.7 → 44.3 | 670 → 670 |
+| 4,000 / 5 | 13.96 → 1.21 | 17.80 → 1.50 | 64.8 → 52.5 | 693 → 687 |
+| 4,000 / 35 | 24.85 → 1.14 | 28.49 → 1.43 | 131.6 → 69.9 | 770 → 756 |
+
+Two runs of the PTY command above, each with eight alternating pairs, one
+warmup per binary per workload, identical final 20 messages, 120×40 PTY,
+24 unsent keys 35 ms apart. All 128 measured processes exited successfully.
+Echo percentiles use nearest rank over 384 keys per binary per workload;
+RSS is the median of each process's maximum at 0/8/16/24 keys, **not** a
+continuous peak. Launch is the median time to the transcript marker under
+this harness, not a general startup measurement. The two long/35 echo p50s
+were 24.57 → 1.14 and 25.15 → 1.14 ms. The 21.7× ratio uses unrounded
+pooled p50s. Differences in the earlier exploratory harness are not speedups.
+These runs exclude terminal display latency, model inference and network I/O.
+
+Apple M4 Max, macOS arm64, pinned nightly `908501772`, shared `target/`,
+default features, local `cargo build --locked --release --bin pi`. Baseline
+is the preserved `fd6bc5e15` preview, not the planning checkout. Intervening
+source changes outside this patch are the offline compaction shadow module;
+Cargo profiles and lockfile match. The probe was built in dev, from the
+candidate checkout with unrelated issue metadata dirty. Binary SHA-256:
+
+- `fd6bc5e15`: `c371c1b463016ce4cdc8477b5fb1d9b6908ea4cfe7f61fe029c06bd3964bfbb7`
+- `9b121df24`: `8c41a3a5ad3fd8ef990747aead7834fba4cd12e1c900e0eb67b26baed4077d66`
+
+Two preliminary runs with a symbol-retaining candidate are excluded.
+For the matched build, `DYLD_FALLBACK_LIBRARY_PATH="$(rustc --print sysroot)/lib"`
+and `SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"` applied only to
+the candidate Cargo invocation. Both Mach-O executables have 291 symbol
+entries. The underlying build-tool packaging issue (`bd-q2o1e`) remains open.
+
+### In-process comparisons (unoptimized test profile)
+
+These compare algorithms inside `9b121df24`, **not** optimized executable
+latencies. Medians of eight alternating pairs, normalized per call or per
+256-byte delta. All five ignored probes passed their equality checks.
+
+| Work | Reference | Candidate |
+|---|---:|---:|
+| Warm window, 1,000 / 4,000 messages | 3,490 / 13,826 µs | 5.78 / 5.64 µs |
+| 4,000 messages, append / spinner / grouped read | 13,673 / 13,631 / 13,672 µs | 11 / 11 / 83 µs |
+| Prose, 8 / 32 KiB | 262 / 981 µs | 36 / 33 µs |
+| Inline markup, 8 / 32 KiB | 491 / 1,898 µs | 51 / 52 µs |
+| Fenced code fallback, 8 / 32 KiB | 815 / 3,176 µs | 820 / 3,181 µs |
+| RPC stats, ordinary / folded | 0.772 / 67.00 ms | 0.078 / 67.16 ms |
+
+Request body construction (ms), detached 4,000-message histories, fresh →
+cached. Growth appends two messages. Mixed includes reasoning, tool calls,
+results and signed answers. Each pair compared the full serialized bytes.
+
+| Provider / history | Repeat | Growth | Cold |
+|---|---:|---:|---:|
+| Responses / text | 39.85 → 0.59 | 39.98 → 0.61 | 39.92 → 42.09 |
+| Codex / text | 39.99 → 0.61 | 39.98 → 0.62 | 39.94 → 42.12 |
+| Responses / mixed | 32.80 → 9.80 | 32.89 → 9.82 | 32.84 → 44.68 |
+| Codex / mixed | 32.76 → 9.78 | 32.76 → 9.82 | 32.77 → 44.68 |
+
+Cold mixed construction costs about 36% more; a single subsequent hit more
+than repays that cost on these fixtures. Reuse can be bypassed entirely,
+including for hooks, media, uncertain completion and conservative size
+limits (8,192 messages, 32,768 items, 16 MiB accounted storage). Settlement
+relies on Responses API tags, usage and stop reason, not an explicit flag.
+Fenced-code-only streams and folded stats retain the original work.
+
+### Validation and provenance
+
+`scripts/verify_local.sh` passed all seven lanes on the candidate changes
+before commit, including provider streaming, resize during streaming, scrolled
+tool completion, >65,535 rows, fold resume and active-branch statistics.
+Run directory: `/private/var/folders/t0/g6z9d6f56dq3d6jnxzxxm61h0000gn/T/pi-verify-local.3_62scve`.
+The staged UBS delta and reviewer self-tests passed; whole-file inventory
+is tracked separately as `bd-5xbvz`. The review document exceeded its old
+4 MiB cap. The new 8 MiB cap is boundary-tested; the 10,000-record limit
+and individual finding checks remain in force.
+
+Local evidence: `~/orca/archives/pi_agent_rust/bolt-perf-4qgGlw86/` (`matched1.json`,
+`matched2.json`, `matched-build.log`, `final-probes.log`, `gate1.log`,
+`worker-receipts.txt`). No private histories or remote model calls were
+used for these benchmarks.
