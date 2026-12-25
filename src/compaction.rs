@@ -23,6 +23,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+pub mod shadow;
+
 /// Input cap of the tool-free auxiliary requests (`/btw`, advisor, titles).
 /// Compaction is deliberately not bounded by it; the re-export lets the
 /// integration suite prove that against the real constant.

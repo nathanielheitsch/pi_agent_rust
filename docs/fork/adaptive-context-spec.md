@@ -6,6 +6,10 @@ an opportunity report with unchanged requests, not a paging implementation.
 Later stages depend on measured gates. This is a design, not evidence of a
 quality gain, a live trial, or a change to the default.
 
+[Offline benchmark, revision 1](adaptive-context-benchmark.md): 64/76
+tool-heavy pressure events reached the simulated target. Eager counting
+missed the resource budgets. **Hold before B/C; no live changes.**
+
 Inputs of record, verified against `fa49a78d6`:
 
 - [Fork scope of record](README.md) — native Rust Pi, selected built-ins, no

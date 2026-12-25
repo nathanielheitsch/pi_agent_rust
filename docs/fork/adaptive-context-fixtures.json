@@ -1,0 +1,33 @@
+{
+  "revision": 1,
+  "window": 24576,
+  "reserve": 4096,
+  "recent": 4096,
+  "lines": 104,
+  "patterns": {
+    "g": "native grep", "f": "native find", "l": "native ls",
+    "r": "same complete read; only superseded copies eligible",
+    "a": "distinct active read, protected", "p": "partial read, protected",
+    "e": "error, protected", "s": "spilled preview, protected",
+    "b": "shell, protected", "t": "authored prose, protected"
+  },
+  "toolHeavy": [
+    [101, "single-turn", "gflgfg", 20],
+    [103, "navigation", "flgfl", 19],
+    [107, "repeat-read", "rrgr", 20],
+    [109, "partial-read", "rgpfl", 18],
+    [113, "diagnostics", "fgleg", 17],
+    [127, "spills", "gflsg", 17],
+    [131, "anchors", "agffl", 17],
+    [137, "mixed-shell", "gbglf", 17],
+    [139, "restricted", "gfl", 12],
+    [149, "multi-turn", "flrggl", 21],
+    [151, "all-protected", "abes", 12],
+    [157, "investigation", "gfrglrr", 19]
+  ],
+  "controls": [
+    [163, "text-heavy", "t", 18],
+    [167, "short", "g", 1],
+    [173, "model-switch", "gfl", 15]
+  ]
+}

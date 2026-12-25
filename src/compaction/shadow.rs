@@ -1,0 +1,424 @@
+//! Offline pressure accounting for append-only replay.
+//!
+//! No request construction, archive access, model calls or content-bearing
+//! telemetry. One instance per replay segment;
+//! replace it on any non-append change (including model, schema or branch).
+
+use super::EstimateAccumulator;
+use crate::model::{ContentBlock, Message, StopReason, UserContent};
+use crate::provider::Context;
+use crate::token_count::count_tokens;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
+
+// Price the hypothetical tool, not just its name. Never mount it.
+const READER: &str = r#"{"name":"observation","description":"Inspect, search and retrieve bounded historical tool evidence. Never re-runs a command or grants filesystem access.","parameters":{"type":"object","additionalProperties":false,"required":["op"],"properties":{"op":{"enum":["status","search","peek","pin","unpin"]},"handle":{"type":"string"},"query":{"type":"string"},"kind":{"enum":["read","grep","find","ls"]},"limit":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0}}}}"#;
+
+/// Fixture provenance, supplied separately from untrusted model messages.
+/// Never infer native origin, complete coverage or pin state from a tool name.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Evidence {
+    #[default]
+    Protected,
+    /// One completed, native, unmodified, unpinned lookup, no truncation.
+    Lookup,
+    /// Full native read with edit anchors; only a subsequent complete read of
+    /// the same fixture source may retire the anchor protection.
+    FullRead(u32),
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    BelowThreshold,
+    ReaderUnavailable,
+    NoEligibleBody,
+    EligibleAboveThreshold,
+}
+
+/// Serialized by the offline harness. All strings are closed vocabulary.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextPressureRecord {
+    schema: &'static str,
+    pub generation: u64,
+    pub turn: u64,
+    pub attempt: u64,
+    pub projected_tokens: u64,
+    pub reported_input_tokens: Option<u64>,
+    pub reported_cache_read: Option<u64>,
+    pub reported_cache_write: Option<u64>,
+    pub eligible_tokens: u64,
+    pub protected_tokens: u64,
+    pub threshold: u64,
+    pub landing_target: u64,
+    pub after_tokens: u64,
+    pub would_reduce: bool,
+    pub reduction_reason: Reason,
+    pub batch_count: u8,
+    pub paged_count: usize,
+    pub earliest_changed_message_index: Option<usize>,
+    estimated_prefix_reuse: &'static str,
+    pub reader_tokens: u64,
+    pub retrieval_calls: u64,
+    pub repeat_reads: u64,
+    pub latency_micros: u128,
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    ordinal: usize,
+    end: u64,
+    body: u64,
+    saving: u64,
+}
+
+/// Only counts, ordinals and synthetic source numbers survive an append.
+///
+/// The floor uses the unmasked timeline: selections always leave the most
+/// recent `recent` tokens intact, even when old reads become superseded.
+pub struct Shadow {
+    provider: &'static str,
+    threshold: u64,
+    target: u64,
+    recent: u64,
+    reader: u64,
+    fixed: u64,
+    total: u64,
+    saved: u64,
+    messages: usize,
+    generation: u64,
+    attempt: u64,
+    turn: u64,
+    reported: Option<(u64, u64, u64)>,
+    pending: BTreeMap<usize, (Candidate, bool)>,
+    anchors: HashMap<u32, Candidate>,
+    // Superseded full reads first, then oldest. At most one eligible result
+    // per assistant step: parallel/ambiguous groups are entirely protected.
+    ready: BTreeMap<(bool, usize), Candidate>,
+    eligible: u64,
+    repeat_reads: u64,
+    last: Option<ContextPressureRecord>,
+}
+
+impl Shadow {
+    /// `reserve` includes output and reasoning headroom once. `context` supplies
+    /// the stable prompt/schema only. Pass the initial history to `append`.
+    #[must_use]
+    pub fn new(
+        context: &Context<'_>,
+        provider: &'static str,
+        window: u32,
+        reserve: u32,
+        recent: u32,
+        reader_available: bool,
+    ) -> Option<Self> {
+        let limit = u64::from(window.checked_sub(reserve)?);
+        let threshold = limit * 85 / 100;
+        let target = threshold * 80 / 100;
+        if target == 0 || provider.is_empty() {
+            return None;
+        }
+        let reader = if reader_available {
+            count_tokens(READER, provider)
+        } else {
+            0
+        };
+        let mut fixed = count_tokens(
+            context.system_prompt.as_deref().unwrap_or_default(),
+            provider,
+        );
+        let mut encoded = Vec::new();
+        for tool in context.tools.iter() {
+            let schema = serde_json::json!({
+                "name": tool.name, "description": tool.description, "parameters": tool.parameters
+            });
+            encoded.clear();
+            serde_json::to_writer(&mut encoded, &schema).ok()?;
+            let text = std::str::from_utf8(&encoded).ok()?;
+            fixed = fixed.saturating_add(count_tokens(text, provider));
+        }
+        Some(Self {
+            provider,
+            threshold,
+            target,
+            recent: u64::from(recent),
+            reader,
+            fixed: fixed.saturating_add(reader),
+            total: 0,
+            saved: 0,
+            messages: 0,
+            generation: 0,
+            attempt: 0,
+            turn: 0,
+            reported: None,
+            pending: BTreeMap::new(),
+            anchors: HashMap::new(),
+            ready: BTreeMap::new(),
+            eligible: 0,
+            repeat_reads: 0,
+            last: None,
+        })
+    }
+
+    fn charge(&mut self, message: &Message) {
+        let mut acc = EstimateAccumulator::new();
+        acc.assistant_provider = Some(self.provider);
+        let blocks: &[ContentBlock] = match message {
+            Message::User(user) => {
+                self.turn += 1;
+                self.attempt = 0;
+                match &user.content {
+                    UserContent::Text(text) => {
+                        acc.text.push_str(text);
+                        &[]
+                    }
+                    UserContent::Blocks(blocks) => blocks.as_slice(),
+                }
+            }
+            Message::Assistant(assistant) => {
+                let usage = &assistant.usage;
+                if usage.total_tokens != 0
+                    || usage.input != 0
+                    || usage.cache_read != 0
+                    || usage.cache_write != 0
+                {
+                    self.reported = Some((usage.input, usage.cache_read, usage.cache_write));
+                }
+                assistant.content.as_slice()
+            }
+            Message::ToolResult(result) => {
+                acc.text.push_str(&result.tool_call_id);
+                acc.text.push_str(&result.tool_name);
+                result.content.as_slice()
+            }
+            Message::Custom(custom) => {
+                acc.text.push_str(&custom.content);
+                &[]
+            }
+        };
+        for block in blocks {
+            acc.add_block(block);
+        }
+        // Fixed role/envelope estimate, not a provider usage assertion.
+        self.total = self
+            .total
+            .saturating_add(4)
+            .saturating_add(acc.exact_tokens());
+        self.messages += 1;
+    }
+
+    fn candidate(&self, group: &[Message], evidence: Evidence) -> Option<Candidate> {
+        let [Message::Assistant(assistant), Message::ToolResult(result)] = group else {
+            return None;
+        };
+        let [ContentBlock::ToolCall(call)] = assistant.content.as_slice() else {
+            return None;
+        };
+        let [ContentBlock::Text(text)] = result.content.as_slice() else {
+            return None;
+        };
+        if self.reader == 0
+            || assistant.stop_reason != StopReason::ToolUse
+            || call.id.is_empty()
+            || call.id != result.tool_call_id
+            || call.name != result.tool_name
+            || result.is_error
+            || result.details.is_some()
+            || text.text_signature.is_some()
+            || !matches!(
+                (evidence, call.name.as_str()),
+                (Evidence::Lookup, "grep" | "find" | "ls") | (Evidence::FullRead(_), "read")
+            )
+        {
+            return None;
+        }
+        let body = count_tokens(&text.text, self.provider);
+        if body < 512 {
+            return None;
+        }
+        let ordinal = self.messages - 1;
+        let descriptor = format!(
+            "Historical {} result ({} bytes). Use observation peek handle=obs_{ordinal:032x} to retrieve; not current state.",
+            call.name,
+            text.text.len()
+        );
+        let saving = body.checked_sub(count_tokens(&descriptor, self.provider))?;
+        (saving > 0).then_some(Candidate {
+            ordinal,
+            end: self.total,
+            body,
+            saving,
+        })
+    }
+
+    fn admit(&mut self, candidate: Candidate, ordinary: bool) {
+        self.eligible = self.eligible.saturating_add(candidate.body);
+        self.ready.insert((ordinary, candidate.ordinal), candidate);
+    }
+
+    /// Append exactly one fixture group. No decision until `evaluate`, so a
+    /// request may include multiple new groups. Split groups stay protected.
+    pub fn append(&mut self, group: &[Message], evidence: Evidence) {
+        if group.is_empty() {
+            return;
+        }
+        self.last = None;
+        for message in group {
+            self.charge(message);
+        }
+        if let Some(candidate) = self.candidate(group, evidence) {
+            if let Evidence::FullRead(source) = evidence {
+                if let Some(previous) = self.anchors.insert(source, candidate) {
+                    self.repeat_reads += 1;
+                    self.pending.insert(previous.ordinal, (previous, false));
+                }
+            } else {
+                self.pending.insert(candidate.ordinal, (candidate, true));
+            }
+        }
+        while let Some((_, &(first, ordinary))) = self.pending.first_key_value() {
+            if self.total.saturating_sub(first.end) < self.recent {
+                break;
+            }
+            self.pending.pop_first();
+            self.admit(first, ordinary);
+        }
+    }
+
+    /// Identical retries get the same decision and generation, not another
+    /// opportunity. No object here can write to the original transcript.
+    pub fn evaluate(&mut self) -> ContextPressureRecord {
+        let start = Instant::now();
+        self.attempt += 1;
+        if let Some(last) = &self.last {
+            let mut retry = last.clone();
+            retry.attempt = self.attempt;
+            retry.latency_micros = start.elapsed().as_micros();
+            return retry;
+        }
+        self.generation += 1;
+        let projected = self
+            .total
+            .saturating_sub(self.saved)
+            .saturating_add(self.fixed);
+        let eligible = self.eligible;
+        let mut after = projected;
+        let mut earliest = None::<usize>;
+        let mut count = 0;
+        if projected >= self.threshold {
+            while after > self.target {
+                let Some((_, next)) = self.ready.pop_first() else {
+                    break;
+                };
+                self.eligible = self.eligible.saturating_sub(next.body);
+                self.saved = self.saved.saturating_add(next.saving);
+                after = after.saturating_sub(next.saving);
+                earliest = Some(earliest.map_or(next.ordinal, |old| old.min(next.ordinal)));
+                count += 1;
+            }
+        }
+        let reason = if projected < self.threshold {
+            Reason::BelowThreshold
+        } else if self.reader == 0 {
+            Reason::ReaderUnavailable
+        } else if count == 0 {
+            Reason::NoEligibleBody
+        } else {
+            Reason::EligibleAboveThreshold
+        };
+        let record = ContextPressureRecord {
+            schema: "pi.session.context_pressure.v1",
+            generation: self.generation,
+            turn: self.turn,
+            attempt: self.attempt,
+            projected_tokens: projected,
+            reported_input_tokens: self.reported.map(|u| u.0),
+            reported_cache_read: self.reported.map(|u| u.1),
+            reported_cache_write: self.reported.map(|u| u.2),
+            eligible_tokens: eligible,
+            protected_tokens: projected.saturating_sub(eligible),
+            threshold: self.threshold,
+            landing_target: self.target,
+            after_tokens: after,
+            would_reduce: count != 0,
+            reduction_reason: reason,
+            batch_count: u8::from(count != 0),
+            paged_count: count,
+            earliest_changed_message_index: earliest,
+            estimated_prefix_reuse: if count == 0 {
+                "unchanged"
+            } else {
+                "before_first_change"
+            },
+            reader_tokens: self.reader,
+            retrieval_calls: 0,
+            repeat_reads: self.repeat_reads,
+            latency_micros: start.elapsed().as_micros(),
+        };
+        self.last = Some(record.clone());
+        record
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{Context as _, ensure};
+
+    #[test]
+    fn invalid_limits_and_extreme_windows() -> anyhow::Result<()> {
+        let build = |window, reserve| {
+            Shadow::new(&Context::default(), "fixture", window, reserve, 0, false)
+        };
+        ensure!(build(0, 0).is_none());
+        ensure!(build(1, 0).is_none());
+        ensure!(build(100, 101).is_none());
+        let mut large = build(u32::MAX, 0).context("valid large window")?;
+        large.total = u64::MAX;
+        large.fixed = 200;
+        let record = large.evaluate();
+        ensure!(record.threshold == u64::from(u32::MAX) * 85 / 100);
+        ensure!(record.after_tokens == u64::MAX);
+        ensure!(record.reduction_reason == Reason::ReaderUnavailable);
+        ensure!(!record.would_reduce);
+        Ok(())
+    }
+
+    #[test]
+    fn equality_starts_and_stops_one_batch_then_carries_masks() -> anyhow::Result<()> {
+        let mut plan = Shadow::new(&Context::default(), "fixture", 10_000, 0, 0, true)
+            .context("valid fixture budget")?;
+        plan.total = plan.threshold - plan.fixed - 1;
+        for ordinal in [1, 3] {
+            plan.admit(
+                Candidate {
+                    ordinal,
+                    end: 2000,
+                    body: 1800,
+                    saving: 1700,
+                },
+                true,
+            );
+        }
+        ensure!(!plan.evaluate().would_reduce);
+        plan.total += 1;
+        plan.last = None;
+        let record = plan.evaluate();
+        ensure!(record.after_tokens == record.landing_target);
+        ensure!(record.paged_count == 1);
+        ensure!(record.earliest_changed_message_index == Some(1));
+        let retry = plan.evaluate();
+        ensure!(retry.generation == record.generation);
+        ensure!(retry.attempt == record.attempt + 1);
+        ensure!(retry.after_tokens == record.after_tokens);
+        plan.total += 1;
+        plan.last = None;
+        let next = plan.evaluate();
+        ensure!(next.projected_tokens == record.after_tokens + 1);
+        ensure!(next.eligible_tokens == 1800);
+        ensure!(!next.would_reduce);
+        Ok(())
+    }
+}
