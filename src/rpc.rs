@@ -27646,4 +27646,48 @@ export default function init(pi) {
             }
         }
     }
+
+    #[test]
+    fn session_stats_rechecks_live_path_after_archive_reuse() {
+        let mut session = Session::in_memory();
+        session.append_message(stats_user(&"old prompt text ".repeat(40)));
+        session.append_message(stats_assistant(0, "old reply", false));
+        let fork = session.append_message(stats_user("recent prompt"));
+        session.append_message(stats_assistant(1, "recent reply", false));
+        fold_stats_fixture(&mut session, 1);
+        let cold = assert_stats_match_replay(&session, false);
+        assert_eq!(assert_stats_match_replay(&session, false), cold);
+        let tip = session.append_message(stats_user("newer prompt"));
+        let after = assert_stats_match_replay(&session, true);
+        assert_eq!(after["totalMessages"], 4);
+        assert!(session.navigate_to(&fork));
+        assert_stats_match_replay(&session, false);
+        assert!(session.navigate_to(&tip));
+        let returned = assert_stats_match_replay(&session, true);
+        assert_eq!(returned["tokens"], after["tokens"]);
+        // Both navigations are pending persistence mutations.
+        assert_ne!(
+            returned["pendingMessageCount"],
+            after["pendingMessageCount"]
+        );
+
+        // The suffix must remain live; editing the archived prefix must
+        // still fail integrity checks despite unchanged leaf and entry ids.
+        for index in [3, 1] {
+            let SessionEntry::Message(entry) = &mut session.entries[index] else {
+                unreachable!()
+            };
+            let SessionMessage::Assistant { message } = &mut entry.message else {
+                unreachable!()
+            };
+            message.usage.input = 999;
+            if index == 3 {
+                let stats = assert_stats_match_replay(&session, false);
+                assert_eq!(stats["tokens"]["input"], 999);
+            } else {
+                let error = session_stats(&session, false).unwrap_err();
+                assert!(error.to_string().contains("PI_FOLD_INTEGRITY"));
+            }
+        }
+    }
 }

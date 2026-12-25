@@ -52,7 +52,7 @@ pub struct ContextFoldEntry {
     pub tokens_before: u64,
     pub tokens_after: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    archive: Option<FoldArchive>,
+    archive: Option<Arc<FoldArchive>>,
 }
 
 impl std::fmt::Debug for ContextFoldEntry {
@@ -82,13 +82,33 @@ struct ArchivePayload {
     messages: Vec<(Message, bool)>,
 }
 
+// One decoded projection per session, never the native entries or a copy of
+// the encoded archive. The source and message ceilings in decode still apply.
+// A Weak pins the exact immutable allocation without extending its lifetime;
+// even Arc::make_mut must detach before an archive can be changed.
+#[derive(Default)]
+pub(super) struct ProjectionCache(std::sync::Mutex<Option<CachedProjection>>);
+
+struct CachedProjection {
+    archive: std::sync::Weak<FoldArchive>,
+    first_entry_id: String,
+    source_message_count: usize,
+    messages: Arc<Vec<(Message, bool)>>,
+}
+
+impl std::fmt::Debug for ProjectionCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectionCache").finish_non_exhaustive()
+    }
+}
+
 impl ContextFoldEntry {
     /// Public status projection: no archive bytes or digest escape here.
     pub fn status(&self) -> Value {
         json_status(self)
     }
 
-    fn decode(&self) -> Result<Option<ArchivePayload>> {
+    fn validate_metadata(&self) -> Result<()> {
         if self.schema != 1
             || self.fold_id.is_empty()
             || self.first_entry_id.is_empty()
@@ -102,6 +122,11 @@ impl ContextFoldEntry {
         {
             return Err(integrity());
         }
+        Ok(())
+    }
+
+    fn decode(&self) -> Result<Option<ArchivePayload>> {
+        self.validate_metadata()?;
         match self.operation {
             FoldOperation::Unfold => {
                 if self.archive.is_some() {
@@ -281,7 +306,7 @@ fn reject_media(value: &Value, depth: usize) -> Result<()> {
 
 struct ActiveFold {
     entry: ContextFoldEntry,
-    messages: Vec<(Message, bool)>,
+    messages: Arc<Vec<(Message, bool)>>,
 }
 
 /// One ledger for active messages and bounded LIFO expansion; archives never
@@ -298,7 +323,46 @@ impl FoldReplay {
         fold: &ContextFoldEntry,
         messages: &mut Vec<(Message, bool)>,
     ) -> Result<()> {
-        self.apply_decoded(fold, fold.decode()?, messages)
+        self.apply_cached(fold, messages, None)
+    }
+
+    pub(super) fn apply_cached(
+        &mut self,
+        fold: &ContextFoldEntry,
+        messages: &mut Vec<(Message, bool)>,
+        cache: Option<&ProjectionCache>,
+    ) -> Result<()> {
+        // Keep the base fold across nested overlays. Only immutable archive
+        // decoding is reusable: check the envelope and live prefix every time.
+        let cache = cache.filter(|_| fold.operation == FoldOperation::Fold && fold.depth == 1);
+        if let (Some(cache), Some(archive)) = (cache, &fold.archive)
+            && let Ok(slot) = cache.0.try_lock()
+            && let Some(hit) = slot.as_ref()
+            && hit.archive.ptr_eq(&Arc::downgrade(archive))
+            && hit.first_entry_id == fold.first_entry_id
+            && hit.source_message_count == fold.source_message_count
+            && hit.messages.len() == fold.prefix_message_count
+        {
+            fold.validate_metadata()?;
+            let archived = Arc::clone(&hit.messages);
+            drop(slot);
+            return self.apply_decoded(fold, Some(archived), messages);
+        }
+
+        let archived = fold.decode()?.map(|payload| Arc::new(payload.messages));
+        self.apply_decoded(fold, archived, messages)?;
+        if let (Some(cache), Some(archive), Some(active)) =
+            (cache, &fold.archive, self.stack.last())
+            && let Ok(mut slot) = cache.0.try_lock()
+        {
+            *slot = Some(CachedProjection {
+                archive: Arc::downgrade(archive),
+                first_entry_id: fold.first_entry_id.clone(),
+                source_message_count: fold.source_message_count,
+                messages: Arc::clone(&active.messages),
+            });
+        }
+        Ok(())
     }
 
     // Let source-chain validation compare the native prefix and then move
@@ -306,7 +370,7 @@ impl FoldReplay {
     fn apply_decoded(
         &mut self,
         fold: &ContextFoldEntry,
-        payload: Option<ArchivePayload>,
+        payload: Option<Arc<Vec<(Message, bool)>>>,
         messages: &mut Vec<(Message, bool)>,
     ) -> Result<()> {
         match (fold.operation, payload) {
@@ -318,10 +382,7 @@ impl FoldReplay {
                         .expansion_bytes
                         .checked_add(bytes)
                         .is_none_or(|total| total > MAX_EXPANSION_BYTES)
-                    || !projections_equal(
-                        &messages[..fold.prefix_message_count],
-                        &payload.messages,
-                    )?
+                    || !projections_equal(&messages[..fold.prefix_message_count], &payload)?
                 {
                     return Err(integrity());
                 }
@@ -330,7 +391,7 @@ impl FoldReplay {
                 messages.insert(0, (placeholder(fold), false));
                 self.stack.push(ActiveFold {
                     entry: fold.clone(),
-                    messages: payload.messages,
+                    messages: payload,
                 });
             }
             (FoldOperation::Unfold, None) => {
@@ -354,7 +415,7 @@ impl FoldReplay {
                         .ok_or_else(integrity)?
                         .source_bytes,
                 );
-                messages.splice(..1, active.messages);
+                messages.splice(..1, Arc::unwrap_or_clone(active.messages));
             }
             _ => return Err(integrity()),
         }
@@ -628,7 +689,11 @@ fn validate_source_chains(
                     {
                         return Err(integrity());
                     }
-                    replay.apply_decoded(fold, payload, &mut messages)?;
+                    replay.apply_decoded(
+                        fold,
+                        payload.map(|p| Arc::new(p.messages)),
+                        &mut messages,
+                    )?;
                 }
                 // A lossy transform or a checkpoint/rewind collapse threatens
                 // replay only when it sits INSIDE an archived prefix, where the
@@ -727,7 +792,8 @@ fn validate_retained_fold_path(
             "PI_FOLD_INTEGRITY: a reduction excludes an unclosed context fold from its retained window",
         ));
     }
-    if let Some(error) = Session::rebuild_from_path(path.len(), |index| path[index]).replay_failure
+    if let Some(error) =
+        Session::rebuild_from_path(path.len(), |index| path[index], None).replay_failure
     {
         return Err(Error::session(format!(
             "PI_FOLD_INTEGRITY: session path cannot replay its context folds: {error}"
@@ -1052,11 +1118,11 @@ impl Session {
                     .collect::<Vec<_>>(),
             ),
             tokens_after: 0,
-            archive: Some(FoldArchive {
+            archive: Some(Arc::new(FoldArchive {
                 source_bytes: bytes.len(),
                 sha256: crate::package_manager::hex_encode(&Sha256::digest(&bytes)),
                 encoded: base64::engine::general_purpose::STANDARD.encode(bytes),
-            }),
+            })),
         };
         replay.apply(&fold, &mut projected)?;
         fold.tokens_after = crate::compaction::estimate_model_context_tokens(
@@ -1296,6 +1362,33 @@ mod validation_budget_tests {
         let error = validate_entries(session.header.version, &session.entries)
             .expect_err("adequate budget still checks every retained window");
         assert!(error.to_string().contains("PI_FOLD_INTEGRITY"), "{error}");
+    }
+
+    #[test]
+    fn projection_cache_reuses_only_the_validated_archive() {
+        let mut session = fanout_session(2, 1);
+        ARCHIVE_DECODES.set(0);
+        for _ in 0..2 {
+            session.try_to_messages_for_current_path().unwrap();
+        }
+        assert_eq!(ARCHIVE_DECODES.get(), 1);
+        session.clone().try_to_messages_for_current_path().unwrap();
+        assert_eq!(ARCHIVE_DECODES.get(), 2);
+
+        let SessionEntry::ContextFold(fold) = &mut session.entries[3] else {
+            panic!("expected fold");
+        };
+        fold.schema += 1;
+        assert!(session.try_to_messages_for_current_path().is_err());
+        let SessionEntry::ContextFold(fold) = &mut session.entries[3] else {
+            unreachable!()
+        };
+        fold.schema -= 1;
+        // Same entry, length and recorded digest; different archive bytes.
+        let archive = Arc::make_mut(fold.archive.as_mut().unwrap());
+        archive.encoded.replace_range(..1, "!");
+        assert!(session.try_to_messages_for_current_path().is_err());
+        assert_eq!(ARCHIVE_DECODES.get(), 3);
     }
 
     #[test]

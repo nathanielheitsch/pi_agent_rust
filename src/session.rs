@@ -3057,6 +3057,7 @@ pub struct Session {
     /// (e.g. when using V2 tail hydration).
     v2_message_count_offset: u64,
     lossless_fold_policy: bool,
+    fold_cache: context_fold::ProjectionCache,
 }
 
 impl Clone for Session {
@@ -3091,6 +3092,7 @@ impl Clone for Session {
             v2_sidecar_stale: self.v2_sidecar_stale,
             v2_message_count_offset: self.v2_message_count_offset,
             lossless_fold_policy: self.lossless_fold_policy,
+            fold_cache: context_fold::ProjectionCache::default(),
         }
     }
 }
@@ -3484,7 +3486,7 @@ impl PathRebuildState {
         }
     }
 
-    fn append(&mut self, entry: &SessionEntry) {
+    fn append(&mut self, entry: &SessionEntry, cache: Option<&context_fold::ProjectionCache>) {
         match entry {
             SessionEntry::Message(msg_entry) => {
                 if let Some(message) = session_message_to_model(&msg_entry.message) {
@@ -3504,7 +3506,7 @@ impl PathRebuildState {
                 }
             }
             SessionEntry::ContextFold(fold) => {
-                if let Err(error) = self.folds.apply(fold, &mut self.messages) {
+                if let Err(error) = self.folds.apply_cached(fold, &mut self.messages, cache) {
                     // A corrupt overlay must never expose an un-folded raw
                     // prefix, so the projection is truncated here. The failure
                     // is recorded and reported rather than silently absorbed:
@@ -4050,6 +4052,7 @@ impl Session {
             v2_resume_mode: None,
             v2_sidecar_stale: false,
             v2_message_count_offset: 0,
+            fold_cache: context_fold::ProjectionCache::default(),
         }
     }
 
@@ -4093,6 +4096,7 @@ impl Session {
             v2_resume_mode: None,
             v2_sidecar_stale: false,
             v2_message_count_offset: 0,
+            fold_cache: context_fold::ProjectionCache::default(),
         }
     }
 
@@ -4639,6 +4643,7 @@ impl Session {
             v2_sidecar_stale: false,
             v2_message_count_offset,
             lossless_fold_policy: false,
+            fold_cache: context_fold::ProjectionCache::default(),
         };
         // Admitted graphs must also project: validation sees a fold's ancestors,
         // not a reduction appended after the fold row.
@@ -4713,6 +4718,7 @@ impl Session {
             v2_resume_mode: None,
             v2_sidecar_stale: false,
             v2_message_count_offset: 0,
+            fold_cache: context_fold::ProjectionCache::default(),
         };
         // Admitted graphs must also project: validation sees a fold's ancestors,
         // not a reduction appended after the fold row.
@@ -5069,6 +5075,7 @@ impl Session {
 
         let finalized = finalize_loaded_entries(&mut merged_entries);
         self.entries = merged_entries;
+        self.fold_cache = context_fold::ProjectionCache::default();
         self.leaf_id = if selected_root_before_rehydration {
             None
         } else {
@@ -5382,6 +5389,7 @@ impl Session {
         let previous_leaf = self.leaf_id.clone();
         self.header = header;
         self.entries = entries;
+        self.fold_cache = context_fold::ProjectionCache::default();
         let finalized = finalize_loaded_entries(&mut self.entries);
         self.entry_ids = finalized.entry_ids;
         self.entry_index = finalized.entry_index;
@@ -6375,6 +6383,7 @@ impl Session {
         self.header.parent_session = plan.parent_session;
         self.header.version = plan.header_version;
         self.lossless_fold_policy = plan.lossless_fold_policy;
+        self.fold_cache = context_fold::ProjectionCache::default();
         if let Some(data) = plan.inherited_workdir_binding {
             let id = generate_entry_id(&entry_id_set(&self.entries));
             self.entries.push(SessionEntry::Custom(CustomEntry {
@@ -6560,7 +6569,7 @@ impl Session {
     /// use this; display-only paths may use the infallible accessor above and
     /// inspect [`Self::fold_replay_failure`].
     pub fn try_to_messages_for_current_path(&self) -> Result<Vec<Message>> {
-        let rebuild = self.rebuild_current_path();
+        let rebuild = self.project_current_path(Some(&self.fold_cache));
         if let Some(error) = &rebuild.replay_failure {
             return Err(Error::session(error.to_string()));
         }
@@ -6647,19 +6656,30 @@ impl Session {
     }
 
     fn rebuild_current_path(&self) -> PathRebuildState {
+        self.project_current_path(None)
+    }
+
+    fn project_current_path(
+        &self,
+        cache: Option<&context_fold::ProjectionCache>,
+    ) -> PathRebuildState {
         if self.leaf_id.is_none() {
             return PathRebuildState::with_capacity(0);
         }
 
         if self.is_linear {
-            return Self::rebuild_from_path(self.entries.len(), |idx| &self.entries[idx]);
+            return Self::rebuild_from_path(self.entries.len(), |idx| &self.entries[idx], cache);
         }
 
         let path_entries = self.entries_for_current_path();
-        Self::rebuild_from_path(path_entries.len(), |idx| path_entries[idx])
+        Self::rebuild_from_path(path_entries.len(), |idx| path_entries[idx], cache)
     }
 
-    fn rebuild_from_path<'a, F>(path_len: usize, entry_at: F) -> PathRebuildState
+    fn rebuild_from_path<'a, F>(
+        path_len: usize,
+        entry_at: F,
+        cache: Option<&context_fold::ProjectionCache>,
+    ) -> PathRebuildState
     where
         F: Fn(usize) -> &'a SessionEntry,
     {
@@ -6713,7 +6733,7 @@ impl Session {
             let (preserved_reminders, rewound_reminders) =
                 preserved_stream_reminders(path_len, &entry_at);
             for idx in preserved_reminders {
-                rebuild.append(entry_at(idx));
+                rebuild.append(entry_at(idx), cache);
             }
 
             let mut retained_projection = StreamReminderProjection {
@@ -6748,7 +6768,7 @@ impl Session {
                     }
                 }
                 retained_projection.append(idx, entry);
-                rebuild.append(entry);
+                rebuild.append(entry, cache);
             }
 
             retained_projection.remove_rewound_messages(&mut rebuild, &rewound_reminders);
@@ -6758,7 +6778,7 @@ impl Session {
 
         let mut rebuild = PathRebuildState::with_capacity(path_len);
         for idx in 0..path_len {
-            rebuild.append(entry_at(idx));
+            rebuild.append(entry_at(idx), cache);
         }
         rebuild
     }
@@ -8535,6 +8555,7 @@ fn open_jsonl_blocking_with_entry_limit(
         v2_resume_mode: None,
         v2_sidecar_stale: false,
         v2_message_count_offset: 0,
+        fold_cache: context_fold::ProjectionCache::default(),
     };
     // Admitted graphs must also project: validation sees a fold's ancestors,
     // not a reduction appended after the fold row.

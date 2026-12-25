@@ -401,3 +401,53 @@ Local evidence: `~/orca/archives/pi_agent_rust/bolt-perf-4qgGlw86/` (`matched1.j
 `matched2.json`, `matched-build.log`, `final-probes.log`, `gate1.log`,
 `worker-receipts.txt`). No private histories or remote model calls were
 used for these benchmarks.
+
+## Follow-up — 2026-12-25, bd-vpiqe
+
+Compared the Rust implementation at `13c05c617` with the follow-up on
+`cf27e16d3` using the same three offline probes in the unoptimized test
+profile. After the gate finished, ran candidate, baseline, baseline, candidate
+serially on the same Mac. Each run alternated fresh and optimized paths for
+eight pairs. These are the medians of **16 optimized samples per version**,
+not a comparison against TypeScript, network latency or release builds.
+All four runs passed the full-render, replay and request-byte checks.
+
+| Work | Before | After | Speedup |
+|---|---:|---:|---:|
+| Repeated closed Rust fences, 8 KiB, per 256-byte update | 823 µs | 70.2 µs | 11.7× |
+| Same, 32 KiB | 3,222 µs | 70.5 µs | 45.7× |
+| Repeated folded RPC stats, 4,000 messages, per call | 67.36 ms | 14.54 ms | 4.63× |
+| Responses mixed, repeat / append | 9.86 / 9.88 ms | 1.66 / 1.67 ms | 5.94× / 5.90× |
+| Codex mixed, repeat / append | 9.84 / 9.90 ms | 1.66 / 1.72 ms | 5.94× / 5.74× |
+| Responses / Codex mixed, cold | 45.05 / 45.30 ms | 36.66 / 36.72 ms | 1.23× / 1.23× |
+
+- Streaming commits independent triple-backtick blocks followed by a blank
+  line. An open block still renders as a whole. Ambiguous delimiters,
+  references and special renderers retain the conservative fallback. At
+  32 KiB, prose and inline markup stayed near 33 and 52 µs per update.
+- A session can reuse one validated base archive projection (up to 4 MiB
+  source JSON and 4,096 projected messages, not a heap-size guarantee).
+  The cache matches the exact immutable archive allocation and relevant
+  metadata. Live prefix comparison, suffix replay and persistence reporting
+  still run. Clones start cold. Ordinary stats stayed near 76 µs per call.
+- Detached thinking and tool blocks compare individual fields instead of
+  re-encoding whole blocks. Tool arguments still compare exact serialized
+  bytes. Cold mixed requests take about 19% less time than before, but
+  still about 12% more than fresh construction without caching (~32.7 ms).
+  Text-only cold construction stayed near 42 ms.
+
+Reproduce at each revision using the pinned nightly and the shared target:
+
+```sh
+cargo test --locked --lib -- --ignored --test-threads=1 --nocapture \
+  long_session_perf_streaming_layout long_session_perf_responses_input \
+  long_session_perf_rpc_get_session_stats
+```
+
+`scripts/verify_local.sh` passed all seven lanes on the rerun
+(`pi-verify-local.f4l18z48`). The sole first-run failure was an unrelated
+batch-drain timing assertion (`bd-c8163`); it passed 12 isolated runs and
+the unchanged full rerun. Local evidence:
+`~/orca/archives/pi_agent_rust/bolt-followup-t8HfrFxy/` (`paired2.log`,
+`base{2,3}.log`, `final{2,3}.log`, `gate{1,2}.log`, `retry.log`,
+`delta3.log`, `worker-receipts.json`).

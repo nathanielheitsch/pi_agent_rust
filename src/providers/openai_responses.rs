@@ -1961,6 +1961,15 @@ pub(crate) fn extract_chatgpt_account_id(token: &str) -> Option<String> {
 // (e.g. -0.0 and 0.0 have different wire spellings).
 enum BlockWitness {
     Text(Box<str>, Option<Box<str>>),
+    // Avoid re-encoding large reasoning signatures on detached CLI histories.
+    Thinking(Box<str>, Option<Box<str>>),
+    ToolCall {
+        id: Box<str>,
+        name: Box<str>,
+        arguments: Box<[u8]>,
+        thought_signature: Option<Box<str>>,
+    },
+    // Defensive fallback if eligibility expands to other block types.
     Other(Box<[u8]>),
 }
 
@@ -1971,6 +1980,16 @@ impl BlockWitness {
                 text.text.as_str().into(),
                 text.text_signature.as_deref().map(Into::into),
             ),
+            ContentBlock::Thinking(t) => Self::Thinking(
+                t.thinking.as_str().into(),
+                t.thinking_signature.as_deref().map(Into::into),
+            ),
+            ContentBlock::ToolCall(call) => Self::ToolCall {
+                id: call.id.as_str().into(),
+                name: call.name.as_str().into(),
+                arguments: serde_json::to_vec(&call.arguments)?.into_boxed_slice(),
+                thought_signature: call.thought_signature.as_deref().map(Into::into),
+            },
             _ => Self::Other(serde_json::to_vec(block)?.into_boxed_slice()),
         })
     }
@@ -1981,6 +2000,25 @@ impl BlockWitness {
                 text.as_ref() == current.text.as_str()
                     && signature.as_deref() == current.text_signature.as_deref()
             }
+            (Self::Thinking(thinking, signature), ContentBlock::Thinking(current)) => {
+                thinking.as_ref() == current.thinking.as_str()
+                    && signature.as_deref() == current.thinking_signature.as_deref()
+            }
+            (
+                Self::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    thought_signature,
+                },
+                ContentBlock::ToolCall(current),
+            ) => {
+                id.as_ref() == current.id.as_str()
+                    && name.as_ref() == current.name.as_str()
+                    && thought_signature.as_deref() == current.thought_signature.as_deref()
+                    && serde_json::to_vec(&current.arguments)
+                        .is_ok_and(|encoded| encoded.as_slice() == arguments.as_ref())
+            }
             (Self::Other(bytes), _) => {
                 serde_json::to_vec(block).is_ok_and(|encoded| encoded.as_slice() == bytes.as_ref())
             }
@@ -1990,7 +2028,20 @@ impl BlockWitness {
 
     fn heap_bytes(&self) -> usize {
         match self {
-            Self::Text(text, signature) => text.len() + signature.as_deref().map_or(0, str::len),
+            Self::Text(text, signature) | Self::Thinking(text, signature) => {
+                text.len() + signature.as_deref().map_or(0, str::len)
+            }
+            Self::ToolCall {
+                id,
+                name,
+                arguments,
+                thought_signature,
+            } => {
+                id.len()
+                    + name.len()
+                    + arguments.len()
+                    + thought_signature.as_deref().map_or(0, str::len)
+            }
             Self::Other(bytes) => bytes.len(),
         }
     }
@@ -3449,6 +3500,63 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // Each field must invalidate reuse even when the projection happens to
+    // omit it. An unchanged detached copy must then hit the replacement.
+    #[test]
+    fn responses_reuse_witnesses_detect_detached_field_mutations() {
+        let provider = OpenAIResponsesProvider::new("gpt-test");
+        let options = StreamOptions::default();
+        let mut context = Context::owned(
+            None,
+            vec![
+                input_user("run"),
+                settled_input(vec![
+                    ContentBlock::Thinking(ThinkingContent {
+                        thinking: "reasoning text".into(),
+                        thinking_signature: Some(
+                            json!({"type":"reasoning","id":"rs_1"}).to_string(),
+                        ),
+                    }),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "call_1|fc_1".into(),
+                        name: "echo".into(),
+                        arguments: json!({"value": -0.0}),
+                        thought_signature: Some("fc_1".into()),
+                    }),
+                ]),
+            ],
+            vec![],
+        );
+        check_reuse(&provider, &context, &options, 0);
+        for field in 0..6 {
+            let Message::Assistant(message) = &mut context.messages.to_mut()[1] else {
+                unreachable!()
+            };
+            let [
+                ContentBlock::Thinking(thinking),
+                ContentBlock::ToolCall(call),
+            ] = Arc::make_mut(message).content.as_mut_slice()
+            else {
+                unreachable!()
+            };
+            match field {
+                0 => thinking.thinking.push('!'),
+                1 => thinking.thinking_signature = None,
+                2 => call.id = "call_2|fc_2".into(),
+                3 => call.name = "read".into(),
+                // Equal JSON numbers, different wire bytes (-0.0 vs 0.0).
+                4 => call.arguments = json!({"value": 0.0}),
+                _ => call.thought_signature = None,
+            }
+            check_reuse(&provider, &context, &options, 0);
+            let Message::Assistant(message) = &mut context.messages.to_mut()[1] else {
+                unreachable!()
+            };
+            *message = Arc::new((**message).clone());
+            check_reuse(&provider, &context, &options, 2);
         }
     }
 
