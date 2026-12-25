@@ -117,6 +117,15 @@ first-pressure catch-up. `bd-97nmy` tracks outstanding paired surface traces
 and broader fixtures. No quality claim or default change without those checks
 and the later model-specific trial. Do not relax eligibility to improve the score.
 
+## Verification
+
+The full local gate passed all seven lanes on an isolated checkout of
+`8fb8ae1c7` (run `pi-verify-local.riac6j5n`: 45,429 tests passed, zero failed,
+34 ignored). A fresh build of that commit reproduced the 258 paired attempts
+and all 15 scenarios' counts and estimated savings. Resource timings above
+are from the pre-commit candidate, before a documentation lint fix and an
+explicit lock drop after recording the request digest.
+
 ## Reproduce
 
 Use the pinned nightly on `PATH` and the shared Cargo target, outside a gate run.
