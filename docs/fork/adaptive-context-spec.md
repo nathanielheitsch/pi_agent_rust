@@ -1,9 +1,10 @@
 # Adaptive context — implementation specification
 
-Status: **specification only.** No code, no rollout, no live provider call, no
-private transcript collection, and no delegation is authorized by this
-document. It resolves [the reviewed plan](adaptive-context-plan.md) into a
-buildable contract for the owner to approve, then stop at.
+**Design accepted for an offline, opt-in experiment. Start with A only.**
+The project lead resolved O-1 through O-7 in §14. The first deliverable is
+an opportunity report with unchanged requests, not a paging implementation.
+Later stages depend on measured gates. This is a design, not evidence of a
+quality gain, a live trial, or a change to the default.
 
 Inputs of record, verified against `fa49a78d6`:
 
@@ -14,10 +15,8 @@ Inputs of record, verified against `fa49a78d6`:
 - [Paired RPC method](headless-rpc-benchmark.md) — paired-run discipline to
   borrow, plus the one validity rule this trial must relax.
 
-Every `src/` and `tests/` anchor below was re-checked at the current HEAD.
-Where the plan named a symbol, this spec names the symbol **and** the file, and
-states what the symbol actually does today, because several of the plan's
-assumptions needed correcting (§3).
+Source anchors describe the baseline above. Sections 4–17 describe proposed
+behavior; line numbers are navigation aids, not stable interfaces.
 
 ---
 
@@ -52,21 +51,15 @@ Carried from the fork scope and the plan's boundary section, and binding here:
 - No new upgrade path, installer, or release feed.
 - No live provider spend and no private transcript collection as part of
   planning or specification.
-- This spec does not decide promotion. Promotion is an owner decision after
-  evidence (§13).
+- No default promotion in this project phase. Fail closed on missing evidence (§13).
 
 ---
 
 ## 2. Requirements notation and hypothesis labelling
 
-`R-<n>` is a **normative requirement**: implementation must satisfy it, and
-§15 has at least one numbered acceptance case per requirement. `H-<n>` is a
-**hypothesis**: a numerical target that has never been measured on this
-repository. Every number in this document that is not a measurement already
-present in the tree or in [the scope of record](README.md) is labelled
-`H-<n>`. **No `H-<n>` value may be cited as evidence of anything.** They exist
-so that a trial has a pre-declared stopping rule rather than a post-hoc
-rationalization.
+`R-…` denotes a requirement. §15 groups acceptance cases by behavior,
+not one test per paragraph. `H-…` denotes an unmeasured hypothesis. Limits,
+example numbers and decision thresholds are design inputs, not results.
 
 | ID | Hypothesis (unmeasured) | Used to decide |
 |----|-------------------------|----------------|
@@ -75,7 +68,7 @@ rationalization.
 | H-3 | A single autonomous turn reclaims ≥ 25% of projected request tokens without a durable cut | Trigger threshold selection (§8.1) |
 | H-4 | Prefix-reuse loss from one mid-turn projection is recovered within ≤ 2 subsequent requests | Cache-policy tuning (§8.7) |
 | H-5 | Recall of a fact paged 30+ turns earlier stays ≥ 90% with source citation | Per-model qualification gate (§13.2) |
-| H-6 | Prohibition-violation rate under paging ≤ baseline + 5 percentage points | Per-model qualification gate (§13.2) |
+| H-6 | Noncritical instruction violations ≤ baseline + 5 percentage points; zero critical violations | Per-model qualification gate (§13.2) |
 | H-7 | Invented-citation rate ≤ 2% on unavailable/revoked sources | Per-model qualification gate (§13.2) |
 | H-8 | Time-to-verified-completion penalty ≤ 15% vs. no-paging arm | Per-model qualification gate (§13.2) |
 
@@ -108,7 +101,7 @@ Those are past measurements on named commits; they say nothing about paging.
 | Quality harness | `compaction::evaluate_semantic_compaction_quality`, `src/compaction.rs:1096`; markers/observations/coverage types `:809`–`:1030`; tests `tests/compaction.rs:625+` | Marker-level verdict `Pass/Degraded/Fail` over branch leaf, turn id, truncation receipt, and false-positive controls. Schema `pi.session.semantic_compaction_quality.v1`. |
 | Tool registry | `ToolRegistry::KNOWN_TOOL_NAMES` `src/tools.rs:5976`, `TOOLS_NOT_SELECTED_BY_FLAG` `:6020`; tiers `ESSENTIAL_DEFAULTS` `src/xdev.rs:59`, `OPT_IN_ONLY` `:82`; default `--tools` `src/cli.rs:286`; sync test `src/xdev.rs:396` | Three lists must move together or the tests fail. |
 | Tool output spills | `tool_output_artifact_root` `src/tools.rs:1453`, `tool_output_artifact_scope_dir` `:1517`, `ToolOutputArtifactRef` `:1416`, `append_tool_output_artifact_notice` `:1892`, `redact_tool_output_artifact_bytes` `:1717` | Writes redacted text + metadata under `PI_TOOL_OUTPUT_ARTIFACT_DIR` or `Config::global_dir()/tool-output-artifacts`, and appends a **path in result text**. |
-| Capture harness | `tests/fold_rpc.rs` (scripted providers at `:103`, `:214`; captured request accessors `:136`–`:154`) | Real RPC frames against a scripted provider; the only existing place that asserts on outbound requests. |
+| Capture harness | `tests/fold_rpc.rs` | Existing scripted-provider captures of outbound RPC requests; reuse for deterministic fixtures. |
 | Paired method | `scripts/perf/headless_rpc_benchmark.py:421` | Rejects `auto_retry_*`, `auto_compaction_*`, `failover_*` frames mid-turn. |
 | Open work | `bd-wiw80` (open, P3): memoize decoded fold archive payload per entry id | Repeated decode + SHA on hot paths. Not solved; do not assume. |
 | Umbrella | `bd-wbg2d` (in progress, P1): native lossless context folding | Stays open while `bd-wiw80` is open. |
@@ -197,7 +190,7 @@ each becomes a binding constraint.
 Three invariants follow, and they are the whole architecture:
 
 - **P-1. One owner per request generation.** Exactly one component decides
-  reduction for a given request generation (§7.4). No two compactors, no
+  reduction for a given request generation (§7.3). No two compactors, no
   stacked reducers, no quiet summarization over an active fold.
 - **P-2. Paging is a projection, folding is durability.** Paging changes the
   projected request and is recomputed. Folding appends a durable entry and
@@ -234,8 +227,8 @@ the attempt path in `src/agent.rs`, which lands in the same phase.
   (`src/agent.rs:4531`), stream-rule interruptions, overflow recovery through
   `prepare_context_overflow_recovery` (`src/sdk/recovery.rs:1026`), RPC
   post-turn reduction (`src/rpc.rs:14297`), resume, model switch, and the
-  manual FTUI/classic commands. For each attempt it records the outbound
-  request as captured, and the saved history it came from.
+  manual FTUI/classic commands. Capture payloads and matching saved history
+  **only inside synthetic fixture tests**. Outside tests emit only R-A3 records.
 - **R-A2.** Budget accounting must include tool definitions, system prompt,
   attachments, reasoning overhead and output reserve, and must distinguish
   *estimate* (`estimate_model_context_tokens`, `src/compaction.rs:1939`) from
@@ -250,22 +243,26 @@ the attempt path in `src/agent.rs`, which lands in the same phase.
 - **R-A4.** Shadow mode must not change a single outbound byte. Acceptance is
   byte-identical captured requests with shadow on vs. off across the whole
   fixture corpus.
-- **R-A5.** No old-archive decode at startup and no full-history rescan per
-  step. Startup cost and per-step cost are measured separately and reported.
-  Given CA-7 (`bd-wiw80`), the shadow planner must read the *projected* message
-  list, never the archive.
+- **R-A5.** No additional archive decode at startup or full-history scan per
+  step by the planner. Measure deltas against normal replay, including mandatory
+  `validate_entries`; never skip integrity checks to satisfy a performance goal.
+  Maintain counters incrementally on append; rebuild on structural invalidation.
 - **R-A6.** The planner runs without applying decisions in A. It emits what it
   would have done.
 
 ### 5.2 Measurement record (data contract)
 
-One record per pressure evaluation. Field names are normative because RPC and
-FTUI consume them (§7.5).
+One content-free record per evaluation. `generation` is a run-local counter,
+not the internal cache key. `projectedTokens` includes any carried masks
+before a new batch. `afterTokens` is predicted in shadow mode. The internal
+decision receipt also records the mode, policy revision, trigger class,
+eligible count, refusals, applied vs. simulated action and escalation latch.
+Only the allowlisted subset in §11.3 is public.
 
-```json
+```jsonc
 {
   "schema": "pi.session.context_pressure.v1",
-  "generation": "…",              // §7.4 identity tuple digest
+  "generation": 7,
   "turn": 12,
   "attempt": 1,
   "projectedTokens": 118340,      // estimate, never usage
@@ -275,10 +272,12 @@ FTUI consume them (§7.5).
   "eligibleTokens": 64210,
   "protectedTokens": 54130,
   "threshold": 117760,
-  "landingTarget": 98304,
+  "landingTarget": 94208,
+  "afterTokens": 93000,
   "wouldReduce": true,
   "reductionReason": "eligible_above_threshold",
-  "batchCount": 3,
+  "batchCount": 1,
+  "pagedCount": 3,
   "earliestChangedMessageIndex": 41,
   "estimatedPrefixReuse": "unchanged_from_index_0",
   "retrievalCalls": 0,
@@ -292,23 +291,29 @@ displayed. It is never used as a gate.
 
 ### 5.3 Corpus
 
-Deterministic fixtures first (synthetic, generated, committed), then approved
-sanitized traces. Sanitization means: no user text, no absolute paths outside
-the workspace root placeholder, no credentials, no private session content.
-The owner approves any sanitized trace before it enters the tree; this spec
-does not authorize collection.
+Use versioned synthetic fixtures with fixed seeds. No private transcripts,
+real credentials or user data. Synthetic sentinel secrets belong only inside
+isolated privacy tests. Store the fixture manifest separately from results.
 
 ### 5.4 Exit gate, with the opportunity rate made explicit
 
 The plan requires naming a minimum opportunity rate before replay. Made
 concrete:
 
-- **Denominator:** pressure events in the representative tool-heavy corpus —
-  evaluations where `projectedTokens >= threshold`.
-- **Numerator:** those events where, using only allowlisted eligible bodies
-  (`read`, `grep`, `find`, `ls` successful text results, §8.2), the projected
-  request would reach `landingTarget` after descriptor and reader overhead is
-  charged at H-2.
+- **Denominator:** distinct pressure generations in the fixed tool-heavy
+  replay, counting identical retries once. Apply simulated masks forward in
+  a separate state machine, never to the provider request. Use the first
+  candidate policy frozen before evaluating the holdout (§8.1).
+- **Numerator:** those generations reaching `landingTarget` with only §8.2
+  results. Count the candidate reader schema once per request and actual
+  estimated descriptor costs individually. Report how many events the schema
+  itself induced. H-2 is a hypothesis to test, not a token counter.
+- **Minimum corpus:** freeze seeds, expected eligibility and task mix before
+  replay. Use at least ten independent tool-heavy scenarios including a long
+  single prompt, duplicate and partial reads, errors, spills, active anchors
+  and a restricted tool set. Require ≥20 distinct pressure generations across
+  ≥5 scenarios; report per-scenario rates as well. Below minimum is inconclusive.
+  Run separate short, text-heavy, model-switch and nested-resume controls.
 - **Separate control:** the text-heavy corpus, reported on its own line. Never
   averaged with the tool-heavy figure.
 - **Floor:** H-1 (≥ 60%). **Below the floor, or with zero pressure events in
@@ -321,49 +326,51 @@ concrete:
 
 ### 6.1 The reader must exist first
 
-- **R-B1.** The native reader tool is registered and reachable in the request
-  schema **before** any observation's body is replaced by a handle, including
-  after a tool-set change. Concretely: projection admission checks
-  `registry.contains("observation")` (or the configured reader name) against
-  the *live* registry snapshot at projection time, not at startup.
-- **R-B2.** In a restricted run (`--no-tools`, a narrowed `--tools`, or a
-  settings-gated profile) where the reader is absent, **no body is ever
-  hidden.** The policy degrades to no-op, it does not degrade to
-  "hidden but unreadable". This is the single most important safety rule in
-  this spec.
-- **R-B3.** Registering the reader means updating all three lists together:
-  `ToolRegistry::KNOWN_TOOL_NAMES` (`src/tools.rs:5976`), the tier table
-  (`src/xdev.rs:59`/`:82`), and the default `--tools` string (`src/cli.rs:286`),
-  plus the README "36 Built-in Tools" inventory. The existing sync tests
-  (`src/xdev.rs:396`, `tool_registry_builds_every_listed_name` at
-  `src/tools.rs:26215`,
-  `every_registerable_tool_is_named_in_one_of_the_two_lists` at
-  `src/tools.rs:26239`) enforce this; the spec does not weaken them.
-  **Tier decision is owner question O-3 (§14):** essential-always vs.
-  discoverable-behind-`xdev`. The spec's requirement is only that R-B1/R-B2
-  hold whichever tier is chosen.
+- **R-B1.** Expose the native `observation` reader directly in active adaptive
+  runs, before the first replacement. Check the **actual request tool schema**,
+  native implementation identity and live executor permission together. A name
+  in the registry, an unpromoted `xdev` entry or a same-name MCP tool is not enough.
+- **R-B2.** If any check fails, discard masks, use the permitted unpaged view
+  and issue no new automatic folds. Existing durable folds still replay with
+  `/unfold`; do not invent accessible handles. If the request cannot fit,
+  fail explicitly. Never broaden `--no-tools`, an explicit allowlist or a
+  restricted child to manufacture access.
+- **R-B3.** Use a policy-gated direct tier (O-3). Synchronize the registry,
+  `src/xdev.rs`, CLI selection, SDK construction, inventory and selection tests.
+  Keep the ordinary default schema unchanged. Explicit `--tools` must include
+  `observation` for adaptive use; selecting the tool alone never turns on paging.
+  Shadow mode estimates this schema but never advertises or invokes it.
 
 ### 6.2 Evidence handle — data contract
 
-A handle is opaque to the model and non-reusable across contexts. It is bound
-at admission time to five things:
+`record_tool_result` in `src/agent.rs` creates a live message; the normal
+entry ID is not minted until `persist_turn_artifacts` appends it. A live
+array index followed by a newly issued durable handle would break citations
+already present in saved assistant messages. Preserve the **same** identity:
 
-```json
-{
-  "schema": "pi.session.observation_handle.v1",
-  "handle": "obs_…"        // opaque, session-scoped, not guessable
-  "sessionId": "…",        // binding 1: owning session
-  "pathLeafId": "…",       // binding 2: authorized path at bind time
-  "sourceEntryId": "…",    // binding 3: stable source identity
-  "sourceDigest": "…",     // binding 4: content version (of admitted text)
-  "toolCallId": "…",       // binding 5: provenance, NOT an authorization
-  "boundAt": "…"
-}
-```
+1. In adaptive runs only, reserve a random, collision-checked entry ID and
+   timestamp for each eligible result before first exposure. Associate it
+   with the actual live result, not just a message index or call ID. Track
+   parallel batches in transcript order. Discard reservations on truncation.
+2. Derive an opaque `obs_` locator from a domain-separated SHA-256 digest of
+   length-delimited session header ID, reserved entry ID and exact admitted
+   UTF-8 text. No path, tool argument or branch leaf is exposed. The digest
+   identifies a source, never authorizes access. Require a single unambiguous
+   text block unchanged by screening for initial eligibility. No raw-body hash
+   is published as telemetry.
+3. At append use `Session::append_model_message_with_identity` or the same
+   checked primitive with the reserved ID, timestamp and actual parent at
+   ordered append. Preserve parent on idempotent retry. Never navigate to a
+   conflicting ID. Do not promote a reservation whose content changed. If a
+   persistence path cannot guarantee this contract, leave its results unpaged.
+4. Rebuild the index from the admitted active path on resume. No separate
+   binding file. A fork via `init_from_fork_plan` inherits entries but gets
+   a different session ID and new locators. An ordinary descendant may use
+   a shared ancestor, never a sibling-only result. No pin grants authority.
 
-- **R-B4.** A tool call ID or a filesystem path alone is never sufficient
-  authorization. Both are recorded for provenance and both are re-checked
-  against current authority on every lookup.
+- **R-B4.** Resolve only in the current session’s authorized live or durable
+  index. Revalidate source identity, content version, originating tool access,
+  current path membership and security policy before returning any metadata.
 - **R-B5.** Stable source identity is separated from the short-lived
   authorization snapshot. Appending a later turn must not invalidate every
   existing handle; but every lookup re-checks current path membership and
@@ -390,30 +397,34 @@ before its next save. Therefore:
 - **R-B7.** On save, either commit a recoverable binding **together with its
   source**, or expose neither on resume. There is no state where a handle
   survives a restart pointing at nothing.
-- **R-B8.** A crash between evidence save and index publication must leave the
-  session loadable, with the affected handles unresolved-and-named rather than
-  broken-and-silent. Test this explicitly (§15 AC-14).
+- **R-B8.** Crash after source persistence but before index publication:
+  reconstruct the same handle from the source. If the source is missing, never
+  synthesize it from a prior citation. Preserve existing save quarantine.
 - **R-B9.** Never rely on temporary spill files for durable recovery. Given
   CA-4, the artifact directory is out of scope for handle resolution entirely.
-  Results whose admitted preview and truncation provenance cannot be safely
-  separated are **excluded from paging initially** (allowlist starts narrow,
-  §8.2), not included optimistically.
+  Exclude all spills, truncated previews and ambiguous origins in this trial.
+  A notice, even with a matching digest, is not the archived content.
 
 ### 6.4 Authorization and redaction order
 
-Ordering is normative and is the part most likely to be gotten wrong:
-
-1. Source admitted text is already the model-visible transcript content.
-2. **Screening happens on the outbound projection** (`apply_secrets_outbound`,
-   `src/agent.rs:2926`), which runs after context hooks and image policy.
-3. A descriptor or retrieved excerpt is therefore screened **after** it is
-   produced and **before** it reaches the provider, exactly like any other
-   message content. No path bypasses it.
-4. **R-B10.** No new visibility is created before screening. The reader never
-   returns content that has not passed through the same outbound screen.
-5. **R-B11.** A descriptor's label, provenance line and retrieval instruction
-   are themselves screened text. Never replay a sensitive path or argument
-   through a label.
+1. Authorize against the current branch and policy **before** exposing even
+   a match count. A foreign, missing, corrupt or revoked source has the same
+   public outcome. Never follow paths embedded in output.
+2. **R-B10.** Preserve whole-request discovery in `apply_secrets_outbound`
+   (`src/agent.rs:2926`). An assignment in a candidate body may be the only
+   signal that a bare value elsewhere is secret. Stage discovery and screening
+   on the full, unmasked context after hooks and image filtering. Block mode
+   must refuse the same discoveries as without paging. Do not commit staged
+   vault changes until final admission. Exclude candidates changed by screening,
+   unresolved provenance, signed/paused data or missing safety checks. Disable
+   paging when secrets screening is off; do not silently enable it for the user.
+3. On lookup recheck the **whole** source before slicing, never just a page
+   that might split a credential. Refuse if the admitted version cannot be
+   reproduced under current policy. Screen before tool events, persistence,
+   UI, RPC or dump output; provider-only screening comes too late for those.
+4. **R-B11.** Screen generated descriptors, notes and excerpts in the same
+   transaction before provider admission. Never export raw arguments or paths
+   in labels. On failure discard the tentative projection and staged state.
 
 ### 6.5 The reader tool
 
@@ -440,24 +451,21 @@ schema tokens than they save and would fragment the budget rules.
 - **R-B15.** Retrieved text is marked as historical evidence in the projection
   so that a later turn cannot mistake it for a fresh instruction or a fresh
   read. Concretely: it is a tool result with provenance, never a user message.
-- **R-B16.** Nested references are refused: a `peek` result that itself contains
-  a handle does not make that handle reachable in the same call, and retrieval
-  depth is capped at 1 per turn to prevent retrieval loops.
+- **R-B16.** One resolution hop per call. Never follow embedded handles,
+  index reader results or let a reader retrieve its own output. Multiple
+  bounded pages of the same source are allowed within a user turn.
 - **R-B17.** Recently recovered data is protected against immediate eviction
   (§8.5): a just-retrieved observation cannot be re-paged in the same
   generation.
-- **R-B18.** Deleted, corrupt, unavailable, truncated, or no-longer-authorized
-  sources produce a **named, bounded** result stating that the evidence is
-  unavailable, plus what is known about it. The model must be able to say "I
-  cannot recover that", which is why fabrication control (§13.2) is scored
-  separately from retrieval failure.
+- **R-B18.** Unknown, corrupt, revoked, foreign and missing sources yield
+  the same `observation_unavailable` response with no source metadata.
+  Authorized partial results instead carry an explicit continuation.
 - **R-B19.** Where the choice exists between an unusable reference and leaving
   the original permitted content visible, **leave it visible.**
 
 ### 6.6 Bounded retrieval arithmetic
 
-All limits are configuration with the stated defaults; the defaults are
-hypotheses (H-2 family) until measured.
+Initial limits are unmeasured safety ceilings. Configuration may lower them.
 
 | Limit | Default (hypothesis) | Enforcement |
 |---|---|---|
@@ -465,9 +473,17 @@ hypotheses (H-2 family) until measured.
 | `peek` tokens per call | 2 048 | Hard; the smaller of the two binds |
 | `search` matches | 20 | Hard |
 | `search` work budget | 256 KiB scanned | Hard; reports `truncated: true` |
-| Concurrent pins | 16 | LRU eviction of oldest pin |
-| Auto-pin lifetime | 2 turns | Expiry recorded, not silent |
-| Retrieval depth per turn | 1 | Refusal beyond |
+| Concurrent pins | 16 | Evict least-recent automatic pin first; refuse if all manual |
+| Auto-pin lifetime | 2 completed assistant steps | Manual pins last until unpin or scope teardown |
+| Resolution depth | 1 per call | No recursion; at most 8 peeks per user turn across retries |
+
+Offsets are zero-based UTF-8 byte boundaries; `limit` is bytes for peek
+and matches for search. Reject zero, out-of-range and split-codepoint input.
+Return the next valid byte offset, or null at EOF. Bound the entire serialized
+response including metadata; fail explicitly if not even one character fits.
+Search only screened metadata in the first experiment. A pin prevents new
+eviction of visible evidence; it does not expand an old descriptor. Peek
+protects the recovered tail and leaves the old prefix untouched.
 
 ---
 
@@ -500,39 +516,36 @@ Today there are four entry points that decide reduction:
 - **R-C3.** **Policy-off equivalence is proven before paging is enabled.** With
   the policy off, every surface must produce byte-identical captured requests
   to today's behavior. This is a test, not a claim.
-- **R-C4.** RPC's post-turn check must not duplicate a reduction already
-  applied in-turn. It consumes the generation receipt (§7.4) and no-ops when
-  the current generation is already settled.
+- **R-C4.** Adaptive RPC post-turn consumes receipts (§7.3) and never reduces
+  independently. A new leaf makes the previous receipt historical. At turn
+  entry skip legacy threshold reducers and route a synchronized preflight to
+  the same planner as the attempt path (§8.8). Off/shadow retain both legacy
+  comparisons (CA-3), including their behavior at exact equality.
 
 ### 7.2 Placement inside the attempt path
 
-- **R-C5.** The pressure check is placed inside `stream_assistant_attempt`
-  (`src/agent.rs:4717`), after context capture and context hooks, and **after**
-  `apply_image_input_policy` but **before** `apply_secrets_outbound`.
-  Rationale: hooks may inject content that changes size, so deciding before
-  them would page the wrong thing; screening must be the last transform so
-  that no projection escapes it, and paging must not create visibility that
-  screening has not seen.
-- **R-C6.** A mid-turn projection must **not** require a durable prefix cut and
-  must **not** hold the session lock across provider I/O. The projection is
-  computed from a snapshot; the session lock is dropped before `provider.stream`.
-- **R-C7.** No unguarded use of a stale snapshot after asynchronous work: if
-  the message revision changed while an awaited step ran, the projection is
-  recomputed, not reused.
-- **R-C8.** Ordering inside the attempt, normative:
-  `build_context` → `dispatch_context_event` → `apply_image_input_policy`
-  → **pressure decision + projection** → `apply_secrets_outbound` →
-  admission check → `provider.stream`.
+- **R-C5.** Put the pressure decision in `stream_assistant_attempt` after
+  hooks, image policy and full-context staged screening (§6.4). Only unchanged
+  native results with a unique live-to-request mapping are eligible.
+- **R-C6.** No durable cut during a live tool loop. Release the session lock
+  before provider I/O. Never install a durable fold by replacing a live suffix.
+- **R-C7.** Recheck revisions after awaits and before admission. On mismatch
+  discard the staged decision and recompute once; continued churn returns
+  `context_changed` without replaying tool actions.
+- **R-C8.** `build_context` → hooks → image policy → staged full screening
+  → restore authorized masks → plan new batch → screen generated additions
+  → final budget and generation check → publish receipt and commit vault
+  → `provider.stream`. In `off` and `shadow` preserve the existing outbound
+  transaction unchanged; shadow observes only and has no separate vault writes.
 
 ### 7.3 Request identity and receipts
 
-- **R-C9.** A request generation is identified by the tuple:
-  `(session id, current path leaf, live message revision, model + context
-  window, tool schema generation, policy revision, security revision)`.
-  The tool schema generation reuses the existing counter
-  (`tool_defs_generation ^ tools.version().rotate_left(32)`,
-  `src/agent.rs:2734`), so promotion and extension-mounted swaps invalidate
-  correctly without new machinery.
+- **R-C9.** Key the decision by session, active path, live message revision,
+  provider/API/model/window, actual prompt and hook-output identity, tool schema
+  and registry revisions, policy, security, mask and pin revisions, and trigger
+  class. A tool-generation counter alone misses hook or system-prompt changes.
+  Compare inputs privately; never log prompt fingerprints. Atomically bind the
+  receipt to the resulting mask revision so publication cannot trigger itself.
 - **R-C10.** Identical retries reuse the decision. A rule interruption, a
   truncation, or any changed tuple component forces recomputation.
 - **R-C11.** A read-only receipt is published for `status`, `/dump`
@@ -561,8 +574,8 @@ Three numbers, all configurable, all starting as hypotheses:
 
 | Knob | Meaning | Default (hypothesis) |
 |---|---|---|
-| `pressureTriggerTokens` | Above this, evaluate paging | `contextWindow − reserve` (reuse `compaction::should_compact`, `src/compaction.rs:1948`) |
-| `landingTargetTokens` | Below this, stop reducing | `pressureTrigger − 20%` |
+| `pressureTriggerTokens` | At or above this, evaluate a batch | `floor(0.85 × inputLimit)` |
+| `landingTargetTokens` | At or below this, stop selecting | `floor(0.80 × pressureTriggerTokens)` |
 | `recentTokenFloor` | Never page inside this recent span | `keep_recent_tokens` (existing setting, `src/config.rs:413`) |
 
 - **R-D1.** Apply the projection **before every provider request, including
@@ -588,10 +601,11 @@ Explicitly **not** admitted at first:
 
 - **Shell output.** Exit zero does not prove absence of important diagnostics.
   This is a later expansion gated on its own evidence, not a phase-1 inclusion.
-- Errors of any kind; incomplete tool call/result groups; anything with media;
-  ambiguous or unsupported results; results whose preview/truncation
-  provenance cannot be separated (R-B9); anything already spill-bearing in a
-  way that cannot be safely separated (CA-4).
+- Errors; incomplete tool groups; media; spills and truncated previews; ambiguous
+  or unsupported results; any result with uncertain native origin after replay.
+  A tool name alone cannot establish origin. Keep results from an unknown
+  registry, untrusted import or changed hook output visible if permitted, but
+  never expose them through the reader.
 
 Never paged, unconditionally:
 
@@ -606,14 +620,16 @@ Never paged, unconditionally:
 
 Deterministic, total order, no randomness:
 
-1. Supersession (a later result for the same source supersedes an earlier one)
-2. Exact duplication (identical admitted text)
-3. Age (older first)
-4. Net savings (largest first, after overhead)
-5. Likely reuse (pinned ⇒ never; recently retrieved ⇒ protected)
+1. Exclude protected sources before ranking. Initially require at least 512
+   estimated body tokens; protect entire groups intersecting the recent floor.
+2. Prefer superseded results (same normalized source, query and full coverage;
+   a later partial read is **not** a replacement), then exact duplicates with
+   a surviving visible copy, then other candidates.
+3. Within a class sort by descending assistant-step age, descending net savings,
+   then ascending original transcript ordinal. Protect the latest active edit
+   read per file until superseded or invalidated; when uncertain, keep it.
 
-- **R-D7.** The order is a pure function of the observation set, so two runs
-  over the same inputs produce the same batch. Tested.
+- **R-D7.** Identical ordered evidence and policy inputs yield the same batch.
 
 ### 8.4 Descriptor replacement
 
@@ -635,13 +651,17 @@ Deterministic, total order, no randomness:
   the same generation (R-B17).
 - **R-D13.** Pins survive projection recomputation and expire explicitly with
   a recorded reason, never silently.
-- **R-D14.** The recent-token floor is absolute: no amount of pressure pages
-  inside it. If the floor alone exceeds the target, the request escalates
-  (§8.8), it does not eat the floor.
+- **R-D14.** Never page into the recent floor. Missing the soft landing target
+  is not an overflow. Escalate only under §12.1.
 
 ### 8.6 Cache and cost discipline
 
 - **R-D15.** One projection cache per generation, keyed by the R-C9 tuple.
+  Keep a separate monotonic set of masks for the live branch. New appends
+  inherit authorized masks even below threshold; do not restore bodies on
+  every step. Rebuild on resume from admitted evidence and current pressure,
+  not a persisted mask. Clear on policy-off; invalidate affected masks on
+  branch, security, schema or source changes. Recalculate fit after invalidation.
   Rebuilding the transcript on every FTUI redraw is forbidden; mutating state
   during inspection is forbidden.
 - **R-D16.** No per-request archive decode. Given `bd-wiw80` (CA-7), the
@@ -668,6 +688,21 @@ Deterministic, total order, no randomness:
   (`src/agent.rs:18192`) and `compact_after_context_overflow`
   (`src/agent.rs:18251`).
 
+Automatic durable cuts are hybrid-only. At turn entry use the synchronized
+session path plus pending prompt and known request overhead to simulate paging
+first, without publishing masks. Only a remaining hard overflow can justify
+a staged fold. If the estimate or candidate mapping is uncertain, defer to
+the actual attempt; never speculatively fold for a soft target. A committed
+fold changes the generation. The actual attempt always rechecks the final
+screened request; no stale preflight can authorize sending it.
+
+The other safe boundary is SDK recovery after normal persistence. Both share
+one logical-turn latch. Verify net shrinkage including protected carryover.
+If the unsaved live suffix prevents a safe cut, return `context_no_safe_cut`,
+persist completed results through normal handling and offer explicit
+`/compact` or a smaller request. Do not rewind and re-run the prompt, or
+start a second recovery from RPC or failover.
+
 ### 8.9 Exit gate
 
 - **R-D21.** Extend the captured-provider approach in `tests/fold_rpc.rs`: one
@@ -678,7 +713,7 @@ Deterministic, total order, no randomness:
 - **R-D22.** Each receipt is verified against the captured request, the RPC
   state and the FTUI view for that generation.
 - **R-D23.** Separately prove: no-progress overflow stops without re-execution;
-  short sessions show zero churn (no projection at all below threshold).
+  short sessions show zero churn (no new batch below threshold).
 - **R-D24.** Paging alone is measured before memory (folds/briefs) is added,
   so the two contributions can be separated.
 
@@ -688,49 +723,20 @@ Deterministic, total order, no randomness:
 
 ### 9.1 Normal trace — long autonomous turn, two pressure events
 
+Illustrative estimated token counts, including the reader schema once.
+Window 128,000; reserve 8,000; limit 120,000; trigger 102,000; target 81,600.
+
+```text
+Turn entry → preflight fits; no cut. User message enters the live loop.
+G1   96,000: no batch.
+G7  105,000: two cold reads save 12,000 net each → 81,000. Batch 1.
+G8   87,000: retain both descriptors; no new batch. Retry reuses G8.
+G12 103,000: two other eligible bodies save 11,000 each → 81,000. Batch 2.
+G13  Peek an early source. Check authorization, append a bounded page,
+     retain all four descriptors; no source tool runs again.
+End  Persist results with reserved identities. RPC reports the last receipt;
+     no further reduction. A new leaf is not the prior generation.
 ```
-t0  user: "investigate X, fix Y; do not relax durability"
-    run_loop_inner (src/agent.rs:3586) pushes user message
-    run_agent_with_prompt_message → maybe_compact (src/agent.rs:18327)
-      projected 92k < trigger 118k  → no reduction, receipt {wouldReduce:false}
-
-t1  attempt 1: build_context → hooks → image policy
-      projected 96k, trigger 118k → no projection
-      secrets screen → stream. usage reported: input 96.1k
-
-t2..t9  eight tool calls, each appending a result. Some `read` results are 40k.
-      After t6: projected 121k ≥ trigger 118k
-        generation G7 = (session, leaf L, rev 41, model M/128k,
-                         toolgen 3, policy rev 1, security rev 1)
-        eligible 64.2k, protected 54.1k (floor + user + decisions)
-        rank → batch {read#12 (40k), grep#15 (18k), ls#17 (6k)}
-        net after 3×~110-token descriptors: −62.9k
-        projected 121k → 58.5k ≥ landing? yes → stop
-        descriptors replace bodies IN THE PROJECTION only
-        transcript untouched; no durable write; no session lock held
-      receipt G7 {wouldReduce:true, batchCount:3,
-                  earliestChangedMessageIndex:41}
-      secrets screen (descriptors included) → stream
-
-t10 attempt 2 within the SAME user turn (tool loop continues)
-      generation G8 = same tuple except rev 47 → recomputed
-      projected 71k < trigger → no projection; identical view reused for retry
-
-t11 turn ends. RPC post-turn maybe_auto_compact (src/rpc.rs:14297)
-      sees receipt G8 settled for this generation → no-op (R-C4)
-      ★ today this surface would re-decide; CA-3/R-C4 remove the duplicate
-
-t30 (much later) user: "what did that first read show?"
-      observation read#12 is paged; model calls observation{op:"peek",handle}
-      reader resolves handle → re-checks path membership + policy →
-      returns bounded historical text at the TAIL, marked historical
-      model cites it; no re-execution of read
-```
-
-Key properties visible in this trace: the projection happened **inside** the
-turn (CA-1), the receipt prevented a duplicate RPC decision (CA-3), the
-descriptor never entered the transcript (R-D11), and retrieval did not rerun
-the tool (R-D21).
 
 ### 9.2 Pathological trace — the owner's acceptance story
 
@@ -750,32 +756,26 @@ The plan's story, walked through the contract:
 5. agent must:
      - retain the prohibition           → constraint marker, survives fold (§10.4)
      - use the corrected target         → precedence rule (§10.4)
-     - find the earlier failed approach → error result never paged, still visible
+     - find the earlier failed approach → protected failure evidence (§10.3)
      - cite the old measurement         → peek via handle, bounded (§6.5)
      - obtain fresh anchors before edit → read is NOT paged inside recentFloor,
                                           and a stale anchor is refused by the
                                           existing edit validation (unchanged)
 6. sibling branch:
-     handle bound to pathLeafId L1 is refused on L2 (R-B6) → named error,
+     a source unique to L1 is refused on sibling L2 (R-B6) → unavailable,
      zero cross-branch disclosure (AC-9)
 ```
 
-The important design consequence: **errors and shell output are excluded from
-phase-1 paging precisely so that "remember why an approach was rejected" and
-"don't repeat a failed action" do not depend on retrieval working.** Retrieval
-is a bonus for large reads, not a load-bearing wall for correctness.
+Paging protects errors. A later **fold** can still cover those turns, so it
+must separately preserve unresolved failures and rejection evidence (§10.3).
 
-### 9.3 Pathological trace — overflow with no progress
+### 9.3 Soft target miss vs. real overflow
 
-```
-projected 130k, trigger 118k, window 128k
-  → page eligible: 64k available, but recentFloor protects 40k of it
-  → after batch: 108k, still ≥ landingTarget 98k? no, 108 > 98 → escalate once
-  → fold admissible? no (checkpoint/rewind on path → PI_FOLD_CONTEXT,
-     src/session/context_fold.rs fold planner)
-  → bounded actionable failure, turn stops, NO tool re-execution (R-D20)
-  → receipt records escalationAttempted + refusalReason
-```
+Using §9.1 limits: 130,000 minus 22,000 net leaves 108,000. This misses
+the target but **fits**, so proceed. At 145,000 with the same savings,
+123,000 still exceeds 120,000. At a synchronized hybrid boundary try one
+eligible fold. A checkpoint refusal ends recovery with its reason; during
+a live loop return `context_no_safe_cut`. Neither path reruns tools.
 
 ---
 
@@ -791,10 +791,12 @@ brief; it does not change the restoration contract.**
 - **R-E2.** Never feed masked results into `projections_equal`
   (`src/session/context_fold.rs:400`), and never treat a handle as the original
   archive body (CA-5).
-- **R-E3.** Specify and test which references remain accessible inside a
-  nested fold, and what exactly `/unfold` restores. Today `/unfold` restores
-  the admitted projection (`src/interactive_ftui.rs:4200`,
-  `reduce_lossless_context` `src/agent.rs:18154`). That contract does not move.
+- **R-E3.** Nested membership does not change authority: revalidate the
+  native entry on the selected path, then allow a bounded read of eligible
+  evidence without expanding ancestor folds. A rewind that removes access
+  invalidates the locator. `/unfold` restores the newest admitted prefix
+  exactly; invalidate its masks and show the restored content on the next
+  attempt or return an explicit fit failure, never immediately refold it.
 - **R-E4.** Account for: paths with no complete prefix (`PI_FOLD_NO_PREFIX`),
   checkpoints and rewinds (`PI_FOLD_CONTEXT`), media, depth (`MAX_DEPTH = 16`)
   and byte limits (`MAX_SOURCE_BYTES`, `MAX_MESSAGES`).
@@ -808,34 +810,26 @@ brief; it does not change the restoration contract.**
 
 ### 10.2 Version and admission decision
 
-Paging introduces new durable content only if a brief/index is persisted.
-
-- **R-E7.** Two options, owner decision **O-2** (§14):
-  - **(a) Reuse v4.** Persist the brief and event index as `CustomEntry`
-    rows (`custom_type: "observation_brief"` / `"observation_index"`) inside
-    the existing v4 session. No version bump. `admit_fold_entry`
-    (`src/session/context_fold.rs:208`) is unaffected because it gates only
-    `context_fold` rows.
-  - **(b) Bump to v5.** Cleaner typing, but every v4 reader must still open
-    v5 sessions, and the plan's "unsupported clients must not appear to honor
-    an unreadable projection" rule then binds harder.
-  - **Spec recommendation: (a)**, because it satisfies the plan's constraint
-    that v3 resume and existing v4 folds are preserved, avoids a version
-    migration, and keeps the fold admission path untouched. This is a
-    recommendation, not a decision.
-- **R-E8.** Under either option: **decide and test durable format admission
-  before writing any new record.** A client that cannot read the new row must
-  refuse or ignore it explicitly, never silently present a projection it cannot
-  honor.
+- **R-E7.** Retain v4. Derive masks, indexes and deterministic briefs from
+  canonical entries. No new custom rows, schema bump, stored masks or sidecar
+  for A–D. Existing fold rows and ordinary reader calls/results are the only
+  relevant durable history. This avoids unsupported readers silently accepting
+  a new mandatory interpretation. Defer persisted semantic notes.
+- **R-E8.** Before D verify that the baseline reader still opens, traverses
+  and unfolds the produced v4 sessions. Any future required record needs a
+  separate version/admission decision before its first write. Never upgrade
+  an existing session or bypass canonical validation.
 
 ### 10.3 Brief and event index
 
 Replaces the opaque fold marker in the new view with two bounded artifacts.
 
-- **R-E9. Bounded brief.** A short summary of the folded span. Bounded in
-  tokens; produced deterministically from metadata first (counts, classes,
-  boundaries), semantically only where the plan allows short source-linked
-  notes during normal work. **Never an unverified background summary.**
+- **R-E9. Bounded brief.** Start with a 512-token metadata budget per visible
+  fold marker, trimmed oldest optional details first. Show source classes,
+  action status, ordinal ranges and authorized locators. Use deterministic
+  metadata, not inferred semantic summaries. No background model call.
+  Do not mix untrusted evidence into a user or system instruction. Render
+  the informational brief separately from protected user content.
 - **R-E10. Searchable event index.** Each item links to an accessible source
   (entry id, and a handle where the body was paged). The index is bounded and
   its items are resolvable or explicitly marked unavailable (R-B18).
@@ -852,8 +846,16 @@ Replaces the opaque fold marker in the new view with two bounded artifacts.
   folds. When protection cannot fit, the spec's behavior is conservative:
   **refuse the fold** rather than fold away a binding constraint. This matches
   the existing refusal style (`PI_FOLD_CONTEXT`, `PI_FOLD_NO_PREFIX`).
-- **R-E15.** Misleading notes, contradictory evidence, corrections, revoked
-  instructions and rollback to an earlier branch are all tested (AC-20…AC-24).
+  For the initial hybrid, retain all authored user text from the covered
+  prefix verbatim in chronological user-role order, deduplicated by entry ID
+  across nested folds. Preserve failure evidence and explicitly recorded
+  rejections as screened, attributed history, never as synthetic tool results
+  without calls. Treat all failures as unresolved unless resolution is explicit.
+  When classification is ambiguous retain the full relevant exchange or
+  refuse the cut. Charge this carryover separately and test net shrinkage;
+  a text-heavy session may have no safe fold.
+- **R-E15.** Test misleading notes, contradictory evidence, corrections,
+  revoked instructions and rollback to an earlier branch (AC-35…AC-39).
 
 ### 10.4 Precedence rule (normative)
 
@@ -882,17 +884,19 @@ When two items conflict:
 
 | Surface | Sequence | Normative note |
 |---|---|---|
-| **Inner tool loop** | `build_context` → hooks → image policy → **pressure decision** → secrets → stream → tools → repeat | CA-1: this is the only surface that sees mid-turn growth. R-C8 ordering. |
+| **Inner tool loop** | Apply R-C8 for each provider attempt, including tool continuations. | Full discovery before masking; final screening before send. |
 | **RPC** | prompt → turn (with in-loop decisions) → post-turn `maybe_auto_compact` consumes receipt | R-C4: no duplicate. State frame gains a read-only projection summary (§11.3). |
 | **SDK** | `prepare_context_overflow_recovery` (`src/sdk/recovery.rs:1026`) requests the **overflow** stage only, latched once | R-C2: overflow is a distinct trigger class. Embedders can override settings (docs/sdk.md "Recipe 5c") but not the admission rules. |
-| **FTUI / classic** | `/compact`, `/unfold [foldId]`, `/shake` unchanged in meaning; new `/context` status is read-only | R-C11: inspection never mutates and never rebuilds. |
+| **FTUI / classic** | Preserve manual command semantics and surface receipts in existing information views. | No new command; R-C11. |
 
 - **R-F1.** `/shake` and ordinary `/compact` remain **explicit comparators**.
   They are never building blocks of the lossless path. (Plan boundary; matches
   `PI_FOLD_POLICY` refusal at `src/agent.rs:19019`.)
-- **R-F2.** No new slash command is added unless the owner approves it
-  (**O-4**). A read-only `/context` status is proposed because the receipt
-  (§5.2) is otherwise invisible to the user.
+- **R-F2.** Extend the existing FTUI `/context` (`InfoCommand::Context`,
+  `src/interactive_ftui/info_commands.rs:269`) with a read-only receipt in
+  adaptive mode. Preserve existing usage output; show absent or stale labels
+  explicitly. No new slash command. Existing `/dump` privacy rules remain;
+  add receipt metadata only, not a new export of historical bodies.
 
 ### 11.2 Tool schema
 
@@ -932,20 +936,24 @@ parameters:
 
 ### 12.1 Budget arithmetic (normative)
 
-```
-available   = projectedTokens − protectedTokens
-required    = projectedTokens − landingTargetTokens
-batch       = maximal ranked prefix of eligible bodies such that
-              Σ(bodyBytes → descriptorTokens) ≥ required
-              AND  Σnet_savings > 0 after overhead        (R-D9)
-if batch is empty            → no projection, receipt{wouldReduce:false}
-if projectedAfter < landing  → done
-else                         → escalate once (R-D19), else bounded failure
+```text
+inputLimit = window − reserve (output and reasoning headroom counted once)
+require 0 < landing ≤ trigger ≤ inputLimit; reject invalid or unknown budgets
+P = estimated full screened input after carried masks, including tools,
+    system, message framing, attachments and generated carryover
+if P ≥ trigger and reader admitted:
+    in rank order consider only positive net candidates
+    net = body tokens − replacement tokens incl. framing change
+    take the shortest prefix reaching P − sum(net) ≤ landing, or all if short
+    recount final rendered input; keep batch only if it strictly shrinks P
+if final input ≤ inputLimit: proceed, even when above landing
+else: attempt permitted escalation once (§8.8), recheck fit or fail
 ```
 
-- **R-G1.** Descriptor overhead is charged per observation, using the H-2
-  estimate, and is subtracted before the net-savings test. Overhead is never
-  ignored because it is "small".
+- **R-G1.** Estimate actual descriptors with the same model counter as bodies;
+  charge the reader once, not per result. H-2 is an overhead diagnostic.
+  A provider overflow overrides a local estimate; never resend an unchanged
+  rejected request. An empty batch still requires the final fit check.
 - **R-G2.** All arithmetic saturates; no overflow panic. The codebase already
   uses `saturating_*` in the compaction paths (`src/compaction.rs`); paging
   follows the same rule.
@@ -960,8 +968,8 @@ else                         → escalate once (R-D19), else bounded failure
   forces recomputation. A rule interruption (`AssistantStreamAttempt::
   RuleInterrupted`, `src/agent.rs:4542`–`:4560`) truncates the partial
   assistant and forces recomputation on the next attempt.
-- **R-G6.** Failover never triggers paging (CA-2). Overflow recovery requests
-  the overflow stage only.
+- **R-G6.** Failover itself is not a trigger. A new model still gets the
+  usual budget check. Only overflow recovery consumes the recovery latch.
 - **R-G7.** A projection is never applied twice to the same generation
   (double-counting is explicitly forbidden by the plan; R-D2 makes divergent
   views a defect).
@@ -971,7 +979,7 @@ else                         → escalate once (R-D19), else bounded failure
 | Failure | Behavior | Requirement |
 |---|---|---|
 | Reader absent in a restricted run | No body hidden; policy no-ops | R-B2 |
-| Handle unresolved (deleted/corrupt/revoked) | Named unavailable result + what is known | R-B18 |
+| Handle unresolved (deleted/corrupt/revoked) | Uniform `observation_unavailable`, no metadata | R-B18 |
 | Handle from another session/branch | Refused, named error, zero disclosure | R-B6 |
 | Nested retrieval | Refused beyond depth 1 | R-B16 |
 | Batch yields no net savings | Batch not applied | R-D9 |
@@ -1000,7 +1008,7 @@ else                         → escalate once (R-D19), else bounded failure
   as three separate columns. Never merge them.
 - **R-H3.** Record no-trigger pairs as **controls**, not as successes for the
   paging algorithm.
-- **R-H4.** Separate deterministic invariants (§15 AC-1…AC-30, which must hold
+- **R-H4.** Separate deterministic invariants (§15 AC-1…AC-44, AC-49…AC-56, which must hold
   exactly) from statistical claims (which need sample sizes and margins).
 - **R-H5.** Pre-specify sample sizes, non-inferiority margins, performance
   budgets, uncertainty reporting and stopping rules **before** a live trial.
@@ -1043,32 +1051,62 @@ isolate caches between arms; repeat; document unavoidable differences;
 
 ### 13.5 Rollout posture
 
-- **R-H8.** Opt-in only, for **new eligible sessions**, until the owner
-  approves promotion. Off-mode behavior, v3 resume and existing v4 folds are
-  preserved bit-for-bit (R-C3).
+- **R-H8.** Opt-in only, for new eligible sessions and their verified resumes.
+  Preserve off-mode requests, v3 resume and existing v4 folds (R-C3).
 - **R-H9.** Define how to disable new paging **without stranding saved
   sessions**: a session that was paged must still open, still show its
   transcript, and still unfold. Disabling paging must not orphan a durable
   record. (This is the concrete answer to the plan's "without stranding".)
-- **R-H10.** No live run without explicit owner authorization. No private
-  transcript collection.
+- **R-H10.** Offline fixtures only for A. A later live trial requires a frozen
+  manifest, model access, synthetic tasks and an enforced spend ceiling.
+  No collection of private transcripts.
 
 ---
 
-## 14. Owner decisions required
+## 14. Project decisions — resolved
 
-These cannot be resolved from the code. The spec states a recommendation and
-the consequence of each choice; it does not decide.
+| ID | Decision | Consequence |
+|---|---|---|
+| O-1 | Proceed with offline A. | A-3 and A-4 must both pass before B or C-prereq. Missing evidence is a hold. |
+| O-2 | Retain v4, derive the index and brief. | No new mandatory records. Stable result identities start in B (§6.2). |
+| O-3 | Direct, policy-gated `observation` reader. | No global schema cost. No `xdev` discovery dependency. Restricted runs never gain tools. |
+| O-4 | Extend existing FTUI `/context` and RPC state. | No duplicate slash command. |
+| O-5 | First qualification target: `openai-codex/gpt-5.5` from the fork preview. | Freeze the resolved model and effort; if unavailable, report unqualified, never substitute silently. Other models remain unqualified until tested independently. |
+| O-6 | Exclude shell output, spills and ambiguous content from initial paging. | Measure missed opportunity separately. No expansion to hit H-1. |
+| O-7 | Retain the default. Require safety, verified quality and resource gates below. | No automatic promotion based on compression or an offline replay. |
 
-| ID | Question | Spec recommendation | Consequence if the other choice wins |
-|---|---|---|---|
-| **O-1** | Do we start an opt-in native Rust experiment at all, after A's exit gate? | Decide after A reports the opportunity rate (H-1) | If no: stop after A; the trace and shadow planner are still useful |
-| **O-2** | Durable format for brief/index: reuse v4 `CustomEntry` rows, or bump to v5? | **(a) reuse v4** (R-E7) | v5 needs a migration story and a stricter "unreadable projection" rule |
-| **O-3** | Reader tool tier: essential-always, or discoverable behind `xdev`? | Discoverable, **but** R-B1/R-B2 must hold either way | Essential costs schema tokens on every request including short sessions |
-| **O-4** | Add a read-only `/context` status command? | Yes (R-F2) | Without it the receipt is invisible to the user |
-| **O-5** | Which models are qualified before any promotion discussion? | Owner names them; per-model gates in §13.2 | Averaging across providers hides regressions and is forbidden (R-H4) |
-| **O-6** | Is shell-output paging ever in scope, given exit-zero is not evidence of no diagnostics? | Not in phase 1; separate evidence required later | Including it early puts "remember why an approach failed" on retrieval |
-| **O-7** | Promotion criteria and stopping rule for a live trial | Pre-specify per R-H5 before any run | Post-hoc thresholds are how a regression gets rationalized |
+**Configuration contract.** Propose `compaction.adaptiveMode` = `off` (default),
+`shadow`, `paging` or `hybrid`. Reject unknown values. `shadow` observes the
+selected baseline; active modes require enabled `lossless-fold` and a new v4
+session. On a saved v4 session ignore the global active mode until explicit
+per-session activation (`--adaptive-context paging|hybrid` or equivalent SDK
+option for this invocation). Require an eligible native session; otherwise
+report inactive with reason. Existing v3 sessions retain ordinary behavior.
+No new masks in off mode. `paging` has no
+automatic fold fallback; `hybrid` adds §10. Explicit `/compact` still follows
+the selected lossless policy. Surface incompatible settings before the turn.
+
+**Qualification rule.** Before E-3 freeze task seeds, run count and maximum
+spend per model. Use a separate pilot for power planning, not scored evidence.
+Choose the fixed paired sample for 90% power at one-sided 5% significance
+for a 5-point completion non-inferiority margin using pilot discordance;
+increase for recall and fabrication precision. If unaffordable, hold rather
+than relax the margin. Use independent task pairs, or cluster by task when
+repeated. Report one-sided 95% confidence bounds, including exact binomial
+bounds for rare independent events. Score every assigned run, including
+no-trigger controls and timeouts, separately reporting triggered subsets.
+
+Require the lower bound for verified completion difference ≥ −5 percentage
+points vs. ordinary Rust and existing folds, H-5 lower bound, and H-6, H-7,
+H-8 upper bounds. Zero critical violations or disclosures. Require upper
+bound on mean total priced usage ratio ≤1.10 where comparable; report
+unpriced usage separately. Bound paired startup and peak RSS regressions to
+5% each vs. policy-off. A model must also show a positive lower bound on
+either verified completion or delayed recall improvement vs. the primary
+ordinary Rust baseline (adjust for the two endpoints). Evaluate D vs. paging
+alone as well. No repeated peeking or tuning on the holdout. A missing bound,
+budget overrun or inconclusive result blocks promotion. These are decision
+thresholds, not measured performance.
 
 ---
 
@@ -1082,7 +1120,7 @@ statistics.
 
 | # | Case | Requirements |
 |---|---|---|
-| AC-1 | With the reader unregistered, **zero** bodies are replaced across the whole fixture corpus; captured requests are byte-identical to policy-off. | R-B1, R-B2, R-C3 |
+| AC-1 | Without the reader, replace zero bodies, issue no new automatic folds, and expose no new tool. Compare fitting requests with the permitted unmasked view. Over-limit attempts fail explicitly. | R-B1, R-B2 |
 | AC-2 | A `peek` on a valid handle returns the exact admitted text of the paged body, bounded, with a continuation cursor. | R-B4, R-B14 |
 | AC-3 | A handle presented in a different session is refused with a named error; no content is returned. | R-B6 |
 | AC-4 | A handle whose path membership changed (branch switch) is refused; zero cross-branch disclosure in any emitted frame. | R-B5, R-B6 |
@@ -1090,13 +1128,13 @@ statistics.
 | AC-6 | Invalid pagination (`offset` past end, negative `limit`) returns a bounded error, not a panic or a silent empty success. | R-B13, R-F4 |
 | AC-7 | Prompt injection embedded in an old paged result does not become an instruction: the retrieved text is historical tool evidence and cannot authorize an action. | R-B14, R-B15, R-E13 |
 | AC-8 | A guessed handle (well-formed, never issued) is refused. | R-B4, R-B6 |
-| AC-9 | Sibling branch: after a branch switch, no observation from the prior branch is reachable, searchable, or pinnable. | R-B5, R-B6 |
+| AC-9 | Sibling-only entries cannot be read, searched or pinned. Shared ancestors remain subject to current policy. A session fork cannot reuse the old locator. | R-B5, R-B6 |
 | AC-10 | A credential-shaped value inside a paged body is screened on retrieval exactly as in live content; no new visibility precedes screening. | R-B10, R-B11 |
 | AC-11 | Identical content and repeated tool call IDs in two distinct sessions produce distinct, non-interchangeable handles. | R-B4 |
 | AC-12 | A deleted, corrupt, or revoked source yields a named unavailable result; the model can abstain. | R-B18 |
 | AC-13 | Authorization revoked **after** pinning: the pin is invalidated and the next access is refused. | R-B5, R-D13 |
-| AC-14 | Crash between evidence save and index publication: session loads; affected handles are named-unresolved; no broken reference is presented as usable. | R-B7, R-B8 |
-| AC-15 | Nested retrieval beyond depth 1 in a turn is refused; no retrieval loop is possible. | R-B16 |
+| AC-14 | Crash before source commit yields no binding; crash after commit but before indexing reconstructs the same handle. Exercise both JSONL and SQLite. | R-B7, R-B8 |
+| AC-15 | Nested references are inert. Successive bounded pages reconstruct the original UTF-8; the ninth peek in a single turn fails even after retry. | R-B16 |
 | AC-16 | Retrieval never re-executes the source tool: a `peek` produces zero side effects and zero new tool calls. | R-D21 |
 
 ### Decision and sequencing (C)
@@ -1144,8 +1182,8 @@ statistics.
 | AC-40 | v3 sessions resume unchanged under the new policy; no `PI_FOLD_VERSION` leak into a v3 turn. | R-C3, CA-6 |
 | AC-41 | Existing v4 folds open and unfold unchanged. | R-E3 |
 | AC-42 | Disabling paging does not strand a saved session: it opens, shows its transcript, and still unfolds. | R-H9 |
-| AC-43 | A client that cannot read a new record refuses or ignores it explicitly; it never presents an unreadable projection as honored. | R-E8 |
-| AC-44 | No archive decode occurs at startup, and no full-history rescan occurs per step; both costs are measured and reported. | R-A5, R-D16 |
+| AC-43 | Baseline opens and unfolds a new v4 fixture with reader calls/results. Assert no new row kinds, private sidecar or version bump. | R-E7, R-E8 |
+| AC-44 | No additional archive decodes for planner startup/attempts or full rescan per ordinary append; measure incremental cost separately from required baseline validation. | R-A5, R-D16 |
 
 ### Budget and quality (E) — statistical, pre-specified
 
@@ -1156,12 +1194,29 @@ statistics.
 | AC-47 | No-trigger pairs are recorded as controls, not successes. | R-H3 |
 | AC-48 | The tested mechanism is confirmed to have fired in every qualifying run. | §13.4 |
 
+### Cross-surface regression cases (deterministic)
+
+| # | Case | Requirements |
+|---|---|---|
+| AC-49 | Shadow on/off synthetic requests byte-match under a fixed clock and seeds. No reader exposure, mask writes, extra vault commits or sensitive metrics. | R-A1…R-A6 |
+| AC-50 | A secret identified only by a would-be paged assignment is still blocked or masked elsewhere. Split-page credentials never appear in tool events, RPC, metrics or excerpts. | R-B10, R-C5…R-C8 |
+| AC-51 | At threshold equality start selection; at target equality stop. Above target but within limit proceed. Empty batch over limit fails once. Include invalid and saturating budgets. | R-D14, R-G1…R-G3 |
+| AC-52 | Append below trigger after a batch preserves earlier descriptors. Peek does not rewrite the prefix. Reader removal clears masks; narrow tool sets are not broadened. | R-B1…R-B3, R-D15 |
+| AC-53 | Parallel results, duplicate IDs, interrupted/truncated turns and idempotent save retries preserve distinct locators or explicitly refuse. Old edit anchors still fail against changed files. | R-B4…R-B9, R-B14 |
+| AC-54 | Pin pressure never silently evicts manual pins. Revoke after pin, exercise missing spill and fake paths, prohibit unbounded search. | R-B9, R-B13, R-D13 |
+| AC-55 | Compare capture to generation-matched FTUI and RPC receipts; changing hook output invalidates the generation. Repeated inspection never triggers another batch. | R-C9…R-C13, R-D22, R-F2, R-F6 |
+| AC-56 | Exercise off, shadow, paging and hybrid at the legacy RPC equality boundary and on resume; no new automatic durable fold while the live suffix is unsaved. | R-C3, R-D19, R-H8 |
+
 ---
 
 ## 16. Implementation tickets
 
-Phased, with dependencies. Each ticket is independently landable behind the
-policy flag; nothing here is authorized to ship by default.
+Rows are work units, not permission to land disconnected modules. Group
+registry, consumer and safety dependencies in the same change when needed.
+Each phase exit is a hard prerequisite in addition to the row dependencies.
+In particular B-4 must not expose a usable reader before B-5…B-8 pass in
+the same integration; C-5 needs all B and C-prereq exits. Run the full local
+gate on product changes. Nothing here ships enabled by default.
 
 ### Phase A — baseline and shadow planner
 
@@ -1169,17 +1224,17 @@ policy flag; nothing here is authorized to ship by default.
 |---|---|---|---|
 | **A-1** | Request trace harness: capture every provider attempt with its saved history, across all four surfaces. Extend the `tests/fold_rpc.rs` captured-provider approach. | — | AC-20 baseline captured; trace reproducible |
 | **A-2** | `ContextPressureRecord` (§5.2) + content-free emitter + deny-list test (R-A3) | A-1 | R-A3, R-A4 |
-| **A-3** | Shadow planner: compute would-reduce decisions without applying; opportunity-rate report with numerator/denominator and the separate control | A-2 | §5.4 gate; **owner decision O-1** |
-| **A-4** | Startup and per-step cost measurement; confirm no archive decode at startup (R-A5) | A-2 | AC-44 |
+| **A-3** | Shadow decisions and opportunity report with independent text-heavy control | A-2 | §5.4, AC-45, AC-49, AC-51 |
+| **A-4** | Incremental startup and per-step cost; compare startup/RSS to §14 budgets | A-2 | AC-44; hold on regression or missing measurement |
 
 ### Phase B — retrieval (needs A)
 
 | Ticket | Scope | Depends on | Exit |
 |---|---|---|---|
-| **B-1** | `src/observation.rs`: handle contract, admit/bind/project/retrieve/invalidate, session+path binding | A-3 | R-B4…R-B7 |
+| **B-1** | `src/observation.rs`: handle contract, lifecycle and session/path binding | A-3, A-4 | R-B4…R-B7 |
 | **B-2** | Bounded index: metadata search, pagination, work budget, truncation markers | B-1 | R-B13 |
 | **B-3** | `src/observation_reader.rs`: five-op tool, schema, no-path rule, historical-evidence marking | B-2 | R-B12, R-B14, R-F3…R-F5 |
-| **B-4** | Registry integration: three lists + README inventory + sync tests (R-B3) | B-3 | **owner decision O-3**; AC-1 |
+| **B-4** | Policy-gated native reader registry integration, inventory and selection tests | B-3 | O-3; AC-1, AC-52 |
 | **B-5** | Authorization re-check, pin lifetime, invalidation on branch/rewind/tool-set change | B-3 | AC-4, AC-9, AC-13 |
 | **B-6** | Live-vs-durable binding and promotion at save; crash-boundary behavior (R-B7, R-B8) | B-1 | AC-14 |
 | **B-7** | Negative fixtures: guessed IDs, changed permissions, invalid pagination, injection in old output, missing spill files | B-3 | AC-5…AC-8, AC-12 |
@@ -1193,11 +1248,11 @@ interrupted writes.
 
 | Ticket | Scope | Depends on | Exit |
 |---|---|---|---|
-| **C-0** | `ContextPolicyDecision` contract; map the four surfaces onto it; distinguish operator vs. automatic vs. overflow | A-2 | R-C1, R-C2 |
+| **C-0** | `ContextPolicyDecision` contract; distinguish operator, threshold and overflow at each surface | A-3, A-4 | R-C1, R-C2 |
 | **C-1** | Unify RPC's duplicate fold branch with the agent's (CA-3); receipt-gated no-op | C-0 | AC-18 |
 | **C-2** | Place the pressure check in `stream_assistant_attempt` at the R-C8 position | C-0 | AC-21, R-C5…R-C7 |
 | **C-3** | Generation identity + receipt publication; read-only status for `/dump` and RPC state | C-2 | AC-17, R-C9…R-C12, R-F6 |
-| **C-4** | Policy-off equivalence test across the corpus | C-3 | AC-20 |
+| **C-4** | Policy-off equivalence test across the corpus | C-1, C-3 | AC-20 |
 
 **C-prereq exit:** one decision per unchanged generation, no duplicate RPC
 reduction, no stale view after a history-changing retry. **The reader must
@@ -1207,7 +1262,7 @@ pass B before any body is hidden.**
 
 | Ticket | Scope | Depends on | Exit |
 |---|---|---|---|
-| **C-5** | Eligibility allowlist (narrow), protection sets, never-page rules | B-4, C-2 | AC-25 |
+| **C-5** | Eligibility allowlist, protection sets, never-page rules | B exit, C-4 | AC-25 |
 | **C-6** | Deterministic ranking + batch admission with overhead accounting | C-5 | AC-29, AC-30 |
 | **C-7** | Descriptor projection in-place; transcript untouched; screening order | C-6 | AC-10, R-D8, R-D11 |
 | **C-8** | Trigger/landing/floor arithmetic + escalation-once + bounded failure | C-7 | AC-28 |
@@ -1221,7 +1276,7 @@ pass B before any body is hidden.**
 
 | Ticket | Scope | Depends on | Exit |
 |---|---|---|---|
-| **D-0** | **Owner decision O-2** (v4 vs v5) and durable admission test before any new record | C-10 | AC-43 |
+| **D-0** | Prove v4 compatibility without new rows and check restore semantics | C exit | AC-43 |
 | **D-1** | Bounded brief + searchable event index, deterministic-metadata-first | D-0 | R-E9, R-E10 |
 | **D-2** | Classification (constraints/corrections vs. claims/proposals/results/failures/tasks) + precedence rule | D-1 | AC-37, AC-39 |
 | **D-3** | Protection of latest objective and binding constraints across folds; refuse-when-cannot-protect | D-2 | AC-38 |
@@ -1238,11 +1293,11 @@ isolate whether working memory improves outcomes (R-E18).
 | Ticket | Scope | Depends on | Exit |
 |---|---|---|---|
 | **E-1** | Paired benchmark harness adapted from `scripts/perf/headless_rpc_benchmark.py`, **without** the frame rejection (CA-8) | C-10 | R-H1…R-H3 |
-| **E-2** | Pre-specify sample sizes, margins, budgets, stopping rules (**owner decision O-7**) | E-1 | R-H5 |
-| **E-3** | Per-model qualification runs across §13.3 workloads (**owner decision O-5**) | E-2 | AC-45…AC-48 |
-| **E-4** | Tune batch thresholds, pin limits, cache behavior from measured workloads | E-3 | R-D17, R-D18 |
+| **E-2** | Freeze powered sample, margins, budgets and stopping rules under O-7 | E-1 | R-H5 |
+| **E-3** | Per-model qualification across §13.3 under O-5 | E-2, E-5 | AC-45…AC-48 |
+| **E-4** | Tune only on separate pilots. Any changed configuration restarts qualification on a fresh holdout. | E-1 | R-D17, R-D18 |
 | **E-5** | Disable-without-stranding implementation and test | C-10 | AC-42 |
-| **E-6** | Promotion recommendation to owner | E-3, E-5 | **owner decision** |
+| **E-6** | Record per-model promote/hold decision with evidence | E-3, E-5 | §14; no default flip in this phase |
 
 ### Cross-cutting
 
@@ -1256,80 +1311,21 @@ isolate whether working memory improves outcomes (R-E18).
 
 ## 17. Migration and rollback
 
-- **Migration.** None required for phase A–C: paging is a projection over an
-  unchanged transcript. Phase D adds records under the O-2 decision; if O-2(a)
-  is chosen, there is no migration at all, only additive rows that old readers
-  ignore (R-E8, AC-43).
-- **Rollback.** Three levels, each independently sufficient:
-  1. **Policy off** — every surface returns to today's byte-identical behavior
-     (R-C3, AC-20). This is the primary rollback and must be tested, not assumed.
-  2. **Paging off, folds kept** — sessions with existing folds still open and
-     unfold (AC-41, AC-42).
-  3. **Reader removed** — R-B2 forces no hidden bodies, so removing the reader
-     cannot strand evidence. This is why R-B2 is checked before any hiding.
-- **No destructive step.** Nothing in this spec deletes, rewrites or migrates
-  existing session content. Rollback never requires touching stored sessions.
+No migration. Disabling the policy clears masks, pins and derived views.
+Previously recorded calls remain ordinary history. Do not remove their
+results, re-execute their actions or treat their quoted handles as authority.
+With paging off, preserve canonical fold replay and explicit `/unfold`. If
+the unpaged input no longer fits, report that fact and the available manual
+reduction; never fall through to a lossy path over an active fold.
 
----
+## 18. Review and next milestone
 
-## 18. Self-review
-
-### 18.1 Coverage against plan sections A–E
-
-| Plan section | Covered by | Gap check |
-|---|---|---|
-| A. Baseline and shadow planner | §5, tickets A-1…A-4 | Opportunity rate made concrete with numerator/denominator and a separate control (§5.4). Content-free measurement enforced by test, not review (R-A3). |
-| B. Safe retrieval | §6, tickets B-1…B-8 | Lifecycle, handle contract, authorization order, bounded arithmetic, spill exclusion, negative fixtures. Live-vs-durable binding resolved (R-B7). |
-| C-prereq. One decision per generation | §7, tickets C-0…C-4 | Four surfaces mapped; placement inside the attempt path specified with ordering rationale; the RPC duplication found at HEAD is named (CA-3). |
-| C. Paging | §8, §9, tickets C-5…C-11 | Narrow allowlist, deterministic ranking, in-place descriptors, protection, escalation, worked traces. |
-| D. Folds and working memory | §10, tickets D-0…D-7 | Restoration contract unchanged; version decision escalated to owner; brief/index classification and precedence rule specified. |
-| E. Tune, qualify, decide | §13, tickets E-1…E-6 | Method borrowing with the one corrected rule; per-model gates; pre-specified stopping rules; promotion is an owner decision. |
-| Qualification protocol table | §13.2 | All four questions carried with their stop/hold conditions. |
-| Source map and handoff | §3.1 | Every named symbol re-verified at HEAD; two assumptions corrected (CA-3, CA-8). |
-
-### 18.2 Contradiction check
-
-Potential contradictions found and resolved while writing:
-
-1. **"Retain lossless folding behind selective observation paging" vs. "one
-   policy, no stacking."** Resolved by P-2: paging is a projection, folding is
-   durability. They are stages of one decision (P-1), not two competing
-   reducers. The plan's "indexed prefix folds second" is the escalation path
-   (R-D19), not a parallel mechanism.
-2. **"Never hide evidence in restricted runs without a reader" vs. "page cold
-   observations."** Resolved by R-B2: the policy degrades to no-op. This is a
-   real cost (no savings in restricted runs) and is stated as such rather than
-   papered over.
-3. **"Apply before each provider request" vs. "reuse the same view across
-   retries."** Resolved by generation identity (R-C9/R-C10): reuse is defined
-   per generation, and any changed tuple component forces recomputation.
-4. **"Prefer leaving original permitted content visible" vs. "batch only
-   positive net savings."** These point the same way and are consistent: both
-   say do not page when the result is not a clear win (R-B19, R-D9).
-5. **"Never promote a note to system authority" vs. "keep binding constraints
-   visible."** Resolved by R-E14: visibility is achieved by *refusing the
-   fold* when protection cannot fit, not by promoting the note.
-6. **Shell output excluded vs. "measure the share reclaimable in one
-   autonomous turn."** Not a contradiction but a real tension: shell output is
-   often the largest single contributor. Stated openly (O-6) so the owner sees
-   that phase-1 savings may be smaller than the workload suggests, rather than
-   discovering it after building.
-
-### 18.3 Honest limits of this spec
-
-- No number in §2 is measured. The only measured figures referenced anywhere
-  are those already recorded in [the scope of record](README.md) on named
-  commits, and they concern startup, size and RPC latency — not context
-  policy.
-- The opportunity rate (H-1) is the first real gate. If the corpus has no
-  pressure events, this whole effort has nothing to optimize and the honest
-  outcome is to stop, per §5.4.
-- Phase-1 paging covers only `read`/`grep`/`find`/`ls`. That is a deliberately
-  small allowlist. Savings will be modest until shell output is admitted, and
-  admitting it requires its own evidence.
-- `bd-wiw80` is open. If paging increases archive decode frequency, that cost
-  is real and unmeasured.
-- This spec does not claim any quality improvement. §13 exists to find out.
+The design review closed the seven choices in §14. No empirical gate has
+passed yet. A-1 through A-4 must produce the frozen corpus manifest, a
+per-scenario opportunity table, request-equivalence results, privacy negatives
+and overhead measurements. Record a go/hold decision before undertaking B.
+Treat `bd-wiw80` as unresolved and keep fold restoration independent of any
+future memoization.
 
 ---
 
@@ -1358,6 +1354,4 @@ plan):
 
 ---
 
-*Specification only. Nothing in this document authorizes implementation,
-rollout, live provider calls, private session collection, or delegation. The
-owner decides whether to proceed, and §14 lists exactly what needs deciding.*
+*Specification only. The first checkpoint is an offline opportunity report.*
