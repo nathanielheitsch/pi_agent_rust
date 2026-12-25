@@ -162,6 +162,7 @@ fn message_cost(message: &Message, provider: Option<&str>) -> u64 {
 }
 
 /// Preflight only, for one append-only segment with stable prompt and tools.
+///
 /// As with `EstimateAccumulator::upper_bound_tokens`, each ordinary token
 /// covers at least one byte. This bounds the planner, not provider wire usage.
 pub struct PressureBound {
