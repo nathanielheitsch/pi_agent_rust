@@ -401,6 +401,9 @@ def flagged_line_is_loop_free(source: str, line_no: int) -> bool:
 # do not bind historical source/context bytes into an unrelated patch.
 REVIEW_PATH = "scripts/ubs_adjudications.json"
 REVIEW_SCHEMA = "pi.ubs.adjudications.v1"
+# The accumulated source-bound history crossed 4 MiB at ~1,500 records.
+# Bound parsing separately from the existing record and per-record limits.
+MAX_REVIEW_BYTES = 8 * 1024 * 1024
 REVIEW_CLASSES = {"detector_false_positive", "intentional_test_oracle", "bounded_cost"}
 
 
@@ -533,8 +536,8 @@ def load_individual_reviews(root: Path) -> IndividualReviews:
     blob = _index_blob(root, REVIEW_PATH)
     if blob is None:
         return IndividualReviews({}, b"", {}, 0)
-    if len(blob) > 4 * 1024 * 1024:
-        raise ReviewError("review file exceeds 4 MiB")
+    if len(blob) > MAX_REVIEW_BYTES:
+        raise ReviewError(f"review file exceeds {MAX_REVIEW_BYTES} bytes")
     _working_matches(root, REVIEW_PATH, blob)
     document = json.loads(blob.decode("utf-8"), object_pairs_hook=_unique_json_object)
     if (
@@ -2531,6 +2534,11 @@ def run_individual_review_self_test() -> None:
             rejected(label, lambda: load_individual_reviews(root))
         stage(REVIEW_PATH, '{"schema":"a","schema":"b","reviews":[]}')
         rejected("duplicate JSON keys", lambda: load_individual_reviews(root))
+        at_limit = json.dumps(document).ljust(MAX_REVIEW_BYTES)
+        stage(REVIEW_PATH, at_limit)
+        check("byte limit inclusive", finding in load_individual_reviews(root).reviews)
+        stage(REVIEW_PATH, at_limit + " ")
+        rejected("review document over byte limit", lambda: load_individual_reviews(root))
         stage_document(document)
         # Explicit character-column contract on the individual-review path:
         # same bound as decode_native_scan, raw columns/IDs preserved. The

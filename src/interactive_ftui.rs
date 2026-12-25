@@ -68,6 +68,8 @@ mod info_commands;
 mod plan_commands;
 pub mod session_pins;
 mod settings;
+mod streaming;
+mod viewport;
 mod workspace_commands;
 
 pub use settings::{SettingsKey, SettingsSnapshot};
@@ -2139,22 +2141,10 @@ pub struct PiFtuiModel {
     /// value, so a revision seen once in the render cache can never label
     /// different content.
     transcript_revision: u64,
-    /// Per-entry rendered-line cache, index-aligned with `transcript`
-    /// (issue #201): reuses a block's styled lines while its revision
-    /// matches, so a frame re-renders only changed entries plus the
-    /// in-flight streaming tail instead of the whole transcript. Interior
-    /// mutability because `view()` builds frames through `&self`. Cleared
-    /// whenever the styling inputs change (theme picker) and whenever the
-    /// body width changes: cached lines are wrapped (issue #227) and tables
-    /// fitted (gh #195) for one width only.
-    render_cache: std::cell::RefCell<Vec<Option<CachedBlock>>>,
-    /// Body width the blocks in `render_cache` were rendered for. A frame at
-    /// a different width drops the cache before reusing anything; see
-    /// [`PiFtuiModel::conversation_text`].
-    render_cache_width: std::cell::Cell<u16>,
-    /// `(rendered, reused)` block counts from the most recent
-    /// `conversation_text()` pass — the observable that keeps the cache
-    /// honest in tests (O(changed) per frame, not O(transcript)).
+    /// Exact block heights and bounded styled rows for the current body width.
+    render_cache: std::cell::RefCell<viewport::TranscriptLayout>,
+    reply_layout: std::cell::RefCell<streaming::ReplyLayout>,
+    /// (Rendered, reused) entries in the last layout pass.
     render_stats: std::cell::Cell<(usize, usize)>,
     /// Busy state for a long out-of-turn driver operation (issue #203):
     /// session load/new, model switch, compaction, extension commands.
@@ -2171,14 +2161,6 @@ pub struct PiFtuiModel {
     /// Transcript markdown spacing policy (issue #202), resolved from
     /// `markdown.spacing` in settings at launch.
     markdown_spacing: crate::config::MarkdownSpacing,
-}
-
-/// One cached transcript block (issue #201): the styled lines produced for
-/// the entry whose revision is recorded here.
-#[derive(Debug)]
-struct CachedBlock {
-    revision: u64,
-    lines: Vec<ftui::text::Line<'static>>,
 }
 
 /// A long out-of-turn driver operation the status region is animating
@@ -2409,8 +2391,8 @@ impl PiFtuiModel {
             suspending: false,
             watchdog: LoopWatchdog::new(),
             transcript_revision: 0,
-            render_cache: std::cell::RefCell::new(Vec::new()),
-            render_cache_width: std::cell::Cell::new(0),
+            render_cache: std::cell::RefCell::default(),
+            reply_layout: std::cell::RefCell::default(),
             render_stats: std::cell::Cell::new((0, 0)),
             busy: None,
             terminal_progress: None,
@@ -2499,7 +2481,8 @@ impl PiFtuiModel {
     /// Whether thinking starts shown in full (`hideThinkingBlock` off) or
     /// collapsed to one line. ctrl+t flips it either way.
     #[must_use]
-    pub const fn with_thinking_visible(mut self, visible: bool) -> Self {
+    pub fn with_thinking_visible(mut self, visible: bool) -> Self {
+        self.render_cache.get_mut().clear();
         self.show_thinking = visible;
         self
     }
@@ -2513,7 +2496,8 @@ impl PiFtuiModel {
 
     /// Set the transcript markdown spacing policy (issue #202).
     #[must_use]
-    pub const fn with_markdown_spacing(mut self, spacing: crate::config::MarkdownSpacing) -> Self {
+    pub fn with_markdown_spacing(mut self, spacing: crate::config::MarkdownSpacing) -> Self {
+        self.render_cache.get_mut().clear();
         self.markdown_spacing = spacing;
         self
     }
@@ -2576,7 +2560,8 @@ impl PiFtuiModel {
 
     /// Apply a theme-derived palette (defaults to the built-in colors).
     #[must_use]
-    pub const fn with_palette(mut self, palette: FtuiPalette) -> Self {
+    pub fn with_palette(mut self, palette: FtuiPalette) -> Self {
+        self.render_cache.get_mut().clear();
         self.palette = palette;
         self
     }
@@ -2952,6 +2937,7 @@ impl PiFtuiModel {
         }
         if !self.streaming.is_empty() {
             let text = std::mem::take(&mut self.streaming);
+            self.reply_layout.take();
             self.push_entry(EntryRole::Assistant, text);
         }
     }
@@ -3275,6 +3261,7 @@ impl PiFtuiModel {
             } => {
                 if discard_incomplete {
                     self.streaming.clear();
+                    self.reply_layout.take();
                     self.thinking.clear();
                 } else {
                     self.flush_stream();
@@ -4321,6 +4308,7 @@ impl PiFtuiModel {
                 self.transcript.clear();
                 self.render_cache.borrow_mut().clear();
                 self.streaming.clear();
+                self.reply_layout.take();
                 self.thinking.clear();
                 self.current_tool = None;
                 self.scroll_from_tail = 0;
@@ -5571,6 +5559,8 @@ impl PiFtuiModel {
         self.transcript.clear();
         self.render_cache.borrow_mut().clear();
         self.streaming.clear();
+        self.reply_layout.take();
+        self.thinking.clear();
         // A resumed conversation's prompts become recallable (up arrow) when
         // nothing has been typed yet this run.
         if self.input_history.is_empty() {
@@ -5690,147 +5680,6 @@ impl PiFtuiModel {
     const fn table_width_for(cols: u16) -> u16 {
         let usable = cols.saturating_sub(2);
         if usable < 20 { 20 } else { usable }
-    }
-
-    /// Build the styled conversation, wrapped to `width` cells. Assistant
-    /// content renders as markdown (auto-detected; plain text stays plain);
-    /// other roles get their prefix on the first line, matching indent on
-    /// continuations, and role style.
-    ///
-    /// `width` is the conversation body's own width, taken from the frame
-    /// rather than from `self.term`: the frame is authoritative (the first
-    /// frame renders before any `Event::Resize` arrives, and the test
-    /// simulator renders at an arbitrary size without one).
-    ///
-    /// Note: markdown rendering and wrapping both change line counts vs the
-    /// raw text, so `conversation_line_count()` is an approximation for
-    /// scroll clamping in `update()`; the view recomputes offsets against the
-    /// rendered total.
-    fn conversation_text(&self, width: u16) -> Text<'static> {
-        // Assistant output always renders as markdown, matching the glamour
-        // treatment in the bubbletea stack (auto-detection would leave short
-        // or mostly-plain replies unstyled). Tables are fitted to the body
-        // width (gh #195: at natural width a wide table overflowed the frame
-        // and its cells were clipped mid-column).
-        let theme = ftui_extras::markdown::MarkdownTheme::default();
-        let md = ftui_extras::markdown::MarkdownRenderer::new(theme.clone())
-            .table_max_width(Self::table_width_for(width));
-        let palette = self.palette;
-        let compact = self.markdown_spacing == crate::config::MarkdownSpacing::Compact;
-        let wrap_width = usize::from(width);
-        // Cached blocks hold lines already wrapped to (and tables already
-        // fitted to) one width, so a width change invalidates all of them
-        // (issue #227, gh #195). The resize handler clears the cache on the
-        // same condition; this check is what makes the guarantee hold
-        // against the frame rather than against `self.term`, covering the
-        // first frame — which renders before any `Event::Resize` arrives —
-        // and any later frame whose width the model was not told about.
-        if self.render_cache_width.get() != width {
-            self.render_cache.borrow_mut().clear();
-            self.render_cache_width.set(width);
-        }
-        // Per-entry render cache (issue #201): reuse each block's styled
-        // lines while its revision matches, so a frame costs O(changed
-        // entries + streaming tail) markdown renders, not O(transcript).
-        let mut cache = self.render_cache.borrow_mut();
-        cache.resize_with(self.transcript.len(), || None);
-        let mut rendered_blocks = 0_usize;
-        let mut reused_blocks = 0_usize;
-        let mut lines: Vec<ftui::text::Line<'static>> =
-            Vec::with_capacity(self.conversation_line_count());
-        for (idx, entry) in self.transcript.iter().enumerate() {
-            if entry.card == Some(CardState::Pending) {
-                // Pending cards animate with the shared spinner frame, so
-                // their lines are frame-dependent: always render fresh and
-                // leave no stale cache slot behind.
-                cache[idx] = None;
-                rendered_blocks += 1;
-                let mut block_lines: Vec<ftui::text::Line<'static>> = Vec::new();
-                push_card_block(
-                    &mut block_lines,
-                    CardState::Pending,
-                    &entry.text,
-                    entry.detail.as_ref(),
-                    entry.diff_styled,
-                    entry.group_count,
-                    &palette,
-                    self.spinner.current_frame,
-                    self.tools_expanded,
-                );
-                wrap_body_block(&mut block_lines, wrap_width, &theme);
-                lines.extend(block_lines);
-                continue;
-            }
-            if let Some(block) = cache[idx].as_ref()
-                && block.revision == entry.revision
-            {
-                reused_blocks += 1;
-                lines.extend(block.lines.iter().cloned());
-                continue;
-            }
-            rendered_blocks += 1;
-            let mut block_lines: Vec<ftui::text::Line<'static>> = Vec::new();
-            if let Some(state) = entry.card {
-                push_card_block(
-                    &mut block_lines,
-                    state,
-                    &entry.text,
-                    entry.detail.as_ref(),
-                    entry.diff_styled,
-                    entry.group_count,
-                    &palette,
-                    self.spinner.current_frame,
-                    self.tools_expanded,
-                );
-            } else if entry.role == EntryRole::Thinking && !self.show_thinking {
-                let summary = collapsed_thinking(&entry.text);
-                push_role_block(&mut block_lines, entry.role, &summary, &palette, &md);
-            } else {
-                push_role_block(&mut block_lines, entry.role, &entry.text, &palette, &md);
-                if compact && entry.role == EntryRole::Assistant {
-                    block_lines = apply_compact_spacing(&block_lines, &theme);
-                }
-            }
-            // Wrap last, and cache the wrapped result: compact spacing reads
-            // blank-line runs, which wrapping must not manufacture, and the
-            // cached line count has to be the visual one the scroll math uses.
-            wrap_body_block(&mut block_lines, wrap_width, &theme);
-            lines.extend(block_lines.iter().cloned());
-            cache[idx] = Some(CachedBlock {
-                revision: entry.revision,
-                lines: block_lines,
-            });
-        }
-        self.render_stats.set((rendered_blocks, reused_blocks));
-        // In-flight thinking shows live, as OMP streams it, and shown or
-        // collapsed like the entry it becomes at the next flush. It used to
-        // stay invisible until the turn's text or a tool card flushed it.
-        let thinking = self.thinking.trim();
-        if !thinking.is_empty() {
-            let text = if self.show_thinking {
-                thinking.to_string()
-            } else {
-                collapsed_thinking(thinking)
-            };
-            let mut block = Vec::new();
-            push_role_block(&mut block, EntryRole::Thinking, &text, &palette, &md);
-            wrap_body_block(&mut block, wrap_width, &theme);
-            lines.extend(block);
-        }
-        if !self.streaming.is_empty() {
-            // Streaming fragments may end mid-construct; the streaming
-            // renderer is tolerant of unterminated markdown. The in-flight
-            // tail is deliberately uncached — it changes every delta.
-            let rendered = md.render_streaming(&self.streaming);
-            let mut tail = if compact {
-                apply_compact_spacing(rendered.lines(), &theme)
-            } else {
-                rendered.lines().to_vec()
-            };
-            wrap_body_block(&mut tail, wrap_width, &theme);
-            lines.extend(tail);
-        }
-        Text::from_lines(lines)
     }
 }
 
@@ -6112,23 +5961,16 @@ impl PiFtuiModel {
         // Conversation body with tail-follow scroll. `scroll_from_tail == 0`
         // sticks to the bottom; scrolling up pins an offset measured from the
         // tail so streaming appends don't yank the view.
-        let body_text = self.conversation_text(regions.body.width);
-        let total_lines = body_text.lines().len();
+        //
+        // Viewport-first (W1a): the authoritative total comes from the exact
+        // height index (no whole-transcript assembly), and the widget gets
+        // only the `[offset, offset + visible)` window. Handing the widget
+        // just the rows that fit rather than the whole transcript plus a
+        // scroll offset also keeps `Paragraph::scroll`'s u16 saturation past
+        // 65535 rows from ever mattering — which wrapping (issue #227) makes
+        // a long session reach several times sooner.
         let visible = usize::from(regions.body.height).max(1);
-        // Record the authoritative total for update()'s scroll clamping
-        // (issue #206); see `rendered_total_lines`.
-        self.rendered_total_lines.set(total_lines);
-        let from_tail = self
-            .scroll_from_tail
-            .min(total_lines.saturating_sub(visible));
-        let offset = total_lines.saturating_sub(visible + from_tail);
-        // Hand the widget just the rows that fit rather than the whole
-        // transcript plus a scroll offset: `Paragraph::scroll` takes a u16,
-        // and past 65535 rows it saturates and draws from the wrong place
-        // instead of the tail — which wrapping (issue #227) makes a long
-        // session reach several times sooner. Slicing also means the widget
-        // measures a screenful instead of the entire history each frame.
-        let window = Text::from_lines(body_text.lines().iter().skip(offset).take(visible).cloned());
+        let window = self.conversation_window(regions.body.width, visible, self.scroll_from_tail);
         Paragraph::new(window).render(regions.body, frame);
 
         // Pinned error banner (bd-cv653.9.2): sits between the conversation
@@ -6223,6 +6065,9 @@ impl PiFtuiModel {
         }
 
         // Footer: scroll indicator wins; otherwise last-turn usage stats.
+        let from_tail = self
+            .scroll_from_tail
+            .min(self.rendered_total_lines.get().saturating_sub(visible));
         let footer = if from_tail > 0 {
             format!("[{from_tail} lines up] End to follow")
         } else if let Some(usage) = &self.usage_line {

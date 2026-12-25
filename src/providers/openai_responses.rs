@@ -17,8 +17,10 @@ use base64::Engine;
 use futures::StreamExt;
 use futures::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
+use serde_json::value::{RawValue, to_raw_value};
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll};
 
 // ============================================================================
@@ -36,6 +38,7 @@ const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
 /// OpenAI Responses API provider.
 pub struct OpenAIResponsesProvider {
     client: Client,
+    input_cache: Mutex<Option<EncodedInput>>,
     model: String,
     base_url: String,
     provider: String,
@@ -59,6 +62,7 @@ impl OpenAIResponsesProvider {
     pub fn new(model: impl Into<String>) -> Self {
         Self {
             client: Client::new(),
+            input_cache: Mutex::new(None),
             model: model.into(),
             base_url: OPENAI_RESPONSES_API_URL.to_string(),
             provider: "openai".to_string(),
@@ -184,7 +188,22 @@ impl OpenAIResponsesProvider {
         context: &Context<'_>,
         options: &StreamOptions,
     ) -> OpenAIResponsesRequest {
-        let input = build_openai_responses_input(context, &self.model, &self.provider, &self.api);
+        let input = self.convert_input(&context.messages);
+        OpenAIResponsesRequest(self.request_with_input(context, options, input))
+    }
+
+    fn convert_input(&self, messages: &[Message]) -> Vec<OpenAIResponsesInputItem> {
+        build_openai_responses_input(messages, &self.model, &self.provider, &self.api)
+    }
+
+    // Only the input array is stable. Recompute instructions, tool schemas,
+    // affinity, reasoning and all other options even on an exact hit.
+    fn request_with_input<I>(
+        &self,
+        context: &Context<'_>,
+        options: &StreamOptions,
+        input: I,
+    ) -> ResponsesBody<I> {
         let tools: Option<Vec<OpenAIResponsesTool>> = if context.tools.is_empty() {
             None
         } else {
@@ -242,7 +261,7 @@ impl OpenAIResponsesProvider {
             (None, None, None, None, None)
         };
 
-        OpenAIResponsesRequest {
+        ResponsesBody {
             model: self.model.clone(),
             input,
             instructions,
@@ -464,45 +483,8 @@ impl Provider for OpenAIResponsesProvider {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
         let (authorization_header_value, auth_value) = self.request_auth(options).await?;
 
-        let request_body = self.build_request(context, options);
+        let body = self.stream_body(context, options).await?;
 
-        // before_provider_request rewrite hook (gh #167 / bd-1q31s): offer
-        // the fully-built body to extensions, validate any rewrite, and fail
-        // open to the original body on rejection. The rewritten JSON is sent
-        // verbatim (after validation) so extension-added provider fields
-        // survive; auth headers are never part of the exchange.
-        let mut rewritten_body: Option<serde_json::Value> = None;
-        if let Some(hook) = &options.before_provider_request {
-            match serde_json::to_value(&request_body) {
-                Ok(original) => {
-                    let event = crate::provider::BeforeProviderRequestEvent {
-                        provider: self.provider.clone(),
-                        api: self.api.clone(),
-                        model: self.model.clone(),
-                        base_url: self.base_url.clone(),
-                        payload: original,
-                    };
-                    if let Some(mutated) = hook.rewrite(event).await {
-                        match validate_rewritten_responses_request(mutated) {
-                            Ok(validated) => rewritten_body = Some(validated),
-                            Err(reason) => {
-                                tracing::warn!(
-                                    "before_provider_request rewrite rejected (fail-open, original request kept): {reason}"
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "failed to serialize request body for before_provider_request (fail-open): {err}"
-                    );
-                }
-            }
-        }
-
-        // Note: Content-Type is set by .json() below; setting it here too
-        // produces a duplicate header that OpenAI's server rejects.
         let mut request = self.client.post(&self.base_url).header(
             "Accept",
             "text/event-stream, application/x-ndjson, application/ndjson",
@@ -557,10 +539,10 @@ impl Provider for OpenAIResponsesProvider {
             &["authorization"],
         );
 
-        let request = match &rewritten_body {
-            Some(body) => request.json(body)?,
-            None => request.json(&request_body)?,
-        };
+        // Same header position as RequestBuilder::json; the body is already encoded.
+        let request = request
+            .header("Content-Type", "application/json")
+            .body(body);
 
         let response = Box::pin(request.send()).await?;
         let status = response.status();
@@ -1971,6 +1953,375 @@ pub(crate) fn extract_chatgpt_account_id(token: &str) -> Option<String> {
 // OpenAI Responses API Types (minimal)
 // ============================================================================
 
+// Context has no revision and ordinary CLI secret screening can detach every
+// Arc on every turn. Keep exact content witnesses as well as Weak identity:
+// an outstanding Weak pins the allocation (not its contents), prevents
+// Arc::get_mut, and Arc::make_mut dissociates it before writing. No address
+// can be recycled under that Weak. Never use Value equality for tool arguments
+// (e.g. -0.0 and 0.0 have different wire spellings).
+enum BlockWitness {
+    Text(Box<str>, Option<Box<str>>),
+    Other(Box<[u8]>),
+}
+
+impl BlockWitness {
+    fn capture(block: &ContentBlock) -> Result<Self> {
+        Ok(match block {
+            ContentBlock::Text(text) => Self::Text(
+                text.text.as_str().into(),
+                text.text_signature.as_deref().map(Into::into),
+            ),
+            _ => Self::Other(serde_json::to_vec(block)?.into_boxed_slice()),
+        })
+    }
+
+    fn matches(&self, block: &ContentBlock) -> bool {
+        match (self, block) {
+            (Self::Text(text, signature), ContentBlock::Text(current)) => {
+                text.as_ref() == current.text.as_str()
+                    && signature.as_deref() == current.text_signature.as_deref()
+            }
+            (Self::Other(bytes), _) => {
+                serde_json::to_vec(block).is_ok_and(|encoded| encoded.as_slice() == bytes.as_ref())
+            }
+            _ => false,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Text(text, signature) => text.len() + signature.as_deref().map_or(0, str::len),
+            Self::Other(bytes) => bytes.len(),
+        }
+    }
+}
+
+enum InputWitness {
+    User(Box<str>),
+    Assistant(Weak<AssistantMessage>, bool, Box<[BlockWitness]>),
+    Output(
+        Weak<crate::model::ToolResultMessage>,
+        Box<str>,
+        Box<[BlockWitness]>,
+    ),
+}
+
+fn same_input_origin(message: &AssistantMessage, model: &str, provider: &str, api: &str) -> bool {
+    message.model == model && message.provider == provider && message.api == api
+}
+
+// These three shapes produce exactly one identical input_text part. Other
+// user blocks (notably mutable images) take the ordinary fresh path.
+fn plain_input(message: &Message) -> Option<&str> {
+    match message {
+        Message::User(user) => match &user.content {
+            UserContent::Text(text) => Some(text),
+            UserContent::Blocks(blocks) => match blocks.as_slice() {
+                [ContentBlock::Text(text)] => Some(&text.text),
+                _ => None,
+            },
+        },
+        Message::Custom(custom) => Some(&custom.content),
+        _ => None,
+    }
+}
+
+impl InputWitness {
+    fn capture(message: &Message, provider: &OpenAIResponsesProvider) -> Result<Self> {
+        let blocks = |content: &[ContentBlock]| {
+            content
+                .iter()
+                .map(BlockWitness::capture)
+                .collect::<Result<Box<[_]>>>()
+        };
+        Ok(match message {
+            Message::Assistant(m) => Self::Assistant(
+                Arc::downgrade(m),
+                same_input_origin(m, &provider.model, &provider.provider, &provider.api),
+                blocks(&m.content)?,
+            ),
+            Message::ToolResult(m) => Self::Output(
+                Arc::downgrade(m),
+                m.tool_call_id.as_str().into(),
+                blocks(&m.content)?,
+            ),
+            Message::User(_) | Message::Custom(_) => {
+                Self::User(plain_input(message).expect("checked plain input").into())
+            }
+        })
+    }
+
+    fn matches(&self, message: &Message, provider: &OpenAIResponsesProvider) -> bool {
+        let equal = |saved: &[BlockWitness], current: &[ContentBlock]| {
+            saved.len() == current.len()
+                && saved
+                    .iter()
+                    .zip(current)
+                    .all(|(key, block)| key.matches(block))
+        };
+        match (self, message) {
+            (Self::User(text), m) => plain_input(m) == Some(text.as_ref()),
+            (Self::Assistant(source, origin, blocks), Message::Assistant(m)) => {
+                *origin == same_input_origin(m, &provider.model, &provider.provider, &provider.api)
+                    && (source.ptr_eq(&Arc::downgrade(m)) || equal(blocks, &m.content))
+            }
+            (Self::Output(source, id, blocks), Message::ToolResult(m)) => {
+                source.ptr_eq(&Arc::downgrade(m))
+                    || (id.as_ref() == m.tool_call_id.as_str() && equal(blocks, &m.content))
+            }
+            _ => false,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let size = |blocks: &[BlockWitness]| {
+            std::mem::size_of_val(blocks)
+                + blocks.iter().map(BlockWitness::heap_bytes).sum::<usize>()
+        };
+        match self {
+            Self::User(text) => text.len(),
+            Self::Assistant(_, _, blocks) => size(blocks) + size_of::<AssistantMessage>(),
+            Self::Output(_, id, blocks) => {
+                size(blocks) + id.len() + size_of::<crate::model::ToolResultMessage>()
+            }
+        }
+    }
+}
+
+const MAX_INPUT_MESSAGES: usize = 8192;
+const MAX_INPUT_ITEMS: usize = 32_768;
+const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
+// Preflight the entire projection (including a reused prefix) before even
+// comparing detached witnesses. Charge for fixed storage and worst-case JSON
+// escaping: a text byte costs one witness byte plus up to six on the wire.
+// This deliberately rejects some inputs that would fit after serialization.
+struct InputBudget {
+    bytes: usize,
+    items: usize,
+}
+
+impl InputBudget {
+    const fn charge(&mut self, bytes: usize) -> Option<()> {
+        if bytes > self.bytes {
+            return None;
+        }
+        self.bytes -= bytes;
+        Some(())
+    }
+
+    // Arguments appear both in the witness and as stringified JSON on the
+    // wire. Walk borrowed values, never serialize a giant argument to size it.
+    fn argument(&mut self, value: &serde_json::Value, depth: usize) -> Option<()> {
+        use serde_json::Value;
+        if depth > 64 {
+            return None;
+        }
+        self.charge(80)?; // delimiters, scalar spelling and traversal bound
+        match value {
+            Value::String(s) => self.charge(s.len().checked_mul(14)?)?,
+            Value::Array(values) => {
+                for child in values {
+                    self.argument(child, depth + 1)?;
+                }
+            }
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    self.charge(key.len().checked_mul(14)?)?;
+                    self.argument(child, depth + 1)?;
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn message(&mut self, message: &Message) -> Option<()> {
+        let blocks = match message {
+            // Context has no settlement flag. Trust the native Responses API
+            // tags, where usage arrives only on termination, not other streams
+            // (e.g. Anthropic can report positive usage at start).
+            Message::Assistant(m) => {
+                let responses = matches!(
+                    m.api.as_str(),
+                    "openai-responses" | "openai-codex-responses"
+                );
+                if !responses
+                    || m.usage.total_tokens == 0
+                    || m.content.is_empty()
+                    || !matches!(
+                        m.stop_reason,
+                        StopReason::Stop | StopReason::Length | StopReason::ToolUse
+                    )
+                {
+                    return None;
+                }
+                &m.content
+            }
+            Message::ToolResult(m) => {
+                self.charge(m.tool_call_id.len().checked_mul(7)?)?;
+                &m.content
+            }
+            Message::User(_) | Message::Custom(_) => {
+                self.items = self.items.checked_sub(1)?;
+                return self.charge(plain_input(message)?.len().checked_mul(7)?);
+            }
+        };
+        self.items = self.items.checked_sub(blocks.len().max(1))?;
+        self.charge(blocks.len() * 256)?;
+        for block in blocks {
+            let (text, signature, factor) = match block {
+                ContentBlock::Text(t) => (&t.text, &t.text_signature, 7),
+                ContentBlock::Thinking(t) => (&t.thinking, &t.thinking_signature, 12),
+                ContentBlock::ToolCall(t) => {
+                    self.charge(t.id.len().checked_mul(12)?)?;
+                    self.argument(&t.arguments, 0)?;
+                    (&t.name, &t.thought_signature, 12)
+                }
+                _ => return None, // never capture inline images or media
+            };
+            let length = text
+                .len()
+                .checked_add(signature.as_ref().map_or(0, String::len))?;
+            self.charge(length.checked_mul(factor)?)?;
+        }
+        Some(())
+    }
+}
+
+// The owned representation of each converted item is its compact JSON. This
+// avoids retaining a second tree of Strings, Values and spare Vec capacity.
+#[derive(Default)]
+struct EncodedInput {
+    keys: Vec<InputWitness>,
+    items: Vec<Box<RawValue>>,
+    heap_bytes: usize,
+    #[cfg(test)]
+    reused_messages: usize,
+}
+
+impl EncodedInput {
+    fn eligible(messages: &[Message]) -> bool {
+        if messages.is_empty() || messages.len() > MAX_INPUT_MESSAGES {
+            return false;
+        }
+        let mut budget = InputBudget {
+            bytes: MAX_INPUT_BYTES - messages.len() * 512,
+            items: MAX_INPUT_ITEMS,
+        };
+        messages.iter().all(|m| budget.message(m).is_some())
+    }
+
+    fn is_prefix(&self, messages: &[Message], provider: &OpenAIResponsesProvider) -> bool {
+        let n = self.keys.len();
+        // Only signed assistant text can mutate an earlier item, even
+        // through intervening assistants that emit nothing. Rebuild across
+        // this ambiguous seam; user and tool items are unconditional barriers.
+        n <= messages.len()
+            && !(matches!(self.keys.last(), Some(InputWitness::Assistant(..)))
+                && matches!(messages.get(n), Some(Message::Assistant(_))))
+            && self
+                .keys
+                .iter()
+                .zip(messages)
+                .all(|(key, m)| key.matches(m, provider))
+    }
+
+    fn extend(&mut self, messages: &[Message], provider: &OpenAIResponsesProvider) -> Option<()> {
+        let tail = &messages[self.keys.len()..];
+        #[cfg(test)]
+        {
+            self.reused_messages = self.keys.len();
+        }
+        if tail.is_empty() {
+            return Some(());
+        }
+        for message in tail {
+            let key = InputWitness::capture(message, provider).ok()?;
+            self.heap_bytes += key.heap_bytes();
+            self.keys.push(key);
+            self.fits().then_some(())?;
+        }
+        for item in provider.convert_input(tail) {
+            let raw = to_raw_value(&item).ok()?;
+            self.heap_bytes += raw.get().len();
+            self.items.push(raw);
+            self.fits().then_some(())?;
+        }
+        Some(())
+    }
+
+    const fn fits(&self) -> bool {
+        self.items.len() <= MAX_INPUT_ITEMS
+            && self.heap_bytes
+                + self.items.capacity() * size_of::<Box<RawValue>>()
+                + self.keys.capacity() * size_of::<InputWitness>()
+                <= MAX_INPUT_BYTES
+    }
+}
+
+impl OpenAIResponsesProvider {
+    // Take, rather than borrow, the single entry. Concurrent requests can
+    // miss but never share mutable state or wait on conversion, hooks or I/O.
+    fn encode_input(&self, context: &Context<'_>, options: &StreamOptions) -> Result<Vec<u8>> {
+        let messages = context.messages.as_ref();
+        let mut cache = self
+            .input_cache
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .filter(|entry| entry.is_prefix(messages, self))
+            .unwrap_or_default();
+        if cache.extend(messages, self).is_none() {
+            // Drop any partial candidate before paying for fresh conversion.
+            drop(cache);
+            return Ok(serde_json::to_vec(&self.build_request(context, options))?);
+        }
+        let body = self.request_with_input(context, options, &cache.items);
+        let bytes = serde_json::to_vec(&body)?;
+        if let Ok(mut slot) = self.input_cache.lock() {
+            *slot = Some(cache);
+        }
+        Ok(bytes)
+    }
+
+    async fn stream_body(&self, context: &Context<'_>, options: &StreamOptions) -> Result<Vec<u8>> {
+        if options.before_provider_request.is_none() && EncodedInput::eligible(&context.messages) {
+            return self.encode_input(context, options);
+        }
+
+        // Hooks always see a freshly converted typed body, never cached items.
+        // Accept validated rewrites verbatim; preserve the typed serialization
+        // (including field order) on no-op, rejection or inspection failure.
+        let request = self.build_request(context, options);
+        if let Some(hook) = &options.before_provider_request {
+            match serde_json::to_value(&request) {
+                Ok(payload) => {
+                    let event = crate::provider::BeforeProviderRequestEvent {
+                        provider: self.provider.clone(),
+                        api: self.api.clone(),
+                        model: self.model.clone(),
+                        base_url: self.base_url.clone(),
+                        payload,
+                    };
+                    if let Some(mutated) = hook.rewrite(event).await {
+                        match validate_rewritten_responses_request(mutated) {
+                            Ok(validated) => return Ok(serde_json::to_vec(&validated)?),
+                            Err(reason) => tracing::warn!(
+                                "before_provider_request rewrite rejected (fail-open, original request kept): {reason}"
+                            ),
+                        }
+                    }
+                }
+                Err(err) => tracing::warn!(
+                    "failed to serialize request body for before_provider_request (fail-open): {err}"
+                ),
+            }
+        }
+        Ok(serde_json::to_vec(&request)?)
+    }
+}
+
 /// Validated re-ingest of a `before_provider_request` rewrite (bd-1q31s).
 ///
 /// The typed request struct cannot round-trip through `Deserialize` (it holds
@@ -1996,9 +2347,13 @@ fn validate_rewritten_responses_request(
 }
 
 #[derive(Debug, Serialize)]
-pub struct OpenAIResponsesRequest {
+#[serde(transparent)]
+pub struct OpenAIResponsesRequest(ResponsesBody<Vec<OpenAIResponsesInputItem>>);
+
+#[derive(Debug, Serialize)]
+struct ResponsesBody<I> {
     model: String,
-    input: Vec<OpenAIResponsesInputItem>,
+    input: I,
     #[serde(skip_serializing_if = "Option::is_none")]
     instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2154,18 +2509,18 @@ fn convert_tool_to_openai_responses(tool: &ToolDef) -> OpenAIResponsesTool {
 
 #[allow(clippy::too_many_lines)]
 fn build_openai_responses_input(
-    context: &Context<'_>,
+    messages: &[Message],
     model: &str,
     provider: &str,
     api: &str,
 ) -> Vec<OpenAIResponsesInputItem> {
-    let mut input = Vec::with_capacity(context.messages.len());
+    let mut input = Vec::with_capacity(messages.len());
 
     // System prompt is sent as top-level `instructions` field, not in input array.
     // Some providers (e.g. OpenAI Codex) require `instructions` and reject system
     // messages in the input array.
 
-    for message in context.messages.iter() {
+    for message in messages {
         match message {
             Message::User(user) => input.push(convert_user_message_to_responses(&user.content)),
             Message::Custom(custom) => input.push(OpenAIResponsesInputItem::User {
@@ -2180,9 +2535,7 @@ fn build_openai_responses_input(
                 // being able to decrypt its reasoning or resolve its IDs.
                 // Gate here as well as in Agent screening: direct Provider
                 // callers and embedded `call_id|fc_id` metadata also reach us.
-                let same_origin = assistant.model == model
-                    && assistant.provider == provider
-                    && assistant.api == api;
+                let same_origin = same_input_origin(assistant, model, provider, api);
                 // Preserve ordering between text and tool calls.
                 let mut pending_text = String::new();
                 let flush_pending =
@@ -2668,6 +3021,435 @@ mod tests {
         let provider = OpenAIResponsesProvider::new("gpt-4o");
         assert_eq!(provider.name(), "openai");
         assert_eq!(provider.api(), "openai-responses");
+    }
+
+    fn input_user(text: &str) -> Message {
+        Message::User(crate::model::UserMessage {
+            content: UserContent::Text(text.to_owned()),
+            timestamp: 0,
+        })
+    }
+
+    fn settled_input(content: Vec<ContentBlock>) -> Message {
+        Message::assistant(AssistantMessage {
+            content,
+            api: "openai-responses".to_owned(),
+            provider: "openai".to_owned(),
+            model: "gpt-test".to_owned(),
+            usage: Usage {
+                total_tokens: 20,
+                ..Usage::default()
+            },
+            ..AssistantMessage::default()
+        })
+    }
+
+    fn signed_input(text: &str) -> Message {
+        signed_input_with_id(text, "msg_merge".into())
+    }
+
+    fn signed_input_with_id(text: &str, id: String) -> Message {
+        settled_input(vec![ContentBlock::Text(TextContent {
+            text: text.to_owned(),
+            text_signature: Some(id),
+        })])
+    }
+
+    fn stream_bytes(
+        provider: &OpenAIResponsesProvider,
+        context: &Context<'_>,
+        options: &StreamOptions,
+    ) -> Vec<u8> {
+        futures::executor::block_on(provider.stream_body(context, options)).unwrap()
+    }
+
+    fn check_reuse(
+        provider: &OpenAIResponsesProvider,
+        context: &Context<'_>,
+        options: &StreamOptions,
+        expected: usize,
+    ) {
+        let fresh = serde_json::to_vec(&provider.build_request(context, options)).unwrap();
+        assert_eq!(stream_bytes(provider, context, options), fresh);
+        assert_eq!(reuse_counts(provider), (context.messages.len(), expected));
+    }
+
+    fn reuse_counts(provider: &OpenAIResponsesProvider) -> (usize, usize) {
+        provider
+            .input_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|entry| (entry.keys.len(), entry.reused_messages))
+            .expect("retained input")
+    }
+
+    #[test]
+    fn responses_reuse_matches_fresh_across_growth_edits_and_projection_changes() {
+        for codex in [false, true] {
+            let mut provider = OpenAIResponsesProvider::new("gpt-test").with_codex_mode(codex);
+            let mut options = StreamOptions::default();
+            let mut context = Context::owned(None, vec![input_user("abc")], vec![]);
+            check_reuse(&provider, &context, &options, 0);
+            context.messages.to_mut().push(signed_input("one"));
+            check_reuse(&provider, &context, &options, 1);
+            check_reuse(&provider, &context, &options, 2);
+
+            // Both a direct merge and one across a dropped thinking block.
+            context.messages.to_mut().push(signed_input("two"));
+            check_reuse(&provider, &context, &options, 0);
+            context
+                .messages
+                .to_mut()
+                .push(settled_input(vec![ContentBlock::Thinking(
+                    ThinkingContent {
+                        thinking: "hidden".into(),
+                        thinking_signature: None,
+                    },
+                )]));
+            check_reuse(&provider, &context, &options, 0);
+            context.messages.to_mut().push(signed_input("three"));
+            check_reuse(&provider, &context, &options, 0);
+            context.messages.to_mut().push(input_user("def"));
+            check_reuse(&provider, &context, &options, 5);
+
+            context.system_prompt = Some("revised".into());
+            context.tools.to_mut().push(ToolDef {
+                name: "echo".into(),
+                description: "changed".into(),
+                parameters: json!({"type":"object"}),
+            });
+            options.prompt_cache_key = Some("changed".into());
+            options.temperature = Some(0.75);
+            options.thinking_level = Some(crate::model::ThinkingLevel::Low);
+            options.service_tier = Some("priority".into());
+            check_reuse(&provider, &context, &options, 6);
+            provider = provider.with_provider_name("different");
+            check_reuse(&provider, &context, &options, 0);
+            provider = provider.with_provider_name("openai");
+            check_reuse(&provider, &context, &options, 0);
+
+            context.messages.to_mut()[0] = input_user("xyz");
+            check_reuse(&provider, &context, &options, 0);
+            context.messages.to_mut().swap(1, 2);
+            check_reuse(&provider, &context, &options, 0);
+            context.messages.to_mut().drain(1..5);
+            check_reuse(&provider, &context, &options, 0);
+            check_reuse(&provider, &context, &options, 2);
+        }
+    }
+
+    #[test]
+    fn responses_reuse_checks_detached_cli_inputs_and_in_place_edits() {
+        for codex in [false, true] {
+            let provider = OpenAIResponsesProvider::new("gpt-test").with_codex_mode(codex);
+            let options = StreamOptions::default();
+            let mut context = Context::owned(
+                None,
+                vec![
+                    input_user("run"),
+                    settled_input(vec![
+                        ContentBlock::Thinking(ThinkingContent {
+                            thinking: "private".into(),
+                            thinking_signature: Some(
+                                json!({"type":"reasoning","id":"rs_1"}).to_string(),
+                            ),
+                        }),
+                        ContentBlock::ToolCall(ToolCall {
+                            id: "call_1|fc_1".into(),
+                            name: "echo".into(),
+                            arguments: json!({"value": -0.0}),
+                            thought_signature: None,
+                        }),
+                    ]),
+                    tool_result_message("call_1|fc_1", "first"),
+                ],
+                vec![],
+            );
+            check_reuse(&provider, &context, &options, 0);
+            // Default outbound secret screening calls make_mut on cloned Arcs.
+            let original = context.clone();
+            for m in context.messages.to_mut() {
+                match m {
+                    Message::Assistant(a) => {
+                        Arc::make_mut(a);
+                    }
+                    Message::ToolResult(t) => {
+                        Arc::make_mut(t);
+                    }
+                    _ => {}
+                }
+            }
+            drop(original);
+            check_reuse(&provider, &context, &options, 3);
+            let Message::Assistant(a) = &mut context.messages.to_mut()[1] else {
+                unreachable!()
+            };
+            let ContentBlock::ToolCall(call) = &mut Arc::make_mut(a).content[1] else {
+                unreachable!()
+            };
+            call.arguments = json!({"value": 0.0});
+            check_reuse(&provider, &context, &options, 0);
+            let Message::ToolResult(t) = &mut context.messages.to_mut()[2] else {
+                unreachable!()
+            };
+            Arc::make_mut(t).content = vec![ContentBlock::Text(TextContent::new("other"))];
+            check_reuse(&provider, &context, &options, 0);
+            check_reuse(&provider, &context, &options, 3);
+        }
+    }
+
+    #[test]
+    fn responses_reuse_settled_codex_api_turns() {
+        let provider = OpenAIResponsesProvider::new("gpt-test")
+            .with_provider_name("openai-codex")
+            .with_api_name("openai-codex-responses")
+            .with_codex_mode(true);
+        let mut message = signed_input("done");
+        let Message::Assistant(a) = &mut message else {
+            unreachable!()
+        };
+        let assistant = Arc::make_mut(a);
+        assistant.api.clone_from(&provider.api);
+        assistant.provider.clone_from(&provider.provider);
+        let context = Context::owned(None, vec![message], vec![]);
+        let options = StreamOptions::default();
+        check_reuse(&provider, &context, &options, 0);
+        check_reuse(&provider, &context, &options, 1);
+    }
+
+    #[test]
+    fn responses_bypass_partials_mutable_images_and_hooks() {
+        for codex in [false, true] {
+            let provider = OpenAIResponsesProvider::new("gpt-test").with_codex_mode(codex);
+            let mut options = StreamOptions::default();
+            let mut context = Context::owned(None, vec![input_user("abc")], vec![]);
+            check_reuse(&provider, &context, &options, 0);
+            for pending in [
+                Message::assistant(AssistantMessage {
+                    api: "openai-responses".into(),
+                    content: vec![ContentBlock::Text(TextContent::new("in flight"))],
+                    ..AssistantMessage::default()
+                }),
+                Message::assistant(AssistantMessage {
+                    api: "anthropic-messages".into(),
+                    content: vec![ContentBlock::Text(TextContent::new("in flight"))],
+                    usage: Usage {
+                        total_tokens: 42,
+                        ..Usage::default()
+                    },
+                    ..AssistantMessage::default()
+                }),
+                Message::User(crate::model::UserMessage {
+                    content: UserContent::Blocks(vec![tool_image("YQ==", "image/png")]),
+                    timestamp: 0,
+                }),
+            ] {
+                context.messages.to_mut().push(pending);
+                assert!(!EncodedInput::eligible(&context.messages));
+                let fresh =
+                    serde_json::to_vec(&provider.build_request(&context, &options)).unwrap();
+                assert_eq!(stream_bytes(&provider, &context, &options), fresh);
+                context.messages.to_mut().pop();
+                check_reuse(&provider, &context, &options, 1);
+            }
+            context.messages.to_mut().push(input_user("new"));
+            let request = provider.build_request(&context, &options);
+            let mut expected = serde_json::to_value(&request).unwrap();
+            expected["extra"] = json!("kept");
+            options.before_provider_request = Some(
+                crate::provider::BeforeProviderRequestHook::new(|mut event| {
+                    Box::pin(async move {
+                        event.payload["stream"] = json!(false);
+                        event.payload["extra"] = json!("kept");
+                        Some(event.payload)
+                    })
+                }),
+            );
+            assert_eq!(
+                stream_bytes(&provider, &context, &options),
+                serde_json::to_vec(&expected).unwrap()
+            );
+            options.before_provider_request =
+                Some(crate::provider::BeforeProviderRequestHook::new(|_| {
+                    Box::pin(async { Some(json!({})) })
+                }));
+            assert_eq!(
+                stream_bytes(&provider, &context, &options),
+                serde_json::to_vec(&request).unwrap()
+            );
+            options.before_provider_request = None;
+            check_reuse(&provider, &context, &options, 1);
+        }
+    }
+
+    #[test]
+    fn responses_retention_is_bounded_by_messages_and_payload_bytes() {
+        let provider = OpenAIResponsesProvider::new("gpt-test");
+        let options = StreamOptions::default();
+        let large = "x".repeat(MAX_INPUT_BYTES / 2);
+        let media = ContentBlock::Media(crate::model::MediaContent {
+            data: "YQ==".into(),
+            mime_type: "audio/wav".into(),
+            name: None,
+        });
+        for messages in [
+            vec![input_user(&large)],
+            vec![tool_result_message("call_big", &large)],
+            vec![settled_input(vec![ContentBlock::ToolCall(ToolCall {
+                id: "call_big".into(),
+                name: "echo".into(),
+                arguments: json!({"nested": [large]}),
+                thought_signature: None,
+            })])],
+            vec![multimodal_tool_result("audio", vec![media], false)],
+            vec![multimodal_tool_result(
+                "image",
+                vec![tool_image("YQ==", "image/png")],
+                false,
+            )],
+            vec![settled_input(vec![
+                ContentBlock::Text(TextContent::new("x"));
+                MAX_INPUT_ITEMS + 1
+            ])],
+            vec![input_user("x"); MAX_INPUT_MESSAGES + 1],
+        ] {
+            let context = Context::owned(None, messages, vec![]);
+            assert!(!EncodedInput::eligible(&context.messages));
+            assert_eq!(
+                stream_bytes(&provider, &context, &options),
+                serde_json::to_vec(&provider.build_request(&context, &options)).unwrap()
+            );
+            assert!(provider.input_cache.lock().unwrap().is_none());
+        }
+
+        let chunk = "x".repeat(MAX_INPUT_BYTES / 12);
+        let mut context = Context::owned(None, vec![input_user(&chunk)], vec![]);
+        check_reuse(&provider, &context, &options, 0);
+        context
+            .messages
+            .to_mut()
+            .push(tool_result_message("call", &chunk));
+        assert!(!EncodedInput::eligible(&context.messages));
+        assert_eq!(
+            stream_bytes(&provider, &context, &options),
+            serde_json::to_vec(&provider.build_request(&context, &options)).unwrap()
+        );
+        context.messages.to_mut().pop();
+        check_reuse(&provider, &context, &options, 1);
+    }
+
+    fn perf_context(mixed: bool) -> Context<'static> {
+        let paragraph = "quoted \"text\" 中文\n".repeat(if mixed { 16 } else { 32 });
+        let mut messages = Vec::with_capacity(4000);
+        for i in 0..if mixed { 1000 } else { 2000 } {
+            messages.push(input_user(&format!("question {i}")));
+            if mixed {
+                let id = format!("call_{i}|fc_{i}");
+                let reasoning = json!({
+                    "type": "reasoning", "id": format!("rs_{i}"),
+                    "encrypted_content": "a".repeat(256), "summary": []
+                });
+                messages.push(settled_input(vec![
+                    ContentBlock::Thinking(ThinkingContent {
+                        thinking: "summary".into(),
+                        thinking_signature: Some(reasoning.to_string()),
+                    }),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: id.clone(),
+                        name: "echo".into(),
+                        arguments: json!({"value": [i, "sample"]}),
+                        thought_signature: None,
+                    }),
+                ]));
+                messages.push(tool_result_message(&id, &paragraph));
+            }
+            messages.push(signed_input_with_id(
+                &format!("answer {i}: {paragraph}"),
+                format!("msg_{i}"),
+            ));
+        }
+        let mut context = Context::owned(Some("system".into()), messages, vec![]);
+        if mixed {
+            context.tools.to_mut().push(ToolDef {
+                name: "echo".into(),
+                description: "Echo a value".into(),
+                parameters: json!({"type":"object", "properties":{"value":{"type":"array"}}}),
+            });
+        }
+        context
+    }
+
+    #[test]
+    #[ignore = "manual performance comparison"]
+    fn long_session_perf_responses_input() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let options = StreamOptions::default();
+        for (mixed, codex) in [(false, false), (false, true), (true, false), (true, true)] {
+            let base = perf_context(mixed);
+            for (append, cold) in [(false, false), (true, false), (false, true)] {
+                let provider = OpenAIResponsesProvider::new("gpt-test").with_codex_mode(codex);
+                let oracle = OpenAIResponsesProvider::new("gpt-test").with_codex_mode(codex);
+                check_reuse(&provider, &base, &options, 0);
+                check_reuse(&oracle, &base, &options, 0);
+                let mut context = base.clone();
+                for pair in 0..8 {
+                    let prefix = context.messages.len();
+                    if append {
+                        context.messages.to_mut().extend([
+                            input_user(&format!("tail {pair}")),
+                            signed_input_with_id("tail answer", format!("msg_tail_{pair}")),
+                        ]);
+                    }
+                    // Simulate the CLI's detached, screened assistant messages
+                    // outside both timings. Verify the same growth on a separate
+                    // cache so the timed append cannot become an exact hit.
+                    for message in context.messages.to_mut() {
+                        match message {
+                            Message::Assistant(a) => *a = Arc::new((**a).clone()),
+                            Message::ToolResult(t) => *t = Arc::new((**t).clone()),
+                            _ => {}
+                        }
+                    }
+                    check_reuse(&oracle, &context, &options, prefix);
+                    if cold {
+                        *provider.input_cache.lock().unwrap() = None;
+                    }
+                    let reused = if cold { 0 } else { prefix };
+                    let measure = |cached| {
+                        let start = Instant::now();
+                        let body = if cached {
+                            stream_bytes(&provider, black_box(&context), &options)
+                        } else {
+                            futures::executor::block_on(async {
+                                serde_json::to_vec(
+                                    &provider.build_request(black_box(&context), &options),
+                                )
+                                .unwrap()
+                            })
+                        };
+                        let body = black_box(body);
+                        (start.elapsed().as_nanos(), body)
+                    };
+                    let ((fresh_ns, fresh), (cached_ns, cached)) = if pair % 2 == 0 {
+                        (measure(false), measure(true))
+                    } else {
+                        let b = measure(true);
+                        (measure(false), b)
+                    };
+                    assert_eq!(fresh, cached);
+                    assert_eq!(reuse_counts(&provider), (context.messages.len(), reused));
+                    eprintln!(
+                        "responses codex={codex} append={append} mixed={mixed} cold={cold} pair={pair} order={} messages={} reused={reused} bytes={} fresh_ns={fresh_ns} cached_ns={cached_ns}",
+                        if pair % 2 == 0 { "AB" } else { "BA" },
+                        context.messages.len(),
+                        fresh.len()
+                    );
+                }
+            }
+        }
     }
 
     /// bd-1q31s: a `before_provider_request` rewrite must survive validated

@@ -3066,7 +3066,11 @@ pub async fn run(
                     })?;
                     session_stats(&inner_session, guard.save_enabled())
                 };
-                let _ = out_tx.send(response_ok(id, "get_session_stats", Some(data)));
+                let response = match data {
+                    Ok(data) => response_ok(id, "get_session_stats", Some(data)),
+                    Err(error) => response_error(id, "get_session_stats", error.to_string()),
+                };
+                let _ = out_tx.send(response);
             }
 
             "get_messages" => {
@@ -14738,42 +14742,101 @@ fn session_state(
     Value::Object(state)
 }
 
-fn session_stats(session: &crate::session::Session, save_enabled: bool) -> Value {
-    let mut user_messages: u64 = 0;
-    let mut assistant_messages: u64 = 0;
-    let mut tool_results: u64 = 0;
-    let mut tool_calls: u64 = 0;
+#[derive(Default)]
+struct SessionStats {
+    user_messages: u64,
+    assistant_messages: u64,
+    tool_results: u64,
+    tool_calls: u64,
+    total_input: u64,
+    total_output: u64,
+    total_cache_read: u64,
+    total_cache_write: u64,
+    total_cost: f64,
+}
 
-    let mut total_input: u64 = 0;
-    let mut total_output: u64 = 0;
-    let mut total_cache_read: u64 = 0;
-    let mut total_cache_write: u64 = 0;
-    let mut total_cost: f64 = 0.0;
-
-    let messages = session.to_messages_for_current_path();
-
-    for message in &messages {
-        match message {
-            Message::User(_) | Message::Custom(_) => user_messages += 1,
-            Message::Assistant(message) => {
-                assistant_messages += 1;
-                tool_calls += message
-                    .content
-                    .iter()
-                    .filter(|block| matches!(block, ContentBlock::ToolCall(_)))
-                    .count() as u64;
-                total_input += message.usage.input;
-                total_output += message.usage.output;
-                total_cache_read += message.usage.cache_read;
-                total_cache_write += message.usage.cache_write;
-                total_cost += message.usage.cost.total;
-            }
-            Message::ToolResult(_) => tool_results += 1,
-        }
+impl SessionStats {
+    fn add_assistant(&mut self, message: &crate::model::AssistantMessage) {
+        self.assistant_messages += 1;
+        self.tool_calls += message
+            .content
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::ToolCall(_)))
+            .count() as u64;
+        self.total_input += message.usage.input;
+        self.total_output += message.usage.output;
+        self.total_cache_read += message.usage.cache_read;
+        self.total_cache_write += message.usage.cache_write;
+        self.total_cost += message.usage.cost.total;
     }
 
-    let total_messages = messages.len() as u64;
+    fn from_replay(messages: &[Message]) -> Self {
+        let mut stats = Self::default();
+        for message in messages {
+            match message {
+                Message::User(_) | Message::Custom(_) => stats.user_messages += 1,
+                Message::Assistant(message) => stats.add_assistant(message),
+                Message::ToolResult(_) => stats.tool_results += 1,
+            }
+        }
+        stats
+    }
+}
 
+// Mirror the ordinary projection in `PathRebuildState::append` and
+// `session_message_to_model` without copying message bodies. Only the active
+// path is consulted, and no result survives this call.
+fn borrowed_stats(session: &Session) -> Option<SessionStats> {
+    let mut stats = SessionStats::default();
+    for entry in session.entries_for_current_path() {
+        match entry {
+            SessionEntry::Message(entry) => match &entry.message {
+                SessionMessage::Assistant { message } => stats.add_assistant(message),
+                SessionMessage::ToolResult { .. } => stats.tool_results += 1,
+                SessionMessage::BashExecution { extra, .. }
+                    if extra.get("excludeFromContext").and_then(Value::as_bool) == Some(true) => {}
+                SessionMessage::BashExecution { .. }
+                | SessionMessage::User { .. }
+                | SessionMessage::Custom { .. }
+                | SessionMessage::BranchSummary { .. }
+                | SessionMessage::CompactionSummary { .. } => stats.user_messages += 1,
+            },
+            SessionEntry::BranchSummary(_) => stats.user_messages += 1,
+            SessionEntry::Compaction(_) | SessionEntry::ContextFold(_) => return None,
+            SessionEntry::Custom(entry) if entry.custom_type == "rewind" => return None,
+            SessionEntry::Custom(_)
+            | SessionEntry::ModelChange(_)
+            | SessionEntry::ThinkingLevelChange(_)
+            | SessionEntry::Label(_)
+            | SessionEntry::SessionInfo(_) => {}
+        }
+    }
+    Some(stats)
+}
+
+fn session_stats(session: &Session, save_enabled: bool) -> Result<Value> {
+    let stats = match borrowed_stats(session) {
+        Some(stats) => stats,
+        // Same full projection as before, but surface a failed fold replay
+        // as an RPC error rather than a successful count of a truncated path.
+        None => SessionStats::from_replay(&session.try_to_messages_for_current_path()?),
+    };
+    Ok(session_stats_payload(session, save_enabled, stats))
+}
+
+fn session_stats_payload(session: &Session, save_enabled: bool, stats: SessionStats) -> Value {
+    let SessionStats {
+        user_messages,
+        assistant_messages,
+        tool_results,
+        tool_calls,
+        total_input,
+        total_output,
+        total_cache_read,
+        total_cache_write,
+        total_cost,
+    } = stats;
+    let total_messages = user_messages + assistant_messages + tool_results;
     let total_tokens = total_input + total_output + total_cache_read + total_cache_write;
     let autosave = session.autosave_metrics();
     let pending_message_count = autosave.pending_mutations as u64;
@@ -27236,5 +27299,351 @@ export default function init(pi) {
         assert!(failure_event.contains(
             "\"errorMessage\":\"Failed to persist compaction to session: disk write error\""
         ));
+    }
+
+    // -----------------------------------------------------------------------
+    // get_session_stats projection (bd-c25jr / owner 3)
+    // -----------------------------------------------------------------------
+
+    fn replay_stats_oracle(session: &Session, save_enabled: bool) -> Value {
+        let messages = session.to_messages_for_current_path();
+        session_stats_payload(session, save_enabled, SessionStats::from_replay(&messages))
+    }
+
+    fn assert_stats_match_replay(session: &Session, save_enabled: bool) -> Value {
+        let actual = session_stats(session, save_enabled).expect("session stats");
+        assert_eq!(actual, replay_stats_oracle(session, save_enabled));
+        actual
+    }
+
+    fn stats_assistant(round: u64, text: &str, tool_call: bool) -> SessionMessage {
+        let mut content = vec![ContentBlock::Text(TextContent::new(text.to_string()))];
+        if tool_call {
+            content.push(ContentBlock::ToolCall(ToolCall {
+                id: format!("call-{round}"),
+                name: "read".to_string(),
+                arguments: json!({ "path": "src/main.rs" }),
+                thought_signature: None,
+            }));
+        }
+        SessionMessage::Assistant {
+            message: AssistantMessage {
+                content,
+                api: "openai-responses".to_string(),
+                provider: "openai".to_string(),
+                model: "gpt-4o".to_string(),
+                usage: Usage {
+                    input: 100 + round,
+                    output: 50 + round,
+                    cache_read: 7 + round,
+                    cache_write: 3 + round,
+                    total_tokens: 160 + 4 * round,
+                    cost: crate::model::Cost {
+                        input: 0.1,
+                        output: 0.2,
+                        cache_read: 0.3,
+                        cache_write: 0.4,
+                        total: 1.0,
+                    },
+                },
+                stop_reason: StopReason::Stop,
+                stop_details: None,
+                error_message: None,
+                timestamp: 0,
+            },
+        }
+    }
+
+    fn stats_user(text: &str) -> SessionMessage {
+        SessionMessage::User {
+            content: UserContent::Text(text.to_string()),
+            timestamp: Some(0),
+        }
+    }
+
+    #[test]
+    fn session_stats_matches_replay_for_ordinary_projection() {
+        let mut session = Session::in_memory();
+        assert_eq!(
+            assert_stats_match_replay(&session, false)["totalMessages"],
+            0
+        );
+        let root = session.append_message(stats_user("first prompt"));
+        session.append_message(stats_assistant(0, "reply", true));
+        session.append_message(SessionMessage::ToolResult {
+            tool_call_id: "call-0".to_string(),
+            tool_name: "read".to_string(),
+            content: vec![ContentBlock::Text(TextContent::new("payload"))],
+            details: None,
+            is_error: false,
+            timestamp: Some(0),
+        });
+        let bash = session.append_message(SessionMessage::BashExecution {
+            command: "pwd".to_string(),
+            output: "workspace".to_string(),
+            exit_code: 0,
+            cancelled: None,
+            truncated: None,
+            full_output_path: None,
+            timestamp: Some(0),
+            extra: HashMap::from([("excludeFromContext".to_string(), json!("true"))]),
+        });
+        for display in [true, false] {
+            session.append_message(SessionMessage::Custom {
+                custom_type: "note".to_string(),
+                content: "note".to_string(),
+                display,
+                details: None,
+                timestamp: Some(0),
+            });
+        }
+        session.append_branch_summary(root.clone(), "branch summary".to_string(), None, None);
+        session.append_message(SessionMessage::BranchSummary {
+            summary: "branch message".to_string(),
+            from_id: root,
+        });
+        session.append_message(SessionMessage::CompactionSummary {
+            summary: "summary message without a compaction overlay".to_string(),
+            tokens_before: 1000,
+        });
+        session.append_custom_entry("annotation".to_string(), None);
+        session.append_custom_entry("checkpoint".to_string(), None);
+        session.append_thinking_level_change("low".to_string());
+        assert!(borrowed_stats(&session).is_some());
+        let before = assert_stats_match_replay(&session, true);
+        assert_eq!(before["userMessages"], 7);
+        assert_eq!(before["assistantMessages"], 1);
+        assert_eq!(before["toolResults"], 1);
+        assert_eq!(before["toolCalls"], 1);
+        assert_eq!(before["totalMessages"], 9);
+        assert_eq!(
+            before["tokens"],
+            json!({ "input": 100, "output": 50, "cacheRead": 7, "cacheWrite": 3, "total": 160 })
+        );
+        assert_eq!(before["cost"], json!(1.0));
+
+        // A boolean flag excludes Bash; a string does not. Neither the
+        // path length nor the leaf ID changes when this flag is edited.
+        let len = session.entries.len();
+        let leaf = session.leaf_id().map(str::to_string);
+        let Some(SessionEntry::Message(entry)) = session.get_entry_mut(&bash) else {
+            panic!("expected Bash message row");
+        };
+        let SessionMessage::BashExecution { extra, .. } = &mut entry.message else {
+            panic!("expected Bash execution");
+        };
+        extra.insert("excludeFromContext".to_string(), json!(true));
+        assert_eq!(session.entries.len(), len);
+        assert_eq!(session.leaf_id(), leaf.as_deref());
+        let after = assert_stats_match_replay(&session, true);
+        assert_eq!(after["userMessages"], 6);
+        assert_eq!(after["totalMessages"], 8);
+    }
+
+    #[test]
+    fn session_stats_follows_active_branch_and_replays_compaction() {
+        let mut session = Session::in_memory();
+        let root = session.append_message(stats_user("root"));
+        session.append_message(stats_assistant(0, "old left reply", false));
+        let kept = session.append_message(stats_user("left prompt"));
+        session.append_message(stats_assistant(1, "kept left reply", false));
+        let left = session.append_compaction("summary".to_string(), kept, 1000, None, None);
+        assert!(session.create_branch_from(&root));
+        let right = session.append_message(stats_assistant(99, "right reply", false));
+        for (leaf, borrows, users, input) in [
+            (&right, true, 1, 199),
+            (&left, false, 2, 101),
+            (&right, true, 1, 199),
+        ] {
+            assert!(session.navigate_to(leaf));
+            assert_eq!(borrowed_stats(&session).is_some(), borrows);
+            let stats = assert_stats_match_replay(&session, true);
+            assert_eq!(stats["userMessages"], users);
+            assert_eq!(stats["assistantMessages"], 1);
+            assert_eq!(stats["tokens"]["input"], input);
+        }
+    }
+
+    #[test]
+    fn session_stats_replays_rewind() {
+        let mut session = Session::in_memory();
+        session.append_message(stats_user("first prompt"));
+        session.append_message(stats_assistant(0, "first reply", false));
+        let checkpoint = session.append_custom_entry("checkpoint".to_string(), None);
+        assert!(borrowed_stats(&session).is_some());
+        session.append_message(stats_user("abandoned"));
+        session.append_message(stats_assistant(99, "discarded reply", false));
+        session.append_custom_entry(
+            "rewind".to_string(),
+            Some(json!({ "checkpointEntryId": checkpoint, "summary": "Rewind report." })),
+        );
+        assert!(borrowed_stats(&session).is_none());
+        let rewound = assert_stats_match_replay(&session, true);
+        assert_eq!(rewound["totalMessages"], 3);
+        assert_eq!(rewound["userMessages"], 2);
+        assert_eq!(rewound["tokens"]["input"], 100);
+    }
+
+    fn fold_stats_fixture(session: &mut Session, keep_recent_tokens: u32) {
+        session.header.version = Some(crate::session::context_fold::FOLD_SESSION_VERSION);
+        session
+            .fold_oldest(
+                keep_recent_tokens,
+                &crate::compaction::CompactionPrivacy::from_settings(None),
+            )
+            .expect("admit fold");
+    }
+
+    #[test]
+    fn session_stats_replays_fold_and_unfold_and_rejects_broken_replay() {
+        let mut session = Session::in_memory();
+        session.append_message(stats_user(&"old prompt text ".repeat(40)));
+        session.append_message(stats_assistant(0, "old reply", false));
+        session.append_message(stats_user("recent prompt"));
+        session.append_message(stats_assistant(1, "recent reply", false));
+        let before = assert_stats_match_replay(&session, false);
+
+        fold_stats_fixture(&mut session, 1);
+        assert!(borrowed_stats(&session).is_none());
+        let folded = assert_stats_match_replay(&session, false);
+        assert_eq!(folded["totalMessages"], 3);
+        assert_eq!(folded["tokens"]["input"], 101);
+
+        session.unfold_latest("").expect("unfold");
+        assert!(borrowed_stats(&session).is_none());
+        let unfolded = assert_stats_match_replay(&session, false);
+        assert_eq!(unfolded["totalMessages"], before["totalMessages"]);
+        assert_eq!(unfolded["tokens"], before["tokens"]);
+
+        // A damaged replay may still produce a suffix, but should never
+        // publish it as the complete projection's stats.
+        let fold = session
+            .entries
+            .iter_mut()
+            .find_map(|entry| match entry {
+                SessionEntry::ContextFold(fold) => Some(fold),
+                _ => None,
+            })
+            .expect("admitted fold row");
+        fold.depth += 1;
+        session.append_message(stats_user("suffix still present"));
+        let error = session_stats(&session, false).expect_err("reject corrupt fold");
+        assert!(error.to_string().contains("PI_FOLD_INTEGRITY"), "{error}");
+    }
+
+    #[test]
+    fn session_stats_reports_live_persistence_fields() {
+        let dir = tempfile::tempdir().expect("session directory");
+        let mut session = Session::create_with_dir(Some(dir.path().to_path_buf()));
+        session.set_autosave_durability_mode(crate::session::AutosaveDurabilityMode::Throughput);
+        session.append_message(stats_user("pending prompt"));
+        let backlog = assert_stats_match_replay(&session, true);
+        assert_eq!(
+            backlog["persistenceStatus"]["event"],
+            "session.persistence.backlog"
+        );
+        assert_eq!(backlog["durabilityMode"], "throughput");
+        assert_eq!(backlog["pendingMessageCount"], 1);
+        assert_eq!(backlog["uxEventMarkers"][0]["pendingMessageCount"], 1);
+
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(session.flush_autosave(AutosaveFlushTrigger::Manual))
+            .expect("flush");
+        let healthy = assert_stats_match_replay(&session, true);
+        assert_eq!(healthy["pendingMessageCount"], 0);
+        assert_eq!(
+            healthy["persistenceStatus"]["event"],
+            "session.persistence.healthy"
+        );
+        assert_eq!(
+            healthy["persistenceStatus"]["flushCounters"],
+            json!({ "started": 1, "succeeded": 1, "failed": 0 })
+        );
+        assert!(healthy["sessionFile"].is_string());
+        let disabled = assert_stats_match_replay(&session, false);
+        assert_eq!(
+            disabled["persistenceStatus"]["event"],
+            "session.persistence.disabled"
+        );
+    }
+
+    #[test]
+    #[ignore = "manual performance comparison"]
+    fn long_session_perf_rpc_get_session_stats_4000_messages() {
+        use std::hint::black_box;
+
+        const TURNS: u64 = 2_000;
+        const PAIRS: usize = 8;
+        const CALLS: usize = 8;
+        let reply = "A compact synthetic assistant paragraph. ".repeat(4);
+        let mut ordinary = Session::in_memory();
+        for turn in 0..TURNS {
+            ordinary.append_message(stats_user(&format!("sample prompt {turn}")));
+            ordinary.append_message(stats_assistant(turn, &reply, false));
+        }
+        let mut folded = ordinary.clone();
+        let messages = ordinary.to_messages_for_current_path();
+        let keep_recent = crate::compaction::estimate_model_context_tokens(&messages[2_000..]);
+        drop(messages);
+        fold_stats_fixture(
+            &mut folded,
+            u32::try_from(keep_recent).expect("fixture token budget"),
+        );
+        assert!(borrowed_stats(&ordinary).is_some());
+        assert!(borrowed_stats(&folded).is_none());
+        assert_eq!(
+            assert_stats_match_replay(&ordinary, true)["totalMessages"],
+            4_000
+        );
+        assert!(
+            assert_stats_match_replay(&folded, true)["totalMessages"]
+                .as_u64()
+                .expect("count")
+                < 4_000
+        );
+
+        for (lane, session) in [("ordinary", &ordinary), ("folded", &folded)] {
+            let payload = assert_stats_match_replay(session, true);
+            let payload_bytes = payload.to_string().len();
+            let entry_bytes: usize = session
+                .entries
+                .iter()
+                .map(|entry| serde_json::to_vec(entry).expect("entry JSON").len())
+                .sum();
+            eprintln!(
+                "rpc_stats lane={lane} entries={} projected_messages={} entry_json_bytes={entry_bytes} payload_bytes={payload_bytes} calls_per_sample={CALLS}",
+                session.entries.len(),
+                payload["totalMessages"],
+            );
+            let run = |replay| {
+                let start = Instant::now();
+                for _ in 0..CALLS {
+                    let input = black_box(session);
+                    let output = if replay {
+                        replay_stats_oracle(input, true)
+                    } else {
+                        session_stats(input, true).expect("stats")
+                    };
+                    black_box(output);
+                }
+                start.elapsed().as_nanos()
+            };
+            // Warm both paths without including the first allocations in pair zero.
+            run(true);
+            run(false);
+            for pair in 0..PAIRS {
+                let (order, replay_ns, optimized_ns) = if pair % 2 == 0 {
+                    ("AB", run(true), run(false))
+                } else {
+                    let optimized_ns = run(false);
+                    ("BA", run(true), optimized_ns)
+                };
+                eprintln!(
+                    "rpc_stats lane={lane} pair={pair} order={order} replay_ns={replay_ns} optimized_ns={optimized_ns}"
+                );
+            }
+        }
     }
 }

@@ -1,0 +1,310 @@
+# Long-session performance spec (bd-c25jr)
+
+Baseline: `78cd2214e` on `main`. This spec applies ideas from
+[Pi-Bolt](https://github.com/opensec-git/Pi-Bolt/tree/8a86235660ceaa18098a7846a497a261a092def3)
+to the native FTUI, Responses provider and RPC. The comparison is between
+Rust implementations; upstream measurements are not Rust speedup estimates.
+
+## Scope anchor and corrections to earlier planning
+
+The fork scope of record (`docs/fork/README.md`, top section) governs: a
+performance claim is only real with a landed measurement; no capability is
+kept merely because it exists. Three corrections to the earlier plan are
+binding:
+
+1. **"Encoding" means provider JSON serialization** — converting the
+   conversation into the provider request body and serializing it to bytes. It
+   does **not** mean BPE/tokenizer work (`src/bpe.rs` is untouched) and does
+   not mean prompt caching or `prompt_cache_key` (gh #188, server-side affinity,
+   orthogonal — keep as-is).
+2. **The stats target is the RPC `get_session_stats` path**: `session_stats` at
+   `src/rpc.rs:14741`, which today calls `session.to_messages_for_current_path()`
+   (full model replay) on every call. The FTUI status fast path
+   (`status_snapshot_usage`, `src/interactive/conversation.rs:237`) is a
+   *different* consumer and is already landed; do not conflate them and do not
+   regress the FTUI path.
+3. **`Session::entries` is public** (`src/session.rs:3003`). No cache keyed
+   solely on entry length, leaf id, or a pointer/identity guess is acceptable —
+   those keys go stale silently (edits, folds, branch switches, rewind can all
+   preserve length or leaf while changing content). Prefer **direct borrowed
+   ordinary-path stats**: walk `entries_for_current_path()` borrowed in place.
+   Only if a reliable generation/revision signal exists for the projection may a
+   cache be added, and it must invalidate on every mutation that can change the
+   projection (append, fold admission, unfold, context edit, rewind, branch
+   switch, fold-replay failure). When no reliable generation exists, the correct
+   behavior is the fallback, not a stale cache.
+
+Hard constraints for every work stream: no `unsafe` (`#![forbid(unsafe_code)]`
+holds), no QuickJS/extension/plugin work, no durability changes (autosave
+metrics, WAL sync, flush counters, durability modes are preserved exactly),
+no changes to bounded tool parsing (`src/tools.rs` discovery counters and byte
+caps) or build policy (`Cargo.toml` profiles, `.cargo/config.toml`).
+Speculative compiler/layout changes (arena line storage, `#[repr]` tweaks,
+Fenwick indices) only with benchmark evidence that the simple version is
+insufficient. Lossless folding semantics and fold-replay fail-closed behavior
+(`try_to_messages_for_current_path` returning `Result`) are preserved.
+
+## Baseline evidence to beat
+
+PTY echo, 4000 synthetic messages with identical last 20, older Markdown
+answers grown 5 → 35 paragraphs: median input-to-PTY latency was 3.81 ms vs
+17.17 ms on an M4 Max. These are two workloads on the same baseline, not a
+before/after speedup or a frame-time measurement. The paired PTY example
+below supersedes this initial diagnostic.
+
+---
+
+## Owner 1 — `src/interactive_ftui.rs`: viewport-first rendering + incremental streaming Markdown
+
+**W1a — viewport-first bounded assembly** (`src/interactive_ftui/viewport.rs`).
+The old `conversation_text` cloned the full transcript before slicing. Keep
+the exact cumulative row ends of measured blocks instead. One
+`conversation_window` call updates the heights, records `rendered_total_lines`
+for scroll clamping, and resolves the tail-relative window at the actual
+frame width. Copy only the overlapping styled rows. A cold layout or resize
+still measures all entries. A warm frame uses binary search, not a full
+height scan; pending cards must refresh with the spinner. Recheck revisions
+on in-place changes and grouped reads, preserving unchanged heights. Measure
+active cards separately from the unchanged typing path.
+
+Keep at most 2,048 styled rows or the visible working set of whole blocks
+if larger. This is not a hard byte cap: one visible answer can be very long.
+Eviction must never change scroll offsets or make a viewport spanning a
+large answer and a short prompt re-render both on every keystroke.
+`conversation_text` remains a test-only wrapper.
+
+**W1b — incremental streaming Markdown** (`src/interactive_ftui/streaming.rs`).
+Only checkpoint complete, independent paragraphs ending in a blank line.
+Unresolved references, lists, fences and other ambiguous constructs stay in
+the suffix. Preserve the renderer's inter-block spacing and wrapping. Reuse
+stable rows on append; on non-append mutations reset the layout, including
+same-length replacements. Invalidate on width or spacing changes.
+
+Compare styled rows to a full `render_streaming` at every tested prefix.
+Measure the growing suffix separately for prose, inline markup and fenced
+code. Cost may still grow with the unfinished suffix; do not describe fallback
+numbers as incremental speedups. Don't ship a new rendering mode to users
+unless differential checks and the PTY comparison succeed.
+
+### Acceptance tests (owner 1)
+
+- Existing render-cache, scroll, and theme-flush tests keep passing unchanged:
+  `render_cache_leaves_streaming_tail_uncached` (`:20638`),
+  `render_cache_is_dropped_when_the_body_width_changes` (`:21111`),
+  theme-change flush (`:20659`).
+- **Per-prefix differential tests**: for a fixed transcript and scroll offset,
+  `conversation_window` output is identical to the corresponding slice of
+  a fresh uncached build — across append-only growth, width change,
+  entry revision bumps mid-window, and >65535-line transcripts (the u16
+  saturation case).
+- **Streaming differential**: streamed-then-settled final render equals
+  single-shot `md.render` for the same text, across fixtures with unterminated
+  fences, CJK, tables, code blocks, `$`-math, and partial emphasis; chunked
+  delivery produces the same final lines as single-shot delivery.
+- Tail-follow scroll preserved: appends while scrolled-up do not yank the view;
+  resize at arbitrary frame sizes (first frame, no prior `Event::Resize`)
+  renders correctly.
+
+---
+
+## Owner 2 — `src/providers/openai_responses.rs`: reuse of converted and serialized stable inputs
+
+Reuse an ordered, settled prefix of provider **input items**, stored as owned
+compact JSON. Keep one bounded entry per provider, not a second tree of
+converted messages. Recompute instructions, options, tools and all other
+fields each request. No changes to the public fresh builder's wire format.
+
+- Validate exact conversion inputs, including origin and order. A retained
+  `Weak` can prove identity for immutable `Arc` values; a bare address cannot.
+  Ordinary CLI secret screening may detach the allocations, so compare
+  content as well. Reject ambiguous assistant-to-assistant merge boundaries.
+- A hit saves repeated conversion and serialization of the prefix, not the
+  cost of validating it or emitting the complete HTTP body. This is not an
+  O(tail) request or a reduction in network bytes.
+- **Correctness preconditions (all must hold or bypass the cache):**
+  - No pending/streaming message in the context (a streaming reply is never
+    reused);
+  - No `before_provider_request` rewrite in flight for that request — a rewrite
+    invalidates byte reuse for it; fall back to fresh conversion + fresh
+    serialization, fail-open semantics unchanged;
+  - Position-dependent converter state (cache markers on latest messages,
+    tool-id handling) is recomputed outside the cached region;
+  - The cache stores owned converted items; borrow lifetimes must not leak
+    across requests.
+- Bound the cache: one live entry per session/provider (latest request order
+  only) is sufficient; do not build a multi-table eviction LRU without evidence.
+- Applies to both the plain Responses path and the Codex stream path (same
+  builder, different field set — cache the input items, not the whole request,
+  since Codex/non-Codex fields differ).
+
+### Acceptance tests (owner 2)
+
+- **Byte-parity oracle (mandatory before any timing claim)**: cached-path
+  request JSON is byte-identical to fresh-conversion JSON for: repeated requests
+  on a growing session; post-compaction; post-branch-switch; with a pending
+  streaming message present (must bypass); with an active
+  `before_provider_request` rewrite (must fall back and still serialize
+  correctly).
+- Existing `provider_streaming` fixtures pass unchanged.
+- In-module comparison probe (owner 2 supplies it, since the cache is private):
+  conversion + serialization time on a synthetic 4000-entry context, cached vs
+  uncached, alternating order. If reuse yields no measurable win, the honest
+  outcome is "no change needed" with the measurement recorded.
+
+---
+
+## Owner 3 — `src/rpc.rs`: RPC session stats without full replay
+
+`get_session_stats` calls `session_stats` under the existing session locks.
+`borrowed_stats` walks the active path once using `entries_for_current_path()`.
+It counts assistant messages, tool-call blocks and usage in chronological order
+without cloning message bodies or building the model transcript. Custom
+**messages**, visible or hidden, count as user messages; custom metadata does
+not. Bash executions count as user messages unless `excludeFromContext` is
+boolean true. Branch summaries and summary message payloads count as user
+messages. Sibling branches do not contribute. No stats cache or generation
+counter is added; each call reads current entry contents. This remains a
+linear scan with a vector of borrowed entry references, not an O(1) lookup.
+
+A compaction, fold/unfold overlay, or `rewind` custom row on the active path
+defers to the same full model projection through its fallible accessor,
+`try_to_messages_for_current_path()`. Checkpoint markers alone do not affect
+message totals. A failed fold replay returns an RPC error instead of successful
+stats for a truncated path. The success payload builder is shared and reads
+live autosave metrics as before; session identity, durability mode, pending
+counts, flush counters, `persistenceStatus` and `uxEventMarkers` are unchanged.
+`src/session.rs`, `last_assistant_text`, and the FTUI status path are unchanged.
+
+The in-module `session_stats_*` tests compare the complete success payload
+with the pre-change replay oracle. Fixtures cover mixed messages and metadata,
+same-length Bash exclusion edits, branch switches with compaction on only one
+branch, checkpoint/rewind, fold/unfold, corrupt fold replay, and persistence
+fields before and after a manual flush.
+
+On a quiet host, use the pinned nightly and shared canonical target (no
+concurrent gate or build). Record host, toolchain, features, test profile,
+source identity and target directory with the raw output:
+
+```sh
+cargo test --locked --lib long_session_perf_ -- --ignored --nocapture --test-threads=1
+```
+
+The `long_session_perf_rpc_get_session_stats_4000_messages` probe builds 2,000
+user/assistant pairs and clones that history for an admitted fold retaining
+about half the messages. It checks full payload parity for both lanes before
+timing. Each lane measures eight alternating AB/BA pairs, with eight stats
+calls per arm using `black_box`: A runs full model replay and B runs the
+production stats function. Both build the same RPC data payload. Output records
+raw batch nanoseconds, order, call counts, entry counts, projected counts and
+serialized sizes; divide each batch by its call count for per-call timing.
+Results measure in-process payload construction, including fold replay in both
+folded arms, not RPC transport, disk, a rendered frame or a TypeScript
+comparison.
+
+---
+
+## Owner 4 — offline comparative benchmark suite
+
+The PTY example (`examples/long_session_perf_probe.rs`) runs the production
+executables. In-module `long_session_perf_` probes exercise private paths
+against their original algorithms, not replicas of them in the example.
+
+```sh
+cargo build --locked --example long_session_perf_probe
+target/debug/examples/long_session_perf_probe --baseline "$BASELINE" --candidate "$CANDIDATE" \
+  --baseline-commit "$BASE_SHA" --candidate-commit "$CANDIDATE_SHA" \
+  --binary-profile release --binary-features default --sizes 20,1000,4000 --pairs 8 --quiet-host
+```
+
+Use two distinct prebuilt binaries with verified matching profiles/features.
+The probe hashes them; the profile and feature labels are operator declarations.
+Each arm uses a clean home, loopback provider configuration and an unsent
+draft. No model call is needed. One warm-up per binary and workload precedes
+recorded pairs. The PTY checks landmarks and echo, not full frame equivalence.
+
+### Requirements
+
+- **Matched histories**: run both binaries against the same generator. Include
+  20, 1,000 and 4,000 messages plus a 4,000-message case where older answers
+  grow from 5 to 35 paragraphs and the final 20 messages are identical.
+- **Controlled PTY echo latency and RSS**: spawn the binary in a PTY with echo
+  off, wait for the tail marker, type keys, measure keystroke-to-output
+  latency and sample RSS. Distinguish a point sample from a sampled peak.
+- **Streaming / long answers**: measure growing replies at 8 and 32 KiB
+  in 256-byte increments. Compare average layout cost per chunk; exclude
+  network and terminal output.
+- **Repeated requests and stats**: exercise the RPC `get_session_stats` path
+  (owner 3) and request-build path (owner 2) repeatedly on the long session;
+  report medians.
+- **Lifecycle and correctness checks**: every timing lane first passes its
+  equivalence gate (byte-identical request bodies, byte-identical rendered
+  windows, identical stats payloads) — no timing number is reported without
+  equivalence. Session open/edit/resume/quit lifecycle runs clean; no orphan
+  processes; exit codes checked.
+- **Practical stress extensions**: resize during streaming, scroll-up during
+  appends, fold-then-resume, branch switch mid-session, and a >65535-line
+  transcript smoke case.
+- **Methodology controls (mandatory)**: alternating AB/BA order per sample
+  pair, medians of ≥8 samples, environment fingerprint (toolchain, features,
+  profile, commit, target dir) printed like `scripts/verify_local.sh` run dirs,
+  quiet-host precondition, raw data to the coordinator's private archive — not
+  the repo. **No timing assertions in committed code**; thresholds live in the
+  report, not in tests.
+
+### Acceptance criteria (owner 4)
+
+- Harness runs offline, deterministically, from the repo tree, on the pinned
+  nightly, without the gate lease held by another process.
+- Produce echo latency and RSS from the paired PTY run and layout, request
+  and stats costs from the filtered in-process run. Report profiles separately.
+- Stress extensions all pass (no hangs, no panics, correct exit).
+
+---
+
+## Cross-cutting acceptance criteria
+
+- **AC1**: PTY echo (4000 msgs, identical last 20, 35-paragraph history) median
+  input-to-PTY latency returns toward 3.81 ms — target ≤ 2x that value, stated
+  as measured, not hoped.
+- **AC2**: offline paired benchmark shows warm settled-window assembly
+  stays nearly flat: 4x history size yields <1.5x slice time, while full
+  assembly scales roughly linearly.
+- **AC3**: streaming per-delta render cost does not grow quadratically: 4x
+  reply length yields <2x per-delta time (or the documented fallback with its
+  numbers).
+- **AC4**: all existing render-cache, scroll, status-projection,
+  provider_streaming, and RPC tests pass unchanged; new differential tests
+  (slice-vs-full, streamed-vs-settled, cached-vs-fresh request bytes,
+  stats-vs-replay) added and green.
+- **AC5**: full `scripts/verify_local.sh` green at landing; the report cites the
+  run directory. `--fast` is diagnostic only; never report a hand-picked subset.
+- No mandatory timing assertions in committed test code — measurements are
+  evidence in reports, correctness is the assertion.
+
+## Validation and measurement expansion
+
+The coordinator runs the differential tests, then the in-module probes and
+paired PTY harness separately from any active builds. Full local verification
+is `scripts/verify_local.sh` on the pinned nightly with the shared canonical
+target dir and cache lease; `build.jobs`, profiles, and toolchain are not
+overridden. Check the staged UBS delta and module reachability before commit.
+
+## Risks and fallbacks
+
+1. **Viewport slice changes scroll feel** (tail-follow jitter, boundary
+   off-by-one). Fallback: full assembly behind a gate until differential + PTY
+   checks pass; default-on only on evidence.
+2. **Streaming split produces visibly different mid-stream output.** Fallback:
+   full-tail render with skip-if-unchanged cache. Never ship a visual
+   regression; the frozen-prefix stability differential is the oracle.
+3. **Request reuse cache serves stale bytes** (edits, folds, branch switches,
+   hook rewrites). Mitigation: path-projection keys, settled-boundary-only
+   reuse, hook bypass, byte-parity oracle before any timing claim.
+4. **Stats path diverges from replay** (projection semantics drift, e.g.
+   Custom-message counting). Mitigation: field-by-field differential against the
+   replay path as the test, not as review.
+5. **Benchmark noise.** Alternating order, medians, ≥8 samples, quiet host; if
+   variance exceeds ~15% per pair, re-run rather than report.
+6. **u16 saturation / >65535 lines.** The slice mechanism is the mitigation;
+   the stress extension proves it. Never regress to whole-document text plus a
+   `Paragraph::scroll` offset.
