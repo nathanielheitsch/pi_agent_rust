@@ -38,7 +38,7 @@ pub enum Reason {
 }
 
 /// Serialized by the offline harness. All strings are closed vocabulary.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextPressureRecord {
     schema: &'static str,
@@ -102,6 +102,100 @@ pub struct Shadow {
     last: Option<ContextPressureRecord>,
 }
 
+fn limits(window: u32, reserve: u32) -> Option<(u64, u64)> {
+    let threshold = u64::from(window.checked_sub(reserve)?) * 85 / 100;
+    let target = threshold * 80 / 100;
+    (target != 0).then_some((threshold, target))
+}
+
+fn fixed_cost(
+    context: &Context<'_>,
+    reader_available: bool,
+    count: impl Fn(&str) -> u64,
+) -> Option<(u64, u64)> {
+    let reader = if reader_available { count(READER) } else { 0 };
+    let mut fixed = count(context.system_prompt.as_deref().unwrap_or_default());
+    let mut encoded = Vec::new();
+    for tool in context.tools.iter() {
+        let schema = serde_json::json!({
+            "name": tool.name, "description": tool.description, "parameters": tool.parameters
+        });
+        encoded.clear();
+        serde_json::to_writer(&mut encoded, &schema).ok()?;
+        fixed = fixed.saturating_add(count(std::str::from_utf8(&encoded).ok()?));
+    }
+    Some((reader, fixed.saturating_add(reader)))
+}
+
+fn message_cost(message: &Message, provider: Option<&str>) -> u64 {
+    let mut acc = EstimateAccumulator::new();
+    let blocks: &[ContentBlock] = match message {
+        Message::User(user) => match &user.content {
+            UserContent::Text(text) => {
+                acc.text.push_str(text);
+                &[]
+            }
+            UserContent::Blocks(blocks) => blocks.as_slice(),
+        },
+        Message::Assistant(assistant) => assistant.content.as_slice(),
+        Message::ToolResult(result) => {
+            acc.text.push_str(&result.tool_call_id);
+            acc.text.push_str(&result.tool_name);
+            result.content.as_slice()
+        }
+        Message::Custom(custom) => {
+            acc.text.push_str(&custom.content);
+            &[]
+        }
+    };
+    for block in blocks {
+        acc.add_block(block);
+    }
+    // Both paths charge identical framing, separators and flat media costs.
+    let tokens = if let Some(provider) = provider {
+        acc.assistant_provider = Some(provider);
+        acc.exact_tokens()
+    } else {
+        acc.upper_bound_tokens()
+    };
+    tokens.saturating_add(4)
+}
+
+/// Preflight only, for one append-only segment with stable prompt and tools.
+/// As with `EstimateAccumulator::upper_bound_tokens`, each ordinary token
+/// covers at least one byte. This bounds the planner, not provider wire usage.
+pub struct PressureBound {
+    tokens: u64,
+    threshold: u64,
+}
+
+impl PressureBound {
+    #[must_use]
+    pub fn new(
+        context: &Context<'_>,
+        window: u32,
+        reserve: u32,
+        reader_available: bool,
+    ) -> Option<Self> {
+        let (threshold, _) = limits(window, reserve)?;
+        let (_, tokens) = fixed_cost(context, reader_available, |text| text.len() as u64)?;
+        Some(Self { tokens, threshold })
+    }
+
+    /// Pass only new messages. On true, switch to the exact planner with
+    /// the full visible history. Never use the bound as a pressure record.
+    #[must_use]
+    pub fn may_trigger(&mut self, suffix: &[Message]) -> bool {
+        for message in suffix {
+            self.tokens = self.tokens.saturating_add(message_cost(message, None));
+            if self.tokens >= self.threshold {
+                break;
+            }
+        }
+        self.tokens >= self.threshold
+    }
+}
+
 impl Shadow {
     /// `reserve` includes output and reasoning headroom once. `context` supplies
     /// the stable prompt/schema only. Pass the initial history to `append`.
@@ -114,38 +208,18 @@ impl Shadow {
         recent: u32,
         reader_available: bool,
     ) -> Option<Self> {
-        let limit = u64::from(window.checked_sub(reserve)?);
-        let threshold = limit * 85 / 100;
-        let target = threshold * 80 / 100;
-        if target == 0 || provider.is_empty() {
+        let (threshold, target) = limits(window, reserve)?;
+        if provider.is_empty() {
             return None;
         }
-        let reader = if reader_available {
-            count_tokens(READER, provider)
-        } else {
-            0
-        };
-        let mut fixed = count_tokens(
-            context.system_prompt.as_deref().unwrap_or_default(),
-            provider,
-        );
-        let mut encoded = Vec::new();
-        for tool in context.tools.iter() {
-            let schema = serde_json::json!({
-                "name": tool.name, "description": tool.description, "parameters": tool.parameters
-            });
-            encoded.clear();
-            serde_json::to_writer(&mut encoded, &schema).ok()?;
-            let text = std::str::from_utf8(&encoded).ok()?;
-            fixed = fixed.saturating_add(count_tokens(text, provider));
-        }
+        let (reader, fixed) = fixed_cost(context, reader_available, |s| count_tokens(s, provider))?;
         Some(Self {
             provider,
             threshold,
             target,
             recent: u64::from(recent),
             reader,
-            fixed: fixed.saturating_add(reader),
+            fixed,
             total: 0,
             saved: 0,
             messages: 0,
@@ -163,19 +237,10 @@ impl Shadow {
     }
 
     fn charge(&mut self, message: &Message) {
-        let mut acc = EstimateAccumulator::new();
-        acc.assistant_provider = Some(self.provider);
-        let blocks: &[ContentBlock] = match message {
-            Message::User(user) => {
+        match message {
+            Message::User(_) => {
                 self.turn += 1;
                 self.attempt = 0;
-                match &user.content {
-                    UserContent::Text(text) => {
-                        acc.text.push_str(text);
-                        &[]
-                    }
-                    UserContent::Blocks(blocks) => blocks.as_slice(),
-                }
             }
             Message::Assistant(assistant) => {
                 let usage = &assistant.usage;
@@ -186,26 +251,12 @@ impl Shadow {
                 {
                     self.reported = Some((usage.input, usage.cache_read, usage.cache_write));
                 }
-                assistant.content.as_slice()
             }
-            Message::ToolResult(result) => {
-                acc.text.push_str(&result.tool_call_id);
-                acc.text.push_str(&result.tool_name);
-                result.content.as_slice()
-            }
-            Message::Custom(custom) => {
-                acc.text.push_str(&custom.content);
-                &[]
-            }
-        };
-        for block in blocks {
-            acc.add_block(block);
+            Message::ToolResult(_) | Message::Custom(_) => {}
         }
-        // Fixed role/envelope estimate, not a provider usage assertion.
         self.total = self
             .total
-            .saturating_add(4)
-            .saturating_add(acc.exact_tokens());
+            .saturating_add(message_cost(message, Some(self.provider)));
         self.messages += 1;
     }
 
@@ -383,6 +434,25 @@ mod tests {
         ensure!(record.after_tokens == u64::MAX);
         ensure!(record.reduction_reason == Reason::ReaderUnavailable);
         ensure!(!record.would_reduce);
+        Ok(())
+    }
+
+    #[test]
+    fn bound_includes_reader_prompt_and_triggers_at_equality() -> anyhow::Result<()> {
+        let context = Context {
+            system_prompt: Some("λ".into()),
+            ..Context::default()
+        };
+        let mut bound = PressureBound::new(&context, 1000, 0, true).context("budget")?;
+        ensure!(bound.tokens == (READER.len() + "λ".len()) as u64);
+        ensure!(!bound.may_trigger(&[]));
+        let padding = usize::try_from(bound.threshold - bound.tokens - 4)?;
+        let message = Message::User(crate::model::UserMessage {
+            content: UserContent::Text("x".repeat(padding)),
+            timestamp: 0,
+        });
+        ensure!(bound.may_trigger(&[message]));
+        ensure!(bound.tokens == bound.threshold);
         Ok(())
     }
 

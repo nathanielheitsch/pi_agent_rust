@@ -4,7 +4,7 @@
 
 use anyhow::{Context as _, Result, bail, ensure};
 use pi::agent::{Agent, AgentConfig};
-use pi::compaction::shadow::{ContextPressureRecord, Evidence, Shadow};
+use pi::compaction::shadow::{ContextPressureRecord, Evidence, PressureBound, Shadow};
 use pi::model::{
     AssistantMessage, ContentBlock, Message, StopReason, TextContent, ToolCall, ToolResultMessage,
     UserContent, UserMessage,
@@ -118,6 +118,19 @@ fn group(kind: u8, seed: u32, step: u32, lines: u32) -> Result<(Vec<Message>, Ev
     Ok((vec![request, result], evidence))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arm {
+    Off,
+    Eager,
+    Deferred,
+}
+
+fn append_attempt(planner: &mut Shadow, suffix: &[Message], evidence: Evidence) {
+    let (prefix, latest) = suffix.split_at(suffix.len().saturating_sub(2));
+    planner.append(prefix, Evidence::Protected);
+    planner.append(latest, evidence);
+}
+
 #[derive(Default)]
 struct Trace {
     // Only these fixed synthetic fixtures have out-of-band provenance.
@@ -125,6 +138,11 @@ struct Trace {
     consumed: usize,
     generation_base: u64,
     planner: Option<Shadow>,
+    bound: Option<PressureBound>,
+    // Only offsets and fixture provenance; repeated offsets are retries.
+    pending: Vec<(usize, Evidence)>,
+    skipped: Vec<usize>,
+    catch_up_us: Vec<u128>,
     requests: Vec<[u8; 32]>,
     records: Vec<ContextPressureRecord>,
     costs: Vec<u128>,
@@ -132,7 +150,7 @@ struct Trace {
 
 struct Capture {
     trace: Mutex<Trace>,
-    enabled: bool,
+    arm: Arm,
     reader: bool,
     provider: &'static str,
     spec: Arc<Manifest>,
@@ -145,35 +163,70 @@ impl Capture {
             .map_err(|_| anyhow::anyhow!("capture failed"))
     }
 
+    fn measure(&self, context: &Context<'_>, trace: &mut Trace) -> Result<()> {
+        let start = Instant::now();
+        let suffix = context
+            .messages
+            .get(trace.consumed..)
+            .context("unexpected rewind")?;
+        trace.consumed = context.messages.len();
+        let activating = self.arm == Arm::Deferred && trace.planner.is_none();
+        if activating {
+            if trace.bound.is_none() {
+                trace.bound =
+                    PressureBound::new(context, self.spec.window, self.spec.reserve, self.reader);
+            }
+            let bound = trace.bound.as_mut().context("invalid preflight budget")?;
+            if !bound.may_trigger(suffix) {
+                trace.pending.push((trace.consumed, trace.evidence));
+                trace.skipped.push(trace.requests.len());
+                if trace.costs.is_empty() {
+                    trace.costs.push(start.elapsed().as_micros());
+                }
+                return Ok(());
+            }
+        }
+        if trace.planner.is_none() {
+            let mut planner = Shadow::new(
+                context,
+                self.provider,
+                self.spec.window,
+                self.spec.reserve,
+                self.spec.recent,
+                self.reader,
+            )
+            .context("invalid fixture budget")?;
+            // Rebuild once from the borrowed, append-only projection. Replay
+            // attempt boundaries, including retries, to restore exact counters.
+            let mut from = 0;
+            for (end, evidence) in std::mem::take(&mut trace.pending) {
+                let group = context.messages.get(from..end).context("invalid segment")?;
+                append_attempt(&mut planner, group, evidence);
+                let prior = planner.evaluate();
+                ensure!(prior.projected_tokens < prior.threshold, "missed pressure");
+                from = end;
+            }
+            trace.planner = Some(planner);
+        }
+        let planner = trace.planner.as_mut().context("missing planner")?;
+        append_attempt(planner, suffix, trace.evidence);
+        let mut record = planner.evaluate();
+        record.generation += trace.generation_base;
+        record.latency_micros = start.elapsed().as_micros();
+        if activating {
+            trace.catch_up_us.push(record.latency_micros);
+        }
+        if trace.costs.is_empty() || (!activating && !suffix.is_empty()) {
+            trace.costs.push(record.latency_micros);
+        }
+        trace.records.push(record);
+        Ok(())
+    }
+
     fn observe(&self, context: &Context<'_>) -> Result<()> {
         let mut trace = self.lock()?;
-        if self.enabled {
-            let start = Instant::now();
-            let evidence = trace.evidence;
-            let suffix = context
-                .messages
-                .get(trace.consumed..)
-                .context("unexpected rewind")?;
-            if trace.planner.is_none() {
-                trace.planner = Shadow::new(
-                    context,
-                    self.provider,
-                    self.spec.window,
-                    self.spec.reserve,
-                    self.spec.recent,
-                    self.reader,
-                );
-            }
-            let planner = trace.planner.as_mut().context("invalid fixture budget")?;
-            let (prefix, latest) = suffix.split_at(suffix.len().saturating_sub(2));
-            planner.append(prefix, Evidence::Protected);
-            planner.append(latest, evidence);
-            let mut record = planner.evaluate();
-            record.generation += trace.generation_base;
-            record.latency_micros = start.elapsed().as_micros();
-            trace.costs.push(record.latency_micros);
-            trace.records.push(record);
-            trace.consumed = context.messages.len();
+        if self.arm != Arm::Off {
+            self.measure(context, &mut trace)?;
         }
         // Hash the actual provider-bound context *after* observation. Neither
         // this digest nor the synthetic request is part of measurement output.
@@ -232,6 +285,8 @@ struct Summary {
     paged: usize,
     over_limit: usize,
     saved_tokens: u64,
+    skipped: usize,
+    catch_up_us: Vec<u128>,
     first_us: u128,
     append_p95_us: u128,
 }
@@ -239,6 +294,8 @@ struct Summary {
 fn summarize(trace: &Trace, limit: u64, verbose: bool) -> Result<Summary> {
     let mut result = Summary {
         attempts: trace.requests.len(),
+        skipped: trace.skipped.len(),
+        catch_up_us: trace.catch_up_us.clone(),
         ..Summary::default()
     };
     let mut previous = 0;
@@ -274,12 +331,12 @@ fn summarize(trace: &Trace, limit: u64, verbose: bool) -> Result<Summary> {
     Ok(result)
 }
 
-async fn replay(spec: &Arc<Manifest>, case: &Scenario, enabled: bool) -> Result<Trace> {
+async fn replay(spec: &Arc<Manifest>, case: &Scenario, arm: Arm) -> Result<Trace> {
     let Scenario(seed, name, pattern, steps) = case;
     let reader = name != "restricted";
     let capture = Arc::new(Capture {
         trace: Mutex::default(),
-        enabled,
+        arm,
         reader,
         provider: "openai-codex",
         spec: Arc::clone(spec),
@@ -304,11 +361,14 @@ async fn replay(spec: &Arc<Manifest>, case: &Scenario, enabled: bool) -> Result<
         if name == "model-switch" && step == steps / 2 {
             let mut trace = std::mem::take(&mut *active.lock()?);
             trace.planner = None;
+            trace.bound = None;
+            trace.pending.clear();
             trace.consumed = 0;
-            trace.generation_base = trace.records.last().map_or(0, |record| record.generation);
+            // One distinct generation per step, even if preflight skipped it.
+            trace.generation_base = u64::from(step);
             active = Arc::new(Capture {
                 trace: Mutex::new(trace),
-                enabled,
+                arm,
                 reader,
                 provider: "anthropic",
                 spec: Arc::clone(spec),
@@ -349,38 +409,79 @@ fn history_append(history: &mut Session, messages: &[Message]) {
     }
 }
 
+fn check_deferred(eager: &Trace, deferred: &Trace) -> Result<()> {
+    ensure!(
+        eager.requests == deferred.requests,
+        "deferred request drift"
+    );
+    let mut exact = deferred.records.iter();
+    for (index, reference) in eager.records.iter().enumerate() {
+        if deferred.skipped.binary_search(&index).is_ok() {
+            ensure!(reference.projected_tokens < reference.threshold);
+        } else {
+            let mut record = exact.next().context("missing decision")?.clone();
+            record.latency_micros = reference.latency_micros;
+            ensure!(&record == reference, "decision drift at attempt {index}");
+        }
+    }
+    ensure!(exact.next().is_none());
+    Ok(())
+}
+
 async fn run() -> Result<()> {
     let spec = Arc::new(manifest()?);
     ensure!(spec.revision == 1);
     let mode = std::env::args().nth(1).unwrap_or_else(|| "paired".into());
     // Separate process per arm, including runtime and first request. Never
     // include startup probes in the opportunity denominator.
-    if matches!(mode.as_str(), "startup-off" | "startup-shadow") {
+    if let Some(probe) = mode.strip_prefix("startup-") {
+        let arm = match probe {
+            "off" => Arm::Off,
+            "shadow" => Arm::Eager,
+            "deferred" => Arm::Deferred,
+            _ => bail!("unknown probe"),
+        };
         let short = spec
             .controls
             .iter()
             .find(|case| case.1 == "short")
             .context("missing control")?;
-        let trace = replay(&spec, short, mode == "startup-shadow").await?;
+        let trace = replay(&spec, short, arm).await?;
         ensure!(trace.requests.len() == 2);
+        if arm == Arm::Deferred {
+            ensure!(trace.skipped.len() == 2 && trace.planner.is_none());
+        }
         return Ok(());
     }
     ensure!(matches!(
         mode.as_str(),
-        "paired" | "records" | "off" | "shadow"
+        "paired" | "records" | "off" | "shadow" | "deferred"
     ));
     let mut pressure = 0;
     let mut landed = 0;
     let mut scenarios = 0;
     for (index, case) in spec.tool_heavy.iter().chain(&spec.controls).enumerate() {
-        let first = mode == "shadow" || (mode != "off" && index % 2 == 0);
+        let first = match mode.as_str() {
+            "deferred" => Arm::Deferred,
+            "off" => Arm::Off,
+            "shadow" => Arm::Eager,
+            _ if index % 2 == 0 => Arm::Eager,
+            _ => Arm::Off,
+        };
         let mut trace = replay(&spec, case, first).await?;
         if matches!(mode.as_str(), "paired" | "records") {
-            let other = replay(&spec, case, !first).await?;
+            let second = if first == Arm::Off {
+                Arm::Eager
+            } else {
+                Arm::Off
+            };
+            let other = replay(&spec, case, second).await?;
             ensure!(trace.requests == other.requests, "request drift");
-            if !first {
+            if first == Arm::Off {
                 trace = other;
             }
+            let deferred = replay(&spec, case, Arm::Deferred).await?;
+            check_deferred(&trace, &deferred)?;
         }
         let summary = summarize(
             &trace,
@@ -501,6 +602,34 @@ mod tests {
     }
 
     #[test]
+    fn retry_before_activation_restores_attempt_and_generation() -> Result<()> {
+        let capture = Capture {
+            trace: Mutex::default(),
+            arm: Arm::Deferred,
+            reader: true,
+            provider: "openai-codex",
+            spec: Arc::new(manifest()?),
+        };
+        let mut context = Context::default();
+        context.messages.to_mut().push(user("small".into()));
+        capture.observe(&context)?;
+        capture.observe(&context)?;
+        {
+            let trace = capture.lock()?;
+            ensure!(trace.planner.is_none() && trace.records.is_empty());
+            ensure!(trace.skipped == [0, 1]);
+        }
+        let (messages, _) = group(b'g', 3, 1, 500)?;
+        context.messages.to_mut().extend(messages);
+        capture.observe(&context)?;
+        let trace = capture.lock()?;
+        let record = trace.records.first().context("missing activation")?;
+        ensure!(record.generation == 2 && record.attempt == 3);
+        ensure!(trace.pending.is_empty() && trace.catch_up_us.len() == 1);
+        Ok(())
+    }
+
+    #[test]
     fn paired_provider_replay_is_byte_stable_and_retries_do_not_inflate_pressure() -> Result<()> {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -508,14 +637,26 @@ mod tests {
         runtime.block_on(Box::pin(async {
             let spec = Arc::new(manifest()?);
             let case = spec.tool_heavy.first().context("missing long turn")?;
-            let baseline = replay(&spec, case, false).await?;
-            let shadow = replay(&spec, case, true).await?;
+            let baseline = replay(&spec, case, Arm::Off).await?;
+            let shadow = replay(&spec, case, Arm::Eager).await?;
             ensure!(baseline.requests == shadow.requests);
+            let deferred = replay(&spec, case, Arm::Deferred).await?;
+            check_deferred(&shadow, &deferred)?;
+            ensure!(!deferred.skipped.is_empty() && deferred.catch_up_us.len() == 1);
             ensure!(shadow.records.len() == case.3 as usize + 1);
             let summary = summarize(&shadow, u64::from(spec.window - spec.reserve), false)?;
             ensure!(summary.landed >= 2);
             let last = shadow.records.last().context("missing record")?;
             ensure!(last.generation == u64::from(case.3));
+            let switch = spec
+                .controls
+                .iter()
+                .find(|case| case.1 == "model-switch")
+                .context("missing switch")?;
+            let eager = replay(&spec, switch, Arm::Eager).await?;
+            let deferred = replay(&spec, switch, Arm::Deferred).await?;
+            ensure!(deferred.catch_up_us.len() == 2);
+            check_deferred(&eager, &deferred)?;
             Ok(())
         }))
     }
