@@ -1933,12 +1933,19 @@ fn spawn_managed(
 
     // Dedicated threads isolate artifact filesystem I/O from the runtime's
     // blocking pool. Pipe reads themselves are nonblocking on Unix/Windows.
+    // Only the two pumps hold senders. The last drop wakes the monitor even
+    // if both pumps finished before the monitor thread started.
+    let (stdout_live, pumps_done) = std::sync::mpsc::channel::<()>();
+    let stderr_live = stdout_live.clone();
     let stdout_tail = Arc::clone(&tail);
     let stdout_artifact = Arc::clone(&artifact);
     let stdout_sealed = Arc::clone(&output_sealed);
     let stdout_pump = std::thread::Builder::new()
         .name(format!("pi-job-{id}-stdout"))
-        .spawn(move || pump_job_stream(stdout, &stdout_artifact, &stdout_tail, &stdout_sealed))
+        .spawn(move || {
+            let _live = stdout_live;
+            pump_job_stream(stdout, &stdout_artifact, &stdout_tail, &stdout_sealed)
+        })
         .map_err(|err| {
             Error::tool(
                 "bash",
@@ -1950,8 +1957,10 @@ fn spawn_managed(
     let stderr_sealed = Arc::clone(&output_sealed);
     let stderr_pump = match std::thread::Builder::new()
         .name(format!("pi-job-{id}-stderr"))
-        .spawn(move || pump_job_stream(stderr, &stderr_artifact, &stderr_tail, &stderr_sealed))
-    {
+        .spawn(move || {
+            let _live = stderr_live;
+            pump_job_stream(stderr, &stderr_artifact, &stderr_tail, &stderr_sealed)
+        }) {
         Ok(handle) => handle,
         Err(err) => {
             child.kill_and_wait();
@@ -2043,6 +2052,7 @@ fn spawn_managed(
     let monitor_resources = Arc::new(Mutex::new(Some(MonitorResources {
         id: id.clone(),
         child,
+        pumps_done,
         stdout_pump: Some(stdout_pump),
         stderr_pump: Some(stderr_pump),
         output_sealed,
@@ -2325,8 +2335,9 @@ impl Drop for JobPumpThreadTestGuard {
     }
 }
 
-fn pump_job_stream<R: Read>(
-    mut reader: R,
+fn pump_job_stream(
+    #[cfg(unix)] mut reader: impl Read + std::os::fd::AsFd,
+    #[cfg(not(unix))] mut reader: impl Read,
     artifact: &Mutex<ArtifactSink>,
     tail: &Mutex<TailBuffer>,
     output_sealed: &AtomicBool,
@@ -2350,7 +2361,21 @@ fn pump_job_stream<R: Read>(
                 std::thread::sleep(
                     OUTPUT_PUMP_POLL_INTERVAL.saturating_sub(read_started.elapsed()),
                 );
-                #[cfg(not(windows))]
+                #[cfg(unix)]
+                {
+                    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+                    // A writer can outlive the root process. Bound the wait so
+                    // sealing still stops an idle pump, and always read again
+                    // on hangup: the pipe may contain a final buffered tail.
+                    let mut fds = [PollFd::new(&reader, PollFlags::IN)];
+                    let timeout = Timespec::try_from(OUTPUT_PUMP_POLL_INTERVAL)
+                        .map_err(std::io::Error::other)?;
+                    if poll(&mut fds, Some(&timeout)).is_err() {
+                        std::thread::sleep(OUTPUT_PUMP_POLL_INTERVAL);
+                    }
+                }
+                #[cfg(not(any(unix, windows)))]
                 std::thread::sleep(OUTPUT_PUMP_POLL_INTERVAL);
             }
             Err(err) => return Err(err),
@@ -2391,6 +2416,7 @@ fn finish_pump(
 struct MonitorResources {
     id: String,
     child: BackgroundChild,
+    pumps_done: std::sync::mpsc::Receiver<()>,
     stdout_pump: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     stderr_pump: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     output_sealed: Arc<AtomicBool>,
@@ -2476,6 +2502,7 @@ fn monitor_job(
     let mut termination_status: Option<JobStatus> = None;
     let root_pid = resources.child.id();
 
+    let mut pumps_finished = false;
     let exit_code = loop {
         // Keep the nonblocking reap observation and `process_live` transition
         // under the same registry lock used by cancellation. Once wait reports
@@ -2535,7 +2562,19 @@ fn monitor_job(
             }
         }
 
-        std::thread::sleep(Duration::from_millis(25));
+        // EOF is a one-shot hint, not proof of exit. A command may close
+        // both streams and keep running; never poll a disconnected channel
+        // repeatedly. Inherited writers still get the original bounded tick.
+        let tick = Duration::from_millis(25);
+        if pumps_finished {
+            std::thread::sleep(tick);
+        } else if resources.pumps_done.recv_timeout(tick)
+            == Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        {
+            pumps_finished = true;
+            // Pipe close can just precede publication of the exit status.
+            std::thread::sleep(Duration::from_millis(1));
+        }
     };
 
     // KILL/wait and error-recovery paths reap outside the nonblocking seam
@@ -3871,6 +3910,32 @@ mod tests {
 
         sink.seal();
         assert!(sink.file.is_none(), "settlement must close the artifact fd");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_job_pipes_do_not_settle_a_live_child() {
+        let _guard = process_test_guard();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let job = spawn_background(
+            TEST_SESSION_ID,
+            root,
+            None,
+            None,
+            "printf tail; exec 1>&- 2>&-; touch ready; while [ ! -f done ]; do sleep 0.01; done; exit 7",
+            Some(10),
+            Some(root),
+        )
+        .expect("spawn");
+        wait_for_path(&root.join("ready"), Duration::from_secs(5));
+        let live = wait(TEST_SESSION_ID, &job.id, Duration::from_millis(75));
+        std::fs::write(root.join("done"), b"").expect("release child");
+        let settled = wait(TEST_SESSION_ID, &job.id, Duration::from_secs(5)).expect("wait");
+        assert_eq!(live.expect("live job").status, "running");
+        assert_eq!(settled.exit_code, Some(7));
+        assert_eq!(settled.output_tail, "tail");
+        assert!(settled.output_complete);
     }
 
     #[cfg(unix)]

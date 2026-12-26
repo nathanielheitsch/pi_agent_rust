@@ -1485,17 +1485,58 @@ pub(crate) const fn persistence_test_failpoint(
     Ok(())
 }
 
+/// A fresh text transcript has no published state yet. Sync its private
+/// staging file concurrently with the write-ahead index generation. Both
+/// must succeed under the session lock before dirtying a sidecar or renaming.
+fn sync_new_jsonl_snapshot(file: &std::fs::File, sessions_root: &Path) -> Result<u64> {
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    thread::scope(|scope| {
+        let sync_file = || {
+            let _sync = PersistenceTimer::start("jsonl_rewrite_sync");
+            file.sync_all()
+        };
+        let sync = thread::Builder::new().spawn_scoped(scope, move || {
+            tracing::dispatcher::with_default(&dispatch, sync_file)
+        });
+        let generation = begin_session_index_namespace_change(sessions_root)?;
+        match sync {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+            Err(_) => sync_file()?,
+        }
+        Ok(generation)
+    })
+}
+
 /// Atomically publish a complete JSONL snapshot while the caller holds the
 /// session persistence lock.
 fn persist_jsonl_snapshot_locked(
     path: &Path,
+    sessions_root: &Path,
     header: &SessionHeader,
     entries: &[SessionEntry],
-) -> Result<()> {
+) -> Result<u64> {
     validate_jsonl_full_rewrite_lines(header, entries)?;
     let original_perms = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+    // Attachment encoding can publish blobs. Keep the generation first for
+    // existing files and anything other than plain user text and metadata.
+    let stage_first = original_perms.is_none()
+        && entries.iter().all(|entry| match entry {
+            SessionEntry::Message(message) => matches!(
+                message.message,
+                SessionMessage::User {
+                    content: UserContent::Text(_),
+                    ..
+                }
+            ),
+            _ => true,
+        });
+    let generation = (!stage_first)
+        .then(|| begin_session_index_namespace_change(sessions_root))
+        .transpose()?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut temp_file = tempfile::NamedTempFile::new_in(parent)?;
+    let temp_file = tempfile::NamedTempFile::new_in(parent)?;
     let mut attachments = attachments::EntryEncoder::new(path);
     let serialize = PersistenceTimer::start("jsonl_rewrite_serialize");
     {
@@ -1515,12 +1556,13 @@ fn persist_jsonl_snapshot_locked(
             .set_permissions(perms)
             .map_err(|e| crate::Error::Io(Box::new(e)))?;
     }
-    let sync = PersistenceTimer::start("jsonl_rewrite_sync");
-    temp_file
-        .as_file_mut()
-        .sync_all()
-        .map_err(|e| crate::Error::Io(Box::new(e)))?;
-    drop(sync);
+    let generation = if let Some(generation) = generation {
+        let _sync = PersistenceTimer::start("jsonl_rewrite_sync");
+        temp_file.as_file().sync_all()?;
+        generation
+    } else {
+        sync_new_jsonl_snapshot(temp_file.as_file(), sessions_root)?
+    };
     // The authoritative JSONL has not changed yet. Mark any current V2
     // sidecar dirty immediately before the atomic source replacement.
     attachments.validate()?;
@@ -1532,7 +1574,8 @@ fn persist_jsonl_snapshot_locked(
     persistence_test_failpoint("jsonl_after_rename_before_parent_sync", None)?;
     let parent_sync_witness =
         sync_jsonl_parent_dir_with_witness(path).map_err(|e| crate::Error::Io(Box::new(e)))?;
-    persistence_test_failpoint("jsonl_after_parent_sync", Some(parent_sync_witness))
+    persistence_test_failpoint("jsonl_after_parent_sync", Some(parent_sync_witness))?;
+    Ok(generation)
 }
 
 fn save_jsonl_full_rewrite_blocking(
@@ -1555,8 +1598,8 @@ fn save_jsonl_full_rewrite_blocking(
     let (header_to_write, entries_to_write) =
         prepare_jsonl_full_rewrite(path, header, entries, header_dirty)?;
     drop(prepare);
-    let index_generation = begin_session_index_namespace_change(sessions_root)?;
-    persist_jsonl_snapshot_locked(path, &header_to_write, &entries_to_write)?;
+    let index_generation =
+        persist_jsonl_snapshot_locked(path, sessions_root, &header_to_write, &entries_to_write)?;
     // Use the merged disk order, not the caller's possibly stale session caches.
     let (message_count, session_name) = crate::session_index::session_stats(&entries_to_write);
     enqueue_session_index_snapshot_update(
@@ -1822,8 +1865,7 @@ fn append_jsonl_entries_blocking(
             .collect::<Result<Vec<_>>>()?;
         entries.extend(entries_appended);
         let entries = stable_parent_topological_order(entries)?;
-        let generation = begin_session_index_namespace_change(sessions_root)?;
-        persist_jsonl_snapshot_locked(path, &header, &entries)?;
+        let generation = persist_jsonl_snapshot_locked(path, sessions_root, &header, &entries)?;
         enqueue_session_index_snapshot_update(
             sessions_root,
             path,
@@ -9946,6 +9988,36 @@ mod tests {
             );
         });
         assert!(seen.is_empty(), "a correct setting must be quiet: {seen:?}");
+    }
+
+    #[test]
+    fn new_text_snapshot_requires_generation_before_publication() {
+        let dir = tempfile::tempdir().expect("session directory");
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::in_memory();
+        session.append_message(make_test_message("first prompt"));
+        let blocked = dir.path().join("not-a-directory");
+        std::fs::write(&blocked, b"blocked").expect("block generation creation");
+        let save = |root: &Path| {
+            save_jsonl_full_rewrite_blocking(
+                &path,
+                root,
+                &session.header,
+                session.entries.clone(),
+                false,
+            )
+        };
+        assert!(save(&blocked).is_err());
+        assert!(!path.exists());
+        save(dir.path()).expect("retry with a writable namespace");
+        let (reopened, _) = open_jsonl_blocking(&path).expect("reopen transcript");
+        std::assert_eq!(reopened.entries.len(), 1);
+        let rows = SessionIndex::for_sessions_root(dir.path())
+            .list_sessions(None)
+            .expect("immediate indexed discovery");
+        std::assert_eq!(rows.len(), 1);
+        std::assert_eq!(rows[0].id, session.header.id);
+        std::assert_eq!(rows[0].message_count, 1);
     }
 
     #[test]

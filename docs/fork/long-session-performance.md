@@ -631,3 +631,103 @@ warning; these are local execution measurements, not distribution artifacts.
 `scripts/verify_local.sh` passed all seven lanes (`pi-verify-local.2ztansz5`):
 45,458 reported passes, zero failures and 40 ignored. The manual tool probe
 is one of the ignored tests and passed separately in all three optimized runs.
+
+## Bash, new sessions and FTUI startup — bd-dqnwy, bd-k6r8m, bd-x75ze
+
+Compared optimized local Rust builds on the same Apple Silicon Mac. The
+baseline was the saved `bd-5lf9m` build: its 665 recorded source inputs
+matched `c46676aef`. The candidate changed `Cargo.toml`, `src/jobs.rs`,
+`src/session.rs` and `src/main.rs`. Both used the pinned nightly and the
+same Cargo profiles, with the previously noted strip-tool warning. These
+are alternating pairs, not live inference or a new TypeScript comparison.
+The tables show arm medians and how often the candidate was lower.
+
+### Native commands
+
+Unix output readers now wait for pipe readiness instead of sleeping
+through available data. The second pump to finish wakes the monitor once.
+The monitor still reaps the child under the cancellation lock. A program
+that closes both streams before exiting falls back to the normal 25 ms
+check; inherited writers cannot disable the timeout or sealing checks.
+
+| Warm native call | Before | After | Lower |
+| --- | ---: | ---: | ---: |
+| Bash `printf ok` | 42.69 ms | 10.19 ms | 6/6 |
+| Bash `cat long.txt` (8.1 MB) | 97.59 ms | 43.34 ms | 6/6 |
+| Read 4,050 bytes | 0.110 ms | 0.107 ms | 3/6 |
+| Read head with line counts | 2.89 ms | 2.96 ms | 1/6 |
+| In-process grep | 10.96 ms | 10.86 ms | 4/6 |
+
+Same opt-in probe as above: 21 timed repeats after one first call, per
+case and process. All 528 Bash artifact hashes matched the expected pair
+of contents, including the final marker. This tests the managed path, not
+`background:false`. Whole-probe CPU fell from 1.62 to 1.46 seconds.
+
+CPU for the separate one-second timeout test, including setup and teardown,
+rose from 56.4 to 68.8 ms (six pairs). To isolate the wait, another 12 pairs
+sampled the Rust test process via macOS `proc_pid_rusage` while the same
+`sleep` child was present at both boundaries. Across a 605 ms window, CPU
+was 3.89 vs 4.01 ms (median paired difference +0.05 ms); interrupt wakeups
+were 61 vs 60.5. No evidence of spinning or of a whole-timeout CPU saving.
+
+### Session persistence
+
+When staging a new JSONL transcript with plain user text and metadata,
+one scoped thread syncs the temporary file while the writer durably
+increments the namespace generation. Both must succeed before V2 sidecar
+invalidation or rename. A thread creation failure uses serial sync. Existing
+files and possible attachment writes retain the original ordering. The
+parent sync, immediate index transaction and strict database open remain.
+
+| `session_workload_bench --mode index --append 8` | Before | After | Lower |
+| --- | ---: | ---: | ---: |
+| First session, new index | 50.10 ms | 47.09 ms | 9/12 |
+| Second session, populated index | 27.09 ms | 23.15 ms | 10/12 |
+| Median subsequent append | 21.66 ms | 21.44 ms | 6/12 |
+
+Both list queries in every run verified both session IDs and counts.
+Within-pair median savings for first and second saves were 4.29 and
+3.33 ms. This does not remove the roughly 23 ms fresh database connection
+cost observed in the previous traces. We did not cache a connection across
+writers, defer index publication or change the journal policy.
+
+### Saved workflow
+
+FTUI now uses just the SDK registry and undo recorder. Startup moves loaded
+resources into autocomplete and skips catalog and auth copies when no
+fallback chains are configured. The replay measures the combined patch,
+not each allocation in isolation.
+
+| Metric | Before | After | Lower |
+| --- | ---: | ---: | ---: |
+| Terminal editable prompt | 45.29 ms | 43.41 ms | 6/10 |
+| Terminal resumed prompt | 65.45 ms | 66.03 ms | 4/10 |
+| Terminal five-second idle RSS | 41.52 MiB | 41.14 MiB | 8/10 |
+| Terminal edit reply visible | 90.28 ms | 92.35 ms | 3/10 |
+| Terminal CPU through both exits | 221.33 ms | 227.48 ms | 4/10 |
+| RPC prompt to first read | 49.24 ms | 49.56 ms | 6/10 |
+| RPC edit turn to idle | 87.92 ms | 89.06 ms | 5/10 |
+| RPC resumed turn to idle | 36.60 ms | 37.97 ms | 3/10 |
+
+Each protocol used a separate qualification pair and a discarded warm-up
+pair before ten measured pairs. The sandbox allowed only the local fixture
+endpoint and writes under a fresh private root. Audits checked requests,
+anchored edits, saved bytes, replayed history, samples and clean exits
+across 48 roots and 96 processes. Idle RSS was modestly lower; **neither
+overall terminal latency nor saved RPC latency consistently improved**.
+The next RPC investigation should isolate fresh driver initialization from
+the cost of finishing each turn. Do not infer engine internals from elapsed
+connection time alone.
+
+Private evidence: `~/orca/archives/pi_agent_rust/bolt-latency-ICDEObMY/`
+(`compile5.py`, `paired5.py`, `candidate/*/summary.json`, `audit5.py`,
+`candidate/audited.json`, `quiet5.py`, `quiet-run.log`). The first quiet
+wrapper stopped on argument parsing before launching any process; the
+corrected run is separate from the original six timeout pairs.
+
+After measurement, the channel check changed from a pattern match to
+equality, the fixed poll timeout conversion now propagates an I/O error
+instead of panicking, and four test assertions explicitly use `std`.
+`scripts/verify_local.sh` passed all seven lanes on the final source
+(`pi-verify-local.0rbr_gim`): 45,460 reported passes, zero failures and
+40 ignored. The optimized probes ran separately.

@@ -1563,13 +1563,7 @@ async fn run(
     #[cfg(not(feature = "ftui"))]
     let ftui_requested = false;
 
-    // Session undo recorder (bd-cv653.3.13): write/edit/hashline_edit snapshot
-    // file content through it so /undo and /redo can roll back.
-    let session_mutation_recorder = Arc::new(pi::undo::FileMutationRecorder::default());
-
-    // One tool registry for the whole session (bd-4t6oz): the Agent and native
-    // tool mounts share undo/workspace policy and see tools added during boot
-    // (MCP tools, plan tools).
+    // Validate the tool selection on every surface, before model setup.
     let shared_enabled_tools = cli.enabled_tools();
     // A name the registry does not know is dropped without a word, so
     // `--tools read,bsah,edit` hands the model two tools and reports three.
@@ -1597,18 +1591,6 @@ async fn run(
     for (name, how) in pi::tools::unselectable_tool_names(&shared_enabled_tools) {
         eprintln!("Warning: --tools: \"{name}\" is not selected with --tools; {how}");
     }
-    let shared_tools = pi::tools::SharedToolRegistry::new(if cli.no_tools {
-        ToolRegistry::without_builtins(Some(&config))
-    } else {
-        ToolRegistry::with_mutation_recorder(
-            &shared_enabled_tools,
-            &cwd,
-            Some(&config),
-            Some(Arc::clone(&session_mutation_recorder)),
-            Some(&workspace),
-        )
-    });
-
     // gh #217: an explicit `--api-key` makes the stored credentials optional,
     // so an unreadable auth store degrades to "no stored credentials" instead
     // of aborting a run that never needed them.
@@ -1892,19 +1874,20 @@ async fn run(
             // The retry events it emits already render here as system
             // notes.
             retry: pi::failover::RetryPolicy::from_config(&config),
-            // Cross-model failover (bd-u2qv4). A configured
-            // `retry.fallbackChains` used to be inert on this stack: the
-            // chain the user set up never ran on the surface they set it
-            // up for, while the identical request in print mode or over
-            // RPC walked it. `from_config` yields None when no chain is
-            // configured, which is the same condition under which the
-            // other surfaces decline.
-            failover: pi::sdk::FailoverOptions::from_config(
-                &config,
-                model_registry.get_available(),
-                auth.clone(),
-                cli.api_key.clone(),
-            ),
+            // Avoid cloning the whole catalog and credential store when
+            // no fallback chains are configured (the SDK default).
+            failover: config
+                .retry
+                .as_ref()
+                .and_then(|retry| retry.fallback_chains.as_ref())
+                .and_then(|_| {
+                    pi::sdk::FailoverOptions::from_config(
+                        &config,
+                        model_registry.get_available(),
+                        auth.clone(),
+                        cli.api_key.clone(),
+                    )
+                }),
             ..Default::default()
         };
         let theme = pi::theme::Theme::resolve(&config, &cwd);
@@ -2002,21 +1985,35 @@ async fn run(
             },
             pi::interactive_ftui::AutocompleteLaunch {
                 catalog: pi::autocomplete::AutocompleteCatalog::from_resources(&resources),
-                resources: Some(resources.clone()),
-                resource_source: Some(pi::interactive_ftui::ResourceSource {
-                    package_manager: package_manager.clone(),
-                    config: config.clone(),
-                    cli: resource_cli.clone(),
-                }),
-                cwd: cwd.clone(),
+                resources: Some(resources),
                 max_visible: config
                     .autocomplete_max_visible
                     .and_then(|n| usize::try_from(n.clamp(3, 20)).ok())
                     .unwrap_or(5),
+                resource_source: Some(pi::interactive_ftui::ResourceSource {
+                    package_manager,
+                    config,
+                    cli: resource_cli,
+                }),
+                cwd,
             },
         )
         .map_err(Into::into);
     }
+
+    // FTUI builds its own registry in the SDK. The remaining surfaces share
+    // one registry and undo recorder across the Agent and native tool mounts.
+    let shared_tools = pi::tools::SharedToolRegistry::new(if cli.no_tools {
+        ToolRegistry::without_builtins(Some(&config))
+    } else {
+        ToolRegistry::with_mutation_recorder(
+            &enabled_tools,
+            &cwd,
+            Some(&config),
+            Some(Arc::new(pi::undo::FileMutationRecorder::default())),
+            Some(&workspace),
+        )
+    });
 
     let skills_prompt = if enabled_tools.contains(&"read") {
         resources.format_skills_for_prompt()
