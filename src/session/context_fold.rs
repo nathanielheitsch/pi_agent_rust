@@ -465,6 +465,14 @@ fn projections_equal(live: &[(Message, bool)], archived: &[(Message, bool)]) -> 
     for ((live_message, live_synthetic), (archived_message, archived_synthetic)) in
         live.iter().zip(archived)
     {
+        if exact_projection_equal(
+            live_message,
+            *live_synthetic,
+            archived_message,
+            *archived_synthetic,
+        ) {
+            continue;
+        }
         if comparable_projection(live_message, *live_synthetic)?
             != comparable_projection(archived_message, *archived_synthetic)?
         {
@@ -472,6 +480,54 @@ fn projections_equal(live: &[(Message, bool)], archived: &[(Message, bool)]) -> 
         }
     }
     Ok(true)
+}
+
+/// Prove equality for text turns without building two JSON trees. Destructure
+/// exhaustively so new fields cannot silently escape validation. A miss is not
+/// a rejection: e.g. different non-finite costs both serialize to JSON null.
+fn exact_projection_equal(
+    live: &Message,
+    live_synthetic: bool,
+    archived: &Message,
+    archived_synthetic: bool,
+) -> bool {
+    let same_time = |a, b| {
+        let a = if live_synthetic { 0 } else { a };
+        let b = if archived_synthetic { 0 } else { b };
+        a == b
+    };
+    match (live, archived) {
+        (Message::User(UserMessage { content, timestamp }), Message::User(other)) => {
+            same_time(*timestamp, other.timestamp)
+                && matches!((content, &other.content), (UserContent::Text(a), UserContent::Text(b)) if a == b)
+        }
+        (Message::Assistant(message), Message::Assistant(other)) => {
+            let AssistantMessage {
+                content,
+                api,
+                provider,
+                model,
+                usage,
+                stop_reason,
+                stop_details,
+                error_message,
+                timestamp,
+            } = message.as_ref();
+            same_time(*timestamp, other.timestamp)
+                && api == &other.api
+                && provider == &other.provider
+                && model == &other.model
+                && usage == &other.usage
+                && stop_reason == &other.stop_reason
+                && stop_details == &other.stop_details
+                && error_message == &other.error_message
+                && content.len() == other.content.len()
+                && content.iter().zip(&other.content).all(
+                    |pair| matches!(pair, (ContentBlock::Text(a), ContentBlock::Text(b)) if a == b),
+                )
+        }
+        _ => false,
+    }
 }
 
 /// Content-exact comparison of archived native entries against the durable
@@ -1422,5 +1478,92 @@ mod validation_budget_tests {
         let error = validate_entries(session.header.version, &session.entries)
             .expect_err("archive must match the original source");
         assert!(error.to_string().contains("PI_FOLD_INTEGRITY"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod projection_fast_path_tests {
+    use super::*;
+
+    fn check(left: &Message, synthetic: bool, right: &Message, other_synthetic: bool) {
+        let expected = comparable_projection(left, synthetic).unwrap()
+            == comparable_projection(right, other_synthetic).unwrap();
+        let live = [(left.clone(), synthetic)];
+        let archived = [(right.clone(), other_synthetic)];
+        assert_eq!(projections_equal(&live, &archived).unwrap(), expected);
+        assert_eq!(projections_equal(&archived, &live).unwrap(), expected);
+    }
+
+    #[test]
+    fn user_timestamp_normalization_matches_json() {
+        let user = |timestamp| {
+            Message::User(UserMessage {
+                content: UserContent::Text("hello".into()),
+                timestamp,
+            })
+        };
+        assert!(exact_projection_equal(&user(1), true, &user(2), true));
+        for (left, right) in [(true, true), (false, false), (true, false), (false, true)] {
+            for timestamp in [0, 1, 2] {
+                check(&user(1), left, &user(timestamp), right);
+            }
+        }
+    }
+
+    #[test]
+    fn assistant_metadata_and_fallback_match_json() {
+        let base = AssistantMessage {
+            content: vec![ContentBlock::Text(TextContent::new("reply"))],
+            timestamp: 12,
+            ..AssistantMessage::default()
+        };
+        let original = Message::assistant(base.clone());
+        assert!(exact_projection_equal(&original, false, &original, false));
+        let changed = |edit: fn(&mut AssistantMessage)| {
+            let mut message = base.clone();
+            edit(&mut message);
+            Message::assistant(message)
+        };
+        for other in [
+            changed(|m| m.timestamp += 1),
+            changed(|m| m.model.push('x')),
+            changed(|m| m.api.push('x')),
+            changed(|m| m.provider.push('x')),
+            changed(|m| m.usage.cache_read += 1),
+            changed(|m| m.usage.cost.total = 0.25),
+            changed(|m| m.stop_reason = StopReason::Length),
+            changed(|m| m.error_message = Some("error".into())),
+            changed(|m| {
+                m.stop_details = Some(crate::model::StopDetails {
+                    kind: "refusal".into(),
+                    category: None,
+                    explanation: None,
+                });
+            }),
+            changed(|m| m.content.clear()),
+            changed(|m| {
+                let ContentBlock::Text(text) = &mut m.content[0] else {
+                    unreachable!()
+                };
+                text.text_signature = Some("signed".into());
+            }),
+        ] {
+            check(&original, false, &other, false);
+        }
+        let nan = changed(|m| m.usage.cost.total = f64::NAN);
+        let inf = changed(|m| m.usage.cost.total = f64::INFINITY);
+        check(&nan, false, &inf, false);
+        check(&original, false, &nan, false);
+        let tool = changed(|m| {
+            m.content
+                .push(ContentBlock::ToolCall(crate::model::ToolCall {
+                    id: "call".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "file"}),
+                    thought_signature: None,
+                }));
+        });
+        assert!(!exact_projection_equal(&tool, false, &tool, false));
+        check(&tool, false, &tool, false);
     }
 }

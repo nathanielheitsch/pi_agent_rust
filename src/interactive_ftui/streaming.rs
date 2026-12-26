@@ -18,11 +18,8 @@ fn independent_paragraph(text: &str) -> bool {
         && text.matches("**").count().is_multiple_of(2)
 }
 
-/// Only checkpoint complete top-level fences. Even inside code, FTUI counts
-/// delimiters across the entire source when synthesizing streaming closers.
-/// Require the first backtick after the opener to start the exact closing
-/// line, and a blank line after it. Blank lines *inside* code are harmless.
-fn independent_fence(source: &str) -> Option<usize> {
+/// Only plain, top-level code blocks: no diagram/math renderer or indentation.
+fn plain_fence_body(source: &str) -> Option<&str> {
     let (language, body) = source.strip_prefix("```")?.split_once('\n')?;
     if !language.bytes().all(|b| b.is_ascii_alphanumeric())
         || matches!(
@@ -32,12 +29,29 @@ fn independent_fence(source: &str) -> Option<usize> {
     {
         return None;
     }
+    Some(body)
+}
+
+/// Even inside code, FTUI counts delimiters across the entire source when
+/// synthesizing streaming closers. Require a blank line after the closing line.
+fn independent_fence(source: &str) -> Option<usize> {
+    let body = plain_fence_body(source)?;
     let (code, closing) = body.split_at(body.find('`')?);
     if !code.ends_with('\n') || code.contains(['\r', '[', '$', '*']) {
         return None;
     }
     let rest = closing.strip_prefix("```\n\n")?;
     Some(source.len() - rest.len())
+}
+
+fn plain_code(text: &str) -> bool {
+    !text.contains(['`', '\r', '[', '$', '*'])
+}
+
+struct OpenFence {
+    // Beginning of the unfinished source line and its first visual row.
+    bytes: usize,
+    rows: usize,
 }
 
 #[derive(Default)]
@@ -48,6 +62,7 @@ pub(super) struct ReplyLayout {
     stable_bytes: usize,
     stable_rows: usize,
     after_fence: bool,
+    open: Option<OpenFence>,
     rows: Vec<Line<'static>>,
 }
 
@@ -70,6 +85,20 @@ impl ReplyLayout {
             };
         }
         if self.rendered_bytes != source.len() {
+            // A closer or ambiguous delimiter invalidates only the tentative
+            // checkpoint. Reparse from the last independent Markdown block.
+            if let Some(open) = self.open.take()
+                && plain_code(&source[self.rendered_bytes..])
+            {
+                self.rows.truncate(open.rows);
+                let tail = &source[open.bytes..];
+                // Plain code has no cross-line highlighting. An unlabelled
+                // opener gives the same code rows without a second header.
+                let rendered = md.render_streaming(&format!("```\n{tail}"));
+                self.append_open(source.len(), tail, rendered.lines(), theme);
+                self.rendered_bytes = source.len();
+                return &self.rows;
+            }
             self.rows.truncate(self.stable_rows);
             let mut end = self.stable_bytes;
             let mut after_fence = self.after_fence;
@@ -103,11 +132,48 @@ impl ReplyLayout {
                 self.after_fence = after_fence;
             }
             if end < source.len() {
-                self.append(&source[end..], md, theme);
+                let tail = &source[end..];
+                if let Some(body) = plain_fence_body(tail)
+                    && plain_code(body)
+                    && let Some((complete, partial)) = tail.rsplit_once('\n')
+                    && body.contains('\n')
+                {
+                    // render_streaming adds the newline before its synthetic
+                    // closer. Omit that newline here to avoid an extra row.
+                    self.append(complete, md, theme);
+                    let rendered = md.render_streaming(&format!("```\n{partial}"));
+                    self.append_open(source.len(), partial, rendered.lines(), theme);
+                } else {
+                    self.append(tail, md, theme);
+                }
             }
             self.rendered_bytes = source.len();
         }
         &self.rows
+    }
+
+    fn append_open(
+        &mut self,
+        source_len: usize,
+        tail: &str,
+        lines: &[Line<'static>],
+        theme: &MarkdownTheme,
+    ) {
+        // All code rows, including blank ones, are compact-spacing boundaries.
+        // Split before wrapping: the last source line can occupy many rows.
+        let Some((last, complete)) = lines.split_last() else {
+            return;
+        };
+        let width = usize::from(self.width);
+        for line in complete {
+            self.rows.extend(super::wrap_body_line(line, width, theme));
+        }
+        let partial = tail.rsplit_once('\n').map_or(tail, |(_, rest)| rest);
+        self.open = Some(OpenFence {
+            bytes: source_len - partial.len(),
+            rows: self.rows.len(),
+        });
+        self.rows.extend(super::wrap_body_line(last, width, theme));
     }
 
     fn append(&mut self, fragment: &str, md: &MarkdownRenderer, theme: &MarkdownTheme) {
@@ -235,6 +301,41 @@ mod tests {
     }
 
     #[test]
+    fn open_fence_rows_match_fresh_through_resize_and_invalidation() {
+        let theme = MarkdownTheme::default();
+        let md = MarkdownRenderer::new(theme.clone());
+        for prefix in ["```rust\n", "Intro.\n\n```\n", "```\nx\n```\n\n```python\n"] {
+            for suffix in ["```\n\nText.", "[x]", "*bold", "$", "\r\n", "`x`"] {
+                let mut layout = ReplyLayout::default();
+                let mut source = format!("{prefix}\nfirst\n\n  long line 日本語");
+                for (width, compact, delta) in [
+                    (12, true, ""),
+                    (12, true, "👋\n\nsecond\n  third line"),
+                    (4, false, ""),
+                    (4, false, "\n\n"),
+                ] {
+                    source.push_str(delta);
+                    assert_eq!(
+                        layout.render(&source, width, compact, &md, &theme),
+                        fresh(&source, width, compact, &md, &theme),
+                        "{source:?}"
+                    );
+                    assert!(layout.open.is_some());
+                }
+                for ch in suffix.chars() {
+                    source.push(ch);
+                    assert_eq!(
+                        layout.render(&source, 4, false, &md, &theme),
+                        fresh(&source, 4, false, &md, &theme),
+                        "{source:?}"
+                    );
+                    assert!(layout.open.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn long_reference_expansion_uses_original_document_budget() {
         let theme = MarkdownTheme::default();
         let md = MarkdownRenderer::new(theme.clone());
@@ -255,13 +356,18 @@ mod tests {
     fn long_session_perf_streaming_layout() {
         let theme = MarkdownTheme::default();
         let md = MarkdownRenderer::new(theme.clone());
-        for (kind, part) in [
-            ("prose", "The next iteration consumes another token.\n\n"),
-            ("inline", "The **next** iteration calls `parse()`.\n\n"),
-            ("fallback", "```rust\nfn example() {}\n```\n\n"),
+        for (kind, prefix, part) in [
+            (
+                "prose",
+                "",
+                "The next iteration consumes another token.\n\n",
+            ),
+            ("inline", "", "The **next** iteration calls `parse()`.\n\n"),
+            ("fallback", "", "```rust\nfn example() {}\n```\n\n"),
+            ("open", "```rust\n", "    let next = parse(input)?;\n"),
         ] {
             for size in [8192_usize, 32768] {
-                let source = part.repeat(size.div_ceil(part.len()));
+                let source = format!("{prefix}{}", part.repeat(size.div_ceil(part.len())));
                 let run = |incremental: bool, verify: bool| {
                     let mut layout = ReplyLayout::default();
                     let start = Instant::now();

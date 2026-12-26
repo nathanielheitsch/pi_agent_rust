@@ -451,3 +451,53 @@ the unchanged full rerun. Local evidence:
 `~/orca/archives/pi_agent_rust/bolt-followup-t8HfrFxy/` (`paired2.log`,
 `base{2,3}.log`, `final{2,3}.log`, `gate{1,2}.log`, `retry.log`,
 `delta3.log`, `worker-receipts.json`).
+
+## Open code blocks, live fold checks and cold tool calls — bd-i41ae
+
+One growing Rust code block now costs about 26 µs per 256-byte update at
+both tested sizes. This measures layout, not terminal output or inference.
+On 4,000 messages, repeated folded RPC stats fell below 1 ms on the text
+fixture. These are Rust **unoptimized test-profile** results on one arm64 Mac.
+
+| Work | Baseline | Candidate |
+|---|---:|---:|
+| Open Rust block, 8 KiB, per update | 225.6 µs | 26.45 µs |
+| Open Rust block, 32 KiB, per update | 863.8 µs | 26.25 µs |
+| Repeated closed Rust blocks, 32 KiB, per update | 71.0 µs | 70.1 µs |
+| RPC stats, ordinary / folded | 0.077 / 14.44 ms | 0.076 / 0.87 ms |
+| Responses mixed, cold / repeat / append | 37.49 / 1.67 / 1.70 ms | 35.82 / 1.67 / 1.68 ms |
+| Codex mixed, cold / repeat / append | 37.36 / 1.69 / 1.71 ms | 35.59 / 1.67 / 1.69 ms |
+
+- Inside an eligible open fence, only the last source line and appended text
+  need rendering. The language header and complete rows are provisional: a
+  backtick, carriage return, `[`, `$` or `*` forces a reparse. Closing a
+  block can still cost a full render. The fixture repeats short lines; a
+  growing single line, special renderers and ambiguous Markdown do not get
+  this guarantee.
+- Fold checks compare ordinary user text and text-only assistant turns
+  directly, including timestamps, signatures and usage. Uncertain or unequal
+  pairs still go through the previous JSON comparison. No new transcript
+  cache was added. Tool-heavy archives may see less benefit.
+- Cold construction reuses tool argument JSON captured from the very same
+  message and block. The fresh control also ran faster in the candidate
+  series, so the full cold difference cannot be attributed to this change.
+  Median paired **cache overhead** (cold minus fresh) fell from 3.99 to
+  3.17 ms for Responses and 3.99 to 3.03 ms for Codex. Cold construction
+  still cost about 9–10% more than fresh. No warm speedup is claimed.
+
+Baseline: `8daa7fcaa` plus only the new `open` fixture in
+`long_session_perf_streaming_layout`. Candidate: this patch. Run the three
+probes above with the pinned nightly `908501772`, default features and shared
+`target/`. After one preliminary run each, the archived test executables ran
+serially in candidate, baseline, baseline, candidate order before the gate.
+Each run alternated the reference and optimized algorithms for eight pairs.
+Table entries are medians over 16 optimized samples per version. All four
+runs passed styled-row, statistics payload and request-byte equality checks.
+
+Local evidence: `~/orca/archives/pi_agent_rust/bolt-round3-Cxh5YlDQ/`
+(`probe.diff`, `*.fingerprint`, `base{2,3}.log`, `candidate{2,3}.log`,
+`focus1.log`, `gate1.log`, `delta2.log`, `released.json`).
+`scripts/verify_local.sh` passed all seven lanes (`pi-verify-local.ndk41qcf`;
+45,457 reported passes, zero failures, 39 ignored). The staged UBS delta
+passed after individual review. Whole-file inventory remains tracked in
+`bd-5xbvz`.

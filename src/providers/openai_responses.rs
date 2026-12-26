@@ -188,12 +188,16 @@ impl OpenAIResponsesProvider {
         context: &Context<'_>,
         options: &StreamOptions,
     ) -> OpenAIResponsesRequest {
-        let input = self.convert_input(&context.messages);
+        let input = self.convert_input(&context.messages, &[]);
         OpenAIResponsesRequest(self.request_with_input(context, options, input))
     }
 
-    fn convert_input(&self, messages: &[Message]) -> Vec<OpenAIResponsesInputItem> {
-        build_openai_responses_input(messages, &self.model, &self.provider, &self.api)
+    fn convert_input(
+        &self,
+        messages: &[Message],
+        captured: &[InputWitness],
+    ) -> Vec<OpenAIResponsesInputItem> {
+        build_openai_responses_input(messages, &self.model, &self.provider, &self.api, captured)
     }
 
     // Only the input array is stable. Recompute instructions, tool schemas,
@@ -1966,7 +1970,7 @@ enum BlockWitness {
     ToolCall {
         id: Box<str>,
         name: Box<str>,
-        arguments: Box<[u8]>,
+        arguments: Box<str>,
         thought_signature: Option<Box<str>>,
     },
     // Defensive fallback if eligibility expands to other block types.
@@ -1987,7 +1991,7 @@ impl BlockWitness {
             ContentBlock::ToolCall(call) => Self::ToolCall {
                 id: call.id.as_str().into(),
                 name: call.name.as_str().into(),
-                arguments: serde_json::to_vec(&call.arguments)?.into_boxed_slice(),
+                arguments: serde_json::to_string(&call.arguments)?.into_boxed_str(),
                 thought_signature: call.thought_signature.as_deref().map(Into::into),
             },
             _ => Self::Other(serde_json::to_vec(block)?.into_boxed_slice()),
@@ -2017,7 +2021,7 @@ impl BlockWitness {
                     && name.as_ref() == current.name.as_str()
                     && thought_signature.as_deref() == current.thought_signature.as_deref()
                     && serde_json::to_vec(&current.arguments)
-                        .is_ok_and(|encoded| encoded.as_slice() == arguments.as_ref())
+                        .is_ok_and(|encoded| encoded.as_slice() == arguments.as_bytes())
             }
             (Self::Other(bytes), _) => {
                 serde_json::to_vec(block).is_ok_and(|encoded| encoded.as_slice() == bytes.as_ref())
@@ -2287,13 +2291,19 @@ impl EncodedInput {
         if tail.is_empty() {
             return Some(());
         }
+        let start = self.keys.len();
+        self.keys.reserve(tail.len());
         for message in tail {
             let key = InputWitness::capture(message, provider).ok()?;
             self.heap_bytes += key.heap_bytes();
             self.keys.push(key);
             self.fits().then_some(())?;
         }
-        for item in provider.convert_input(tail) {
+        // Only pass witnesses just captured from this exact tail. They already
+        // contain the compact JSON required by the function_call wire format.
+        let items = provider.convert_input(tail, &self.keys[start..]);
+        self.items.reserve(items.len());
+        for item in items {
             let raw = to_raw_value(&item).ok()?;
             self.heap_bytes += raw.get().len();
             self.items.push(raw);
@@ -2564,6 +2574,7 @@ fn build_openai_responses_input(
     model: &str,
     provider: &str,
     api: &str,
+    captured: &[InputWitness],
 ) -> Vec<OpenAIResponsesInputItem> {
     let mut input = Vec::with_capacity(messages.len());
 
@@ -2571,7 +2582,7 @@ fn build_openai_responses_input(
     // Some providers (e.g. OpenAI Codex) require `instructions` and reject system
     // messages in the input array.
 
-    for message in messages {
+    for (message_index, message) in messages.iter().enumerate() {
         match message {
             Message::User(user) => input.push(convert_user_message_to_responses(&user.content)),
             Message::Custom(custom) => input.push(OpenAIResponsesInputItem::User {
@@ -2602,7 +2613,7 @@ fn build_openai_responses_input(
                         }
                     };
 
-                for block in &assistant.content {
+                for (block_index, block) in assistant.content.iter().enumerate() {
                     match block {
                         ContentBlock::Text(t) => {
                             let replay_id = if same_origin {
@@ -2671,7 +2682,15 @@ fn build_openai_responses_input(
                                 },
                                 call_id: call_id.to_string(),
                                 name: tc.name.clone(),
-                                arguments: tc.arguments.to_string(),
+                                arguments: if let Some(InputWitness::Assistant(_, _, blocks)) =
+                                    captured.get(message_index)
+                                    && let Some(BlockWitness::ToolCall { arguments, .. }) =
+                                        blocks.get(block_index)
+                                {
+                                    arguments.to_string()
+                                } else {
+                                    tc.arguments.to_string()
+                                },
                             });
                         }
                         _ => {}
@@ -3499,6 +3518,41 @@ mod tests {
                         fresh.len()
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn responses_reuse_arguments_follow_source_blocks_across_appends() {
+        let call = |id: &str, value: Value| {
+            ContentBlock::ToolCall(ToolCall {
+                id: id.into(),
+                name: "echo".into(),
+                arguments: json!({"nested": [value, "},\"[\n"]}),
+                thought_signature: None,
+            })
+        };
+        for codex in [false, true] {
+            let provider = OpenAIResponsesProvider::new("gpt-test").with_codex_mode(codex);
+            let options = StreamOptions::default();
+            let mut context = Context::owned(None, vec![input_user("run")], vec![]);
+            check_reuse(&provider, &context, &options, 0);
+            for i in 0..3 {
+                let prefix = context.messages.len();
+                context.messages.to_mut().extend([
+                    settled_input(vec![
+                        call("one", json!(-0.0)),
+                        ContentBlock::Thinking(ThinkingContent {
+                            thinking: "omitted".into(),
+                            thinking_signature: None,
+                        }),
+                        call("two", json!(i)),
+                    ]),
+                    tool_result_message("one", "first"),
+                    tool_result_message("two", "second"),
+                ]);
+                check_reuse(&provider, &context, &options, prefix);
+                check_reuse(&provider, &context, &options, prefix + 3);
             }
         }
     }
