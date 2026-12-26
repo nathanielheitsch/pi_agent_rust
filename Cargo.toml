@@ -305,7 +305,7 @@ grep-searcher = "0.1"
 # Typed subagent results (bd-cv653.5.1): validate child yields against
 # per-task output schemas.
 jsonschema = { version = "0.58.4", default-features = false }
-rustix = { version = "1.1.4", features = ["fs", "process"] }
+rustix = { version = "1.1.4", features = ["fs", "process", "event"] }
 crossbeam-queue = "0.3"
 # default-features off: pi's session storage needs only the core engine.
 # Effective since fsqlite 0.3.5 (frankensqlite#356): `native` no longer
