@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::session::{PersistenceTimer, Session, SessionEntry, SessionHeader};
-use crate::session_sqlite::{SqliteConnection, run_on_sqlite_thread};
+use crate::session_sqlite::{SqliteConnection, run_on_sqlite_thread, sqlite_thread_builder};
 use crate::session_workdir::{WORKDIR_BINDING_PREFIX, binding_path_from_entries};
 use fsqlite::SqliteValue as Value;
 use serde::Deserialize;
@@ -133,20 +133,51 @@ impl SessionIndex {
         name: Option<String>,
         generation: u64,
     ) -> Result<()> {
-        let (last_modified_ms, size_bytes) = session_file_stats(path)?;
-        let meta = SessionMeta {
-            path: path.display().to_string(),
-            id: header.id.clone(),
-            cwd: binding_path_from_entries(header, entries)?
-                .display()
-                .to_string(),
-            timestamp: header.timestamp.clone(),
-            message_count,
-            last_modified_ms,
-            size_bytes,
-            name,
-        };
+        let meta = snapshot_meta(path, header, entries, message_count, name)?;
         self.upsert_meta(meta, Some(generation))
+    }
+
+    /// Called under the session lock, after rename or append. Start the normal
+    /// per-save connection while the writer finishes its durability barrier.
+    /// Only the writer can supply the row, and only after the barrier succeeds.
+    pub(crate) fn sync_and_index_jsonl(
+        &self,
+        path: &Path,
+        header: &SessionHeader,
+        entries: &[SessionEntry],
+        stats: (u64, Option<String>),
+        generation: u64,
+        sync: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let _upsert = PersistenceTimer::start("session_index_upsert");
+        std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let worker = sqlite_thread_builder().spawn_scoped(scope, move || {
+                self.upsert_on_sqlite_thread(Some(generation), || {
+                    receive
+                        .recv()
+                        .map_err(|_| Error::session("JSONL sync did not complete"))?
+                })
+            });
+
+            // Never wait for the index lock before syncing the authoritative
+            // file. On failure or unwind the sender drops before scope exit,
+            // cancelling the row and joining the worker without a repair write.
+            sync()?;
+            let result = match worker {
+                Ok(handle) => {
+                    let _ = send.send(snapshot_meta(path, header, entries, stats.0, stats.1));
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                }
+                Err(err) => Err(Error::session(format!(
+                    "Failed to spawn SQLite thread: {err}"
+                ))),
+            };
+            self.finish_snapshot_update(path, result);
+            Ok(())
+        })
     }
 
     pub(crate) fn upsert_session_meta(&self, meta: SessionMeta) -> Result<()> {
@@ -155,7 +186,24 @@ impl SessionIndex {
 
     fn upsert_meta(&self, meta: SessionMeta, generation: Option<u64>) -> Result<()> {
         let _upsert = PersistenceTimer::start("session_index_upsert");
+        run_on_sqlite_thread(|| self.upsert_on_sqlite_thread(generation, || Ok(meta)))
+    }
+
+    fn upsert_on_sqlite_thread(
+        &self,
+        generation: Option<u64>,
+        load_meta: impl FnOnce() -> Result<SessionMeta>,
+    ) -> Result<()> {
         self.with_locked_connection(IndexWriteback::SyncSnapshotCommit, |conn| {
+            let meta = load_meta()?;
+            // Finish any schema migration before the snapshot transaction.
+            // FULL syncs its commit to the WAL, including prior schema frames.
+            // NORMAL would defer the sync until a subsequent checkpoint.
+            let schema = PersistenceTimer::start("session_index_schema");
+            init_schema(conn)?;
+            drop(schema);
+            conn.execute_raw("PRAGMA synchronous = FULL")
+                .map_err(|e| Error::session(format!("PRAGMA synchronous: {e}")))?;
             let begin = PersistenceTimer::start("session_index_begin");
             conn.execute_raw("BEGIN IMMEDIATE")
                 .map_err(|e| Error::session(format!("BEGIN failed: {e}")))?;
@@ -188,6 +236,20 @@ impl SessionIndex {
                 }
             }
         })
+    }
+
+    fn finish_snapshot_update(&self, path: &Path, result: Result<()>) {
+        if let Err(err) = result {
+            // An invalid new binding must not leave the older workspace selectable.
+            // Persistence succeeded; index repair remains best-effort.
+            let _ = self.delete_session_path(path);
+            tracing::warn!(
+                sessions_root = %self.sessions_root().display(),
+                path = %path.display(),
+                error = %err,
+                "Failed to update session index snapshot"
+            );
+        }
     }
 
     // A first lookup should not create a database just to return no rows.
@@ -611,13 +673,15 @@ impl SessionIndex {
         &self,
         f: impl FnOnce(&SqliteConnection) -> Result<T> + Send,
     ) -> Result<T> {
-        self.with_locked_connection(IndexWriteback::CheckpointOnClose, f)
+        run_on_sqlite_thread(|| self.with_locked_connection(IndexWriteback::CheckpointOnClose, f))
     }
 
-    fn with_locked_connection<T: Send>(
+    // Run entirely on the dedicated SQLite thread. In particular, acquiring
+    // the index lock must not stall a concurrent JSONL durability barrier.
+    fn with_locked_connection<T>(
         &self,
         writeback: IndexWriteback,
-        f: impl FnOnce(&SqliteConnection) -> Result<T> + Send,
+        f: impl FnOnce(&SqliteConnection) -> Result<T>,
     ) -> Result<T> {
         if let Some(parent) = self.db_path.parent() {
             fs::create_dir_all(parent)?;
@@ -630,49 +694,36 @@ impl SessionIndex {
             .map_err(|e| Error::session(format!("session index lock: {e}")))?;
         drop(wait);
 
-        run_on_sqlite_thread(|| {
-            // Opens with strict multi-process refusal and a 5s busy timeout.
-            let open = PersistenceTimer::start("session_index_open");
-            let connect = PersistenceTimer::start("session_index_connect");
-            let conn = SqliteConnection::open_read_write(&self.db_path)
-                .map_err(|e| Error::session(format!("SQLite open: {e}")))?;
-            drop(connect);
+        // Opens with strict multi-process refusal and a 5s busy timeout.
+        let open = PersistenceTimer::start("session_index_open");
+        let connect = PersistenceTimer::start("session_index_connect");
+        let conn = SqliteConnection::open_read_write(&self.db_path)
+            .map_err(|e| Error::session(format!("SQLite open: {e}")))?;
+        drop(connect);
 
-            // A fresh database can already enter WAL mode inside the driver open.
-            let journal = PersistenceTimer::start("session_index_journal_mode");
-            conn.execute_raw("PRAGMA journal_mode = WAL")
-                .map_err(|e| Error::session(format!("PRAGMA journal_mode: {e}")))?;
-            drop(journal);
-            conn.execute_raw("PRAGMA synchronous = NORMAL")
-                .map_err(|e| Error::session(format!("PRAGMA synchronous: {e}")))?;
-            conn.execute_raw("PRAGMA wal_autocheckpoint = 1000")
-                .map_err(|e| Error::session(format!("PRAGMA wal_autocheckpoint: {e}")))?;
-            conn.execute_raw("PRAGMA foreign_keys = ON")
-                .map_err(|e| Error::session(format!("PRAGMA foreign_keys: {e}")))?;
-            drop(open);
+        // A fresh database can already enter WAL mode inside the driver open.
+        let journal = PersistenceTimer::start("session_index_journal_mode");
+        conn.execute_raw("PRAGMA journal_mode = WAL")
+            .map_err(|e| Error::session(format!("PRAGMA journal_mode: {e}")))?;
+        drop(journal);
+        conn.execute_raw("PRAGMA synchronous = NORMAL")
+            .map_err(|e| Error::session(format!("PRAGMA synchronous: {e}")))?;
+        conn.execute_raw("PRAGMA wal_autocheckpoint = 1000")
+            .map_err(|e| Error::session(format!("PRAGMA wal_autocheckpoint: {e}")))?;
+        conn.execute_raw("PRAGMA foreign_keys = ON")
+            .map_err(|e| Error::session(format!("PRAGMA foreign_keys: {e}")))?;
+        drop(open);
 
-            let apply = PersistenceTimer::start("session_index_apply");
-            if matches!(writeback, IndexWriteback::SyncSnapshotCommit) {
-                // Finish any schema migration before the snapshot transaction.
-                // FULL syncs its commit to the WAL, including prior schema frames.
-                // NORMAL would defer the sync and is not sufficient without the
-                // close checkpoint. Keep the automatic checkpoint threshold too.
-                let schema = PersistenceTimer::start("session_index_schema");
-                init_schema(&conn)?;
-                drop(schema);
-                conn.execute_raw("PRAGMA synchronous = FULL")
-                    .map_err(|e| Error::session(format!("PRAGMA synchronous: {e}")))?;
-            }
-            let result = f(&conn)?;
-            drop(apply);
-            let _close = PersistenceTimer::start("session_index_close");
-            match writeback {
-                IndexWriteback::CheckpointOnClose => conn.close(),
-                IndexWriteback::SyncSnapshotCommit => conn.close_without_checkpoint(),
-            }
-            .map_err(|e| Error::session(format!("SQLite close: {e}")))?;
-            Ok(result)
-        })
+        let apply = PersistenceTimer::start("session_index_apply");
+        let result = f(&conn)?;
+        drop(apply);
+        let _close = PersistenceTimer::start("session_index_close");
+        match writeback {
+            IndexWriteback::CheckpointOnClose => conn.close(),
+            IndexWriteback::SyncSnapshotCommit => conn.close_without_checkpoint(),
+        }
+        .map_err(|e| Error::session(format!("SQLite close: {e}")))?;
+        Ok(result)
     }
 
     fn apply_refresh_changes(
@@ -736,6 +787,28 @@ fn apply_refresh_changes_on_conn(
     }
 }
 
+fn snapshot_meta(
+    path: &Path,
+    header: &SessionHeader,
+    entries: &[SessionEntry],
+    message_count: u64,
+    name: Option<String>,
+) -> Result<SessionMeta> {
+    let (last_modified_ms, size_bytes) = session_file_stats(path)?;
+    Ok(SessionMeta {
+        path: path.display().to_string(),
+        id: header.id.clone(),
+        cwd: binding_path_from_entries(header, entries)?
+            .display()
+            .to_string(),
+        timestamp: header.timestamp.clone(),
+        message_count,
+        last_modified_ms,
+        size_bytes,
+        name,
+    })
+}
+
 /// Queue (currently immediate) index update for a persisted session snapshot.
 ///
 /// Callers use this helper from save paths where index freshness is
@@ -749,46 +822,21 @@ pub(crate) fn enqueue_session_index_snapshot_update(
     name: Option<String>,
     generation: Option<u64>,
 ) {
-    let sessions_root = sessions_root.to_path_buf();
-    let path = path.to_path_buf();
-    let header = header.clone();
-
-    let index = SessionIndex::for_sessions_root(&sessions_root);
+    let index = SessionIndex::for_sessions_root(sessions_root);
     let result = if let Some(generation) = generation {
         index.index_session_snapshot_at_generation(
-            &path,
-            &header,
+            path,
+            header,
             entries,
             message_count,
             name,
             generation,
         )
     } else {
-        let meta = binding_path_from_entries(&header, entries).and_then(|cwd| {
-            session_file_stats(&path).map(|(last_modified_ms, size_bytes)| SessionMeta {
-                path: path.display().to_string(),
-                id: header.id.clone(),
-                cwd: cwd.display().to_string(),
-                timestamp: header.timestamp.clone(),
-                message_count,
-                last_modified_ms,
-                size_bytes,
-                name,
-            })
-        });
-        meta.and_then(|meta| index.upsert_meta(meta, None))
+        snapshot_meta(path, header, entries, message_count, name)
+            .and_then(|meta| index.upsert_meta(meta, None))
     };
-    if let Err(err) = result {
-        // An invalid new binding must not leave the older workspace selectable.
-        // Persistence succeeded; index repair remains best-effort.
-        let _ = index.delete_session_path(&path);
-        tracing::warn!(
-            sessions_root = %sessions_root.display(),
-            path = %path.display(),
-            error = %err,
-            "Failed to update session index snapshot"
-        );
-    }
+    index.finish_snapshot_update(path, result);
 }
 
 pub(crate) fn begin_session_index_namespace_change(sessions_root: &Path) -> Result<u64> {
@@ -2413,6 +2461,28 @@ mod tests {
         })?;
         assert!(fs::read(&index.db_path)? != checkpoint);
         check_reopen()
+    }
+
+    #[test]
+    fn failed_jsonl_sync_does_not_publish_or_evict_an_index_row() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let index = SessionIndex::for_sessions_root(root);
+        let path = root.join("session.jsonl");
+        let header = make_header("saved", "demo");
+        write_session_jsonl(&path, &header, &[]);
+        index.reindex_all()?;
+        let generation = begin_session_index_namespace_change(root)?;
+        let result = index.sync_and_index_jsonl(&path, &header, &[], (1, None), generation, || {
+            Err(Error::session("injected sync failure"))
+        });
+        assert!(
+            matches!(result, Err(Error::Session(message)) if message == "injected sync failure")
+        );
+        let rows = index.list_sessions(None)?;
+        assert!(matches!(rows.as_slice(), [row] if row.id == "saved" && row.message_count == 0));
+        assert!(index.should_reindex(Duration::from_secs(3600)));
+        Ok(())
     }
 
     #[test]

@@ -1353,3 +1353,73 @@ fn list_sessions_fallback_to_filesystem() {
 
     harness.log().info("verify", "Fallback behavior verified");
 }
+
+/// A new process must see each save without a parent-side checkpoint or a scan.
+#[test]
+fn cross_process_reader_sees_fresh_save() -> Result<(), Box<dyn std::error::Error>> {
+    const READER_OK: &str = "pi-session-index-cross-process-reader-ok";
+    if let Some(root) = std::env::var_os("PI_SESSION_INDEX_CROSS_PROCESS_READER_ROOT") {
+        let expected_id = std::env::var("PI_SESSION_INDEX_CROSS_PROCESS_READER_ID")?;
+        let expected_count: u64 =
+            std::env::var("PI_SESSION_INDEX_CROSS_PROCESS_READER_COUNT")?.parse()?;
+        let index = SessionIndex::for_sessions_root(std::path::Path::new(&root));
+        let listed = index.list_sessions(None)?;
+        let [row] = listed.as_slice() else {
+            return Err(format!("expected one session, got {}", listed.len()).into());
+        };
+        if row.id != expected_id || row.message_count != expected_count {
+            return Err(format!("stale cross-process index row: {row:?}").into());
+        }
+        println!("{READER_OK}");
+        return Ok(());
+    }
+
+    let dir = tempfile::tempdir()?;
+    let mut session = Session::create_with_dir(Some(dir.path().to_path_buf()));
+    let runtime = RuntimeBuilder::current_thread().build()?;
+    for (count, message) in [
+        ("1", make_user_message("fresh")),
+        ("2", make_assistant_message("reply")),
+    ] {
+        session.append_message(message);
+        runtime.block_on(session.save())?;
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "cross_process_reader_sees_fresh_save",
+                "--nocapture",
+            ])
+            .env("PI_SESSION_INDEX_CROSS_PROCESS_READER_ROOT", dir.path())
+            .env(
+                "PI_SESSION_INDEX_CROSS_PROCESS_READER_ID",
+                &session.header.id,
+            )
+            .env("PI_SESSION_INDEX_CROSS_PROCESS_READER_COUNT", count)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = result?;
+                    return Err("cross-process reader timed out".into());
+                }
+            }
+        }
+        // A misspelled --exact filter also exits successfully with zero tests.
+        let output = child.wait_with_output()?;
+        let stdout = String::from_utf8(output.stdout)?;
+        if !output.status.success() || !stdout.contains(READER_OK) {
+            eprintln!("reader failed after save {count}: {stdout}");
+            return Err("failed to verify cross-process session visibility".into());
+        }
+    }
+    Ok(())
+}

@@ -1516,7 +1516,8 @@ fn persist_jsonl_snapshot_locked(
     sessions_root: &Path,
     header: &SessionHeader,
     entries: &[SessionEntry],
-) -> Result<u64> {
+    stats: (u64, Option<String>),
+) -> Result<()> {
     validate_jsonl_full_rewrite_lines(header, entries)?;
     let original_perms = std::fs::metadata(path).ok().map(|meta| meta.permissions());
     // Attachment encoding can publish blobs. Keep the generation first for
@@ -1567,15 +1568,23 @@ fn persist_jsonl_snapshot_locked(
     // sidecar dirty immediately before the atomic source replacement.
     attachments.validate()?;
     mark_v2_sidecar_dirty_before_jsonl_mutation(path)?;
-    let _rename = PersistenceTimer::start("jsonl_rewrite_rename_parent_sync");
+    let rename = PersistenceTimer::start("jsonl_rewrite_rename_parent_sync");
     temp_file
         .persist(path)
         .map_err(|e| crate::Error::Io(Box::new(e.error)))?;
     persistence_test_failpoint("jsonl_after_rename_before_parent_sync", None)?;
-    let parent_sync_witness =
-        sync_jsonl_parent_dir_with_witness(path).map_err(|e| crate::Error::Io(Box::new(e)))?;
-    persistence_test_failpoint("jsonl_after_parent_sync", Some(parent_sync_witness))?;
-    Ok(generation)
+    SessionIndex::for_sessions_root(sessions_root).sync_and_index_jsonl(
+        path,
+        header,
+        entries,
+        stats,
+        generation,
+        move || {
+            let witness = sync_jsonl_parent_dir_with_witness(path)?;
+            drop(rename);
+            persistence_test_failpoint("jsonl_after_parent_sync", Some(witness))
+        },
+    )
 }
 
 fn save_jsonl_full_rewrite_blocking(
@@ -1598,19 +1607,14 @@ fn save_jsonl_full_rewrite_blocking(
     let (header_to_write, entries_to_write) =
         prepare_jsonl_full_rewrite(path, header, entries, header_dirty)?;
     drop(prepare);
-    let index_generation =
-        persist_jsonl_snapshot_locked(path, sessions_root, &header_to_write, &entries_to_write)?;
     // Use the merged disk order, not the caller's possibly stale session caches.
-    let (message_count, session_name) = crate::session_index::session_stats(&entries_to_write);
-    enqueue_session_index_snapshot_update(
-        sessions_root,
+    persist_jsonl_snapshot_locked(
         path,
+        sessions_root,
         &header_to_write,
         &entries_to_write,
-        message_count,
-        session_name,
-        Some(index_generation),
-    );
+        crate::session_index::session_stats(&entries_to_write),
+    )?;
     Ok((header_to_write, entries_to_write))
 }
 
@@ -1865,16 +1869,13 @@ fn append_jsonl_entries_blocking(
             .collect::<Result<Vec<_>>>()?;
         entries.extend(entries_appended);
         let entries = stable_parent_topological_order(entries)?;
-        let generation = persist_jsonl_snapshot_locked(path, sessions_root, &header, &entries)?;
-        enqueue_session_index_snapshot_update(
-            sessions_root,
+        persist_jsonl_snapshot_locked(
             path,
+            sessions_root,
             &header,
             &entries,
-            message_count,
-            session_name,
-            Some(generation),
-        );
+            (message_count, session_name),
+        )?;
         return Ok(JsonlAppendOutcome {
             header,
             entries: entries
@@ -1910,12 +1911,18 @@ fn append_jsonl_entries_blocking(
                 entries.push(JsonlPersistedEntry::Hydrated(Box::new(entry)));
             }
         }
-        let index_generation = if serialized_entries.is_empty() {
-            None
+        if serialized_entries.is_empty() {
+            enqueue_session_index_snapshot_update(
+                sessions_root,
+                path,
+                &header,
+                &binding_entries,
+                message_count,
+                session_name,
+                None,
+            );
         } else {
-            Some(begin_session_index_namespace_change(sessions_root)?)
-        };
-        if !serialized_entries.is_empty() {
+            let generation = begin_session_index_namespace_change(sessions_root)?;
             attachments.validate()?;
             mark_v2_sidecar_dirty_before_jsonl_mutation(path)?;
             let write = PersistenceTimer::start("jsonl_append_write");
@@ -1923,22 +1930,22 @@ fn append_jsonl_entries_blocking(
             file.write_all(&serialized_entries)?;
             drop(write);
             persistence_test_failpoint("jsonl_append_after_write_before_sync", None)?;
-            let _sync = PersistenceTimer::start("jsonl_append_sync");
-            file.sync_all().map_err(|e| crate::Error::Io(Box::new(e)))?;
-            persistence_test_failpoint(
-                "jsonl_append_after_sync",
-                Some("append_sync_completed=true"),
+            SessionIndex::for_sessions_root(sessions_root).sync_and_index_jsonl(
+                path,
+                &header,
+                &binding_entries,
+                (message_count, session_name),
+                generation,
+                || {
+                    let _sync = PersistenceTimer::start("jsonl_append_sync");
+                    file.sync_all()?;
+                    persistence_test_failpoint(
+                        "jsonl_append_after_sync",
+                        Some("append_sync_completed=true"),
+                    )
+                },
             )?;
         }
-        enqueue_session_index_snapshot_update(
-            sessions_root,
-            path,
-            &header,
-            &binding_entries,
-            message_count,
-            session_name,
-            index_generation,
-        );
         entries
     };
 

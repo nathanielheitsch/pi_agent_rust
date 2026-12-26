@@ -731,3 +731,83 @@ instead of panicking, and four test assertions explicitly use `std`.
 `scripts/verify_local.sh` passed all seven lanes on the final source
 (`pi-verify-local.0rbr_gim`): 45,460 reported passes, zero failures and
 40 ignored. The optimized probes ran separately.
+
+## Overlapping JSONL sync and index open — bd-k6r8m
+
+The ordinary saved RPC replay has two distinct persistence boundaries:
+save the user turn before running it, then save the result before emitting
+`agent_end`. The first `get_state` poll follows that event immediately;
+only a busy response requires a sleep. The edit replay spent about 0.21 ms
+between `agent_end` and observed idle in both builds. We kept the RPC
+ordering, queue acknowledgement and compaction checks unchanged.
+
+The writer now starts the usual one-shot SQLite worker after the JSONL
+rename or append. It can acquire the index lock and open the connection
+while the writer syncs the parent directory or appended file. Only after
+successful sync does the writer send the metadata. The worker then runs
+schema setup and the FULL WAL transaction. The writer joins it before
+returning, still under the session lock. A failed sync may leave an opened
+database but cannot authorize the row or advance the index's scan marker.
+No open handle is shared across saves or processes.
+
+### Saved RPC replay
+
+Optimized Rust baseline `a9ca1c834` and candidate on the same arm64 Mac,
+pinned nightly, offline and locked. Of 665 recorded build inputs, only
+`src/session.rs`, `src/session_index.rs` and `src/session_sqlite.rs` differed.
+The local fixture, sandbox and audit were the same as the previous RPC
+run. One qualification and one warm-up pair preceded ten measured pairs,
+alternating order. All 48 clients across 24 private roots passed the edit,
+saved bytes, restarted history and exit checks with no audit warnings.
+This is not a live provider or TypeScript comparison.
+
+Before and after are arm medians in milliseconds. Δ is the median of
+within-pair differences (after minus before), not the difference between
+the two medians. Lower counts pairs where the candidate was faster.
+
+| Interval | Before | After | Δ | Lower |
+| --- | ---: | ---: | ---: | ---: |
+| Edit prompt to first read | 51.21 | 49.11 | −1.20 | 7/10 |
+| Edit first text to `agent_end` | 15.36 | 13.95 | −1.16 | 10/10 |
+| Edit prompt to idle | 90.89 | 87.58 | −3.37 | 9/10 |
+| Restart to restored history | 35.89 | 36.35 | +0.55 | 4/10 |
+| Resumed first text to `agent_end` | 14.88 | 14.39 | −0.38 | 9/10 |
+| Resumed prompt to idle | 37.52 | 36.83 | −1.83 | 9/10 |
+| CPU through both exits | 227.59 | 226.75 | +1.97 | 4/10 |
+
+The median edit-to-idle change was −3.44 ms with the baseline first and
+−3.29 ms with the candidate first. First text to `agent_end` includes all
+remaining work, not just persistence. There is no clear CPU or startup win.
+
+### Isolated index workload
+
+`session_workload_bench --mode index --append 8`, 20 separate alternating
+pairs. Both list queries verified session IDs and message counts in every
+run. Append is the median of eight saves per process.
+
+| Interval (ms) | Before | After | Δ | Lower |
+| --- | ---: | ---: | ---: | ---: |
+| First session, new index | 51.18 | 51.37 | +0.46 | 8/20 |
+| Second session, populated index | 27.53 | 24.68 | −2.92 | 13/20 |
+| Subsequent append | 25.22 | 25.58 | +0.21 | 9/20 |
+
+**The cold open is not fixed.** In four additional traced pairs, first
+connection time was 22.98 vs 28.59 ms. For subsequent appends, median
+lock acquisition took 0.66 vs 4.20 ms and the sync itself 3.95 vs 4.19 ms.
+Overlapping phase timers are not additive: `session_index_upsert` now
+includes the overlap, and `session_index_apply` can include waiting for
+the row. The observed RPC improvement is not a general save speedup.
+
+Private evidence: `~/orca/archives/pi_agent_rust/bolt-index-DGcs2UFc/`
+(`compile6.py`, `paired6.py`, `candidate/{index,trace,rpc}/summary.json`,
+`candidate/rpc/audited.json`). The first preflight stopped before running
+a workload when HEAD advanced to `203b78c71`. The driver verified that
+only Beads and an unrelated document changed, then rechecked all source
+and executable hashes before and after each run.
+
+After measurement, only the `SqliteConnection` doc comment changed in
+the benchmarked sources. `scripts/verify_local.sh` passed all seven lanes
+(`pi-verify-local.h1s1fbcu`): 45,462 reported passes, zero failures and
+40 ignored. The new tests check that a failed sync neither replaces nor
+evicts the previous index row, and that a new process sees the correct
+session ID and count immediately after both the first save and an append.

@@ -29,15 +29,19 @@ pub(crate) const SQLITE_SIDECAR_SUFFIXES: [&str; 7] = [
 /// that drives them needs an explicit, generous stack.
 const SQLITE_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
+pub(crate) fn sqlite_thread_builder() -> std::thread::Builder {
+    std::thread::Builder::new()
+        .name("pi-sqlite".to_string())
+        .stack_size(SQLITE_THREAD_STACK_BYTES)
+}
+
 /// Run `f` on a dedicated thread with a stack large enough for fsqlite's
 /// engine futures and no ambient asupersync runtime, so the `!Send`
 /// connection futures can be driven to completion by a plain block-on
 /// executor without deadlocking a current-thread consumer runtime.
 pub(crate) fn run_on_sqlite_thread<T: Send>(f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     std::thread::scope(|scope| {
-        let handle = std::thread::Builder::new()
-            .name("pi-sqlite".to_string())
-            .stack_size(SQLITE_THREAD_STACK_BYTES)
+        let handle = sqlite_thread_builder()
             .spawn_scoped(scope, f)
             .map_err(|err| Error::session(format!("Failed to spawn SQLite thread: {err}")))?;
         match handle.join() {
@@ -49,9 +53,9 @@ pub(crate) fn run_on_sqlite_thread<T: Send>(f: impl FnOnce() -> Result<T> + Send
 
 /// Synchronous facade over an async [`fsqlite::Connection`].
 ///
-/// Must be created and used entirely within a [`run_on_sqlite_thread`]
-/// closure: the wrapped connection is `!Send`, and each method re-enters a
-/// local block-on executor (cheap re-entry, no reactor required).
+/// Create and use it entirely on a thread built by [`sqlite_thread_builder`],
+/// normally via [`run_on_sqlite_thread`]. The connection is `!Send`, and each
+/// method re-enters a local block-on executor (no reactor required).
 pub(crate) struct SqliteConnection {
     conn: fsqlite::Connection,
 }
