@@ -1277,7 +1277,7 @@ fn build_meta_from_sqlite(path: &Path) -> Result<SessionMeta> {
     })
 }
 
-fn session_stats<T>(entries: &[T]) -> (u64, Option<String>)
+pub(crate) fn session_stats<T>(entries: &[T]) -> (u64, Option<String>)
 where
     T: Borrow<SessionEntry>,
 {

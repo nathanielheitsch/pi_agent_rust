@@ -18,10 +18,19 @@
 >    tests together - never to weaken a safety mechanism or add shipped machinery to keep
 >    an inherited design alive.
 
-## Current development checkpoint — 2026-12-23
+## Saved workflow checkpoint — 2026-12-25
 
 [Try the preview](#try-the-development-binary-without-changing-your-usual-pi).
-The local `target/release/pi` from `fd6bc5e15` is 43,723,360 bytes, SHA-256
+The optimized development build measured for `bd-5lf9m` reached an editable
+prompt in 61 ms and used 41.5 MiB at idle (TypeScript Pi 1.8.0: 305 ms and
+147.8 MiB). Rust showed the edit reply sooner in all ten terminal pairs,
+but direct RPC reached idle **later** in all ten pairs. These are different
+completion criteria on one Mac, with a local replay, not live inference or
+the current TypeScript launcher. [Method, save timings and limitations](long-session-performance.md#saved-workflow-and-native-tools--bd-5lf9m).
+
+## Previous development checkpoint — 2026-12-23
+
+The local `target/release/pi` from `fd6bc5e15` was 43,723,360 bytes, SHA-256
 `c371c1b463016ce4cdc8477b5fb1d9b6908ea4cfe7f61fe029c06bd3964bfbb7`.
 The full local gate passed all seven lanes (45,423 Rust tests passed, zero
 failed, 34 ignored). This is a development binary, not a distribution build.

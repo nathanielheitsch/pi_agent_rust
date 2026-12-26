@@ -27,6 +27,62 @@ fn get_text(content: &[ContentBlock]) -> String {
         .join("\n")
 }
 
+/// Local diagnostic, not a timing gate. Time only the native tool call, not
+/// fixture creation, input cloning, result checks or console output.
+#[cfg(unix)]
+#[test]
+#[ignore = "manual native tool latency probe; run alone with --nocapture"]
+fn native_tool_latency_probe() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use pi::tools::{BashTool, GrepTool, ReadTool};
+    use serde_json::json;
+    use std::time::Instant;
+
+    common::run_async(async {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let line = "0123456789abcdef".repeat(5) + "\n";
+        std::fs::write(root.join("short.txt"), line.repeat(50))?;
+        let large = line.repeat(100_000) + "unique-final-marker\n";
+        std::fs::write(root.join("long.txt"), &large)?;
+        let read = ReadTool::new(root);
+        let grep = GrepTool::new(root);
+        let bash = BashTool::new(root);
+        let cases: [(&str, &dyn Tool, _, &str); 5] = [
+            ("read", &read, json!({"path":"short.txt"}), line.trim()),
+            ("read_head", &read, json!({"path":"long.txt"}), line.trim()),
+            (
+                "grep",
+                &grep,
+                json!({"path":"long.txt", "pattern":"unique-final-marker"}),
+                "unique-final-marker",
+            ),
+            ("bash", &bash, json!({"command":"printf ok"}), "ok"),
+            (
+                "bash_tail",
+                &bash,
+                json!({"command":"cat long.txt"}),
+                "unique-final-marker",
+            ),
+        ];
+        for (name, tool, args, expected) in cases {
+            let mut samples = Vec::with_capacity(22);
+            for _ in 0..22 {
+                let input = args.clone();
+                let start = Instant::now();
+                let result = tool.execute("probe", input, None).await?;
+                samples.push(start.elapsed().as_micros());
+                if result.is_error || !get_text(&result.content).contains(expected) {
+                    return Err(format!("unexpected {name} result").into());
+                }
+            }
+            let first = samples.remove(0);
+            let (_, median, _) = samples.select_nth_unstable(10);
+            println!("{name} first_us={first} warm_median_us={median}");
+        }
+        Ok(())
+    })
+}
+
 fn rg_available() -> bool {
     std::process::Command::new("rg")
         .arg("--version")

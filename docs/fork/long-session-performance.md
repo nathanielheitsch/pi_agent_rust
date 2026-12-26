@@ -501,3 +501,133 @@ Local evidence: `~/orca/archives/pi_agent_rust/bolt-round3-Cxh5YlDQ/`
 45,457 reported passes, zero failures, 39 ignored). The staged UBS delta
 passed after individual review. Whole-file inventory remains tracked in
 `bd-5xbvz`.
+
+## Saved workflow and native tools — bd-5lf9m
+
+**What changed.** JSONL full rewrites move entries out of the worker's
+snapshot rather than cloning every new row. The index counts messages and
+keeps the last non-null name directly from the merged entries, not stale
+session state or another finalized copy. Parent-first rows need no child
+lists or ready queue. Out-of-order rows still use stable topological repair.
+Duplicate/conflicting IDs, missing parents and cycles remain errors. No lock,
+file sync, directory sync, generation sync or index commit was deferred.
+
+### Isolating the save change
+
+Baseline `ba1ad6899` vs that source with only `src/session.rs` and
+`src/session_index.rs` changed. Same arm64 Mac, pinned nightly, default
+features, locked offline Cargo release profile. Twelve pairs per workload,
+alternating first arm, fresh roots, no retries. Times in ms; delta is the
+median of candidate minus baseline **within pairs**.
+
+| Operation | Baseline | Candidate | Delta | Candidate lower |
+| --- | ---: | ---: | ---: | ---: |
+| First save, 10,000 messages | 195.29 | 185.17 | −9.97 | 11/12 |
+| First small save, empty root | 43.87 | 43.61 | +0.12 | 6/12 |
+| New small session, populated root | 19.48 | 18.95 | +0.40 | 5/12 |
+| Subsequent save, median of eight | 15.07 | 15.02 | −0.07 | 8/12 |
+| First indexed list | 1.93 | 2.22 | +0.31 | 4/12 |
+| Second indexed list | 1.84 | 1.71 | +0.02 | 6/12 |
+
+`session_workload_bench --mode prepare --messages 10000 --target-tokens 1200000
+--session <fresh.jsonl>` includes runtime construction in save time, not
+message generation. Checked message content equality, row counts, unique
+IDs, parent order and file sizes. `--mode index --append 8` checks both rows
+and counts on both lists. **Only the large save showed a consistent gain.**
+Neither workload measures rewriting a populated 10,000-row file.
+
+Three separate candidate index traces (`RUST_LOG=pi_persistence=trace`) put
+the first SQLite connection at 23.0 ms median, versus 0.75 ms during the
+24 appends. Median append generation sync, JSONL sync and index commit were
+4.14, 3.81 and 4.56 ms respectively. These are stage measurements, not
+evidence that removing a barrier would be safe. No crash-equivalence claim.
+
+### Daily replay
+
+Optimized candidate Pi, SHA-256
+`0f33db946b8dc821e881c67660a4056c16ef13ed25c0a694191688489082eb6d`,
+vs the frozen TypeScript Pi **1.8.0** profile with its usual extensions,
+not the current launcher. Local synthetic provider, isolated workspaces,
+JSONL on both sides. Each protocol had its own qualification and warm-up
+pair, then ten alternating measured pairs. Verified a read, two edits using
+the returned anchors, intermediate and final bytes, history after restart
+and the reply to a new sentinel. These medians compare implementations,
+not the effect of the save patch or network/model latency.
+
+| Interactive terminal, warmed Node/jiti caches | Rust | TypeScript |
+| --- | ---: | ---: |
+| Start to editable prompt | 61.2 ms | 305.3 ms |
+| Restart to editable prompt | 63.0 ms | 302.9 ms |
+| Idle RSS after five seconds | 41.5 MiB | 147.8 MiB |
+| Sampled peak RSS | 50.0 MiB | 172.5 MiB |
+| CPU through both exits | 229.5 ms | 1,055.7 ms |
+| Enter to visible edit reply | 85.5 ms | 104.9 ms |
+| Enter to visible resumed reply | 33.5 ms | 49.3 ms |
+
+Rust was lower in all ten pairs on each row. Editable means an insertion
+rendered with terminal echo disabled, not all extensions loaded. Sampled
+RSS can miss spikes. The sum of the two prompt waits and two reply waits
+was 239.0 vs 761.2 ms (median of sums); this excludes deliberate idle waits,
+typing, shutdown and time between stages.
+
+[Direct RPC](headless-rpc-benchmark.md) used fresh temporary caches per pair
+and a **different endpoint**: an idle state response after the turn.
+
+| RPC metric | Rust | TypeScript | Rust lower |
+| --- | ---: | ---: | ---: |
+| Ready | 41.0 ms | 1,588.9 ms | 10/10 |
+| Edit prompt to idle | 92.4 ms | 52.8 ms | 0/10 |
+| Restart to restored history | 35.5 ms | 290.4 ms | 10/10 |
+| Resumed prompt to first text | 23.6 ms | 24.4 ms | 7/10 |
+| Resumed prompt to idle | 40.0 ms | 26.2 ms | 0/10 |
+| CPU through both exits | 238.3 ms | 2,944.0 ms | 10/10 |
+| Sampled peak RSS | 59.7 MiB | 442.1 MiB | 10/10 |
+
+The edit-turn gap was already present before the first read event (51.1 vs
+28.8 ms). Observed read start-to-end was 0.26 vs 3.57 ms; edits took 9.92
+and 9.61 vs 3.72 and 1.17 ms. Last tool end to agent end was 17.3 vs 5.6 ms.
+These are client frame intervals, not isolated tool CPU or proof of cause.
+Rust waits for explicit disk syncs the frozen TS writer does not request.
+Four TS process-group checks initially returned permission errors; all
+subsequently confirmed exit without signals. The driver itself disallows
+automatic comparisons. Separate raw audits checked request/reply contents,
+captured timings, session files, samples, identities and clean exits for
+all 96 client processes across both protocols.
+
+### Tool costs and next experiments
+
+`tests/tools_hardened.rs::native_tool_latency_probe` is opt-in. Run the
+`tools_hardened` test target alone with `--ignored --exact native_tool_latency_probe
+--nocapture` in an isolated environment. Three optimized Unix test processes,
+each taking the median of 21 repeats after one first call per case. Times
+below are medians of those medians. The timer covers native execution,
+including normal caching, not input construction, output checks or a model.
+
+| Operation | Warm ms |
+| --- | ---: |
+| Read 4,050 bytes | 0.136 |
+| Read head of 8.1 MB with line counts | 3.16 |
+| In-process grep for the final marker in 8.1 MB | 11.07 |
+| Bash `printf ok` | 46.89 |
+| Bash `cat long.txt`, 8.1 MB, check final marker | 110.08 |
+
+These are diagnostic costs, **not before/after improvements**. Prioritize
+short Bash commands and output draining (`bd-dqnwy`), then fresh-index
+initialization and the saved RPC path (`bd-k6r8m`). For startup, the CLI
+constructs a registry before returning into FTUI, where the SDK constructs
+its own. Failover arguments also clone the available catalog before checking
+for configured chains. Test these independently (`bd-x75ze`); neither was
+changed or credited with the terminal numbers here.
+
+Private evidence: `~/orca/archives/pi_agent_rust/bolt-workflow-txVr9xrN/`
+(build receipts and binaries, `measure.log`, `trace-*/events.log`,
+`terminal/measured-audit.json`, `candidate/measurement/audit.json`,
+`review.py`, `tool-probe/`, `probe-results.log`, `gate1.log`). The first
+tool wrapper expected a different Cargo output directory and stopped before
+launch. The three runs used the exact optimized test executable from Cargo's
+JSON artifact record. Both workflow builds logged the known LLVM strip-tool
+warning; these are local execution measurements, not distribution artifacts.
+
+`scripts/verify_local.sh` passed all seven lanes (`pi-verify-local.2ztansz5`):
+45,458 reported passes, zero failures and 40 ignored. The manual tool probe
+is one of the ignored tests and passed separately in all three optimized runs.

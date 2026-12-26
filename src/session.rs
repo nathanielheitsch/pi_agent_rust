@@ -1539,10 +1539,10 @@ fn save_jsonl_full_rewrite_blocking(
     path: &Path,
     sessions_root: &Path,
     header: &SessionHeader,
-    entries: &[SessionEntry],
+    entries: Vec<SessionEntry>,
     header_dirty: bool,
 ) -> Result<(SessionHeader, Vec<SessionEntry>)> {
-    validate_jsonl_full_rewrite_lines(header, entries)?;
+    validate_jsonl_full_rewrite_lines(header, &entries)?;
     let _rewrite = PersistenceTimer::start("session_jsonl_rewrite");
     let resolved_path = resolve_session_persistence_path(path)?;
     let path = resolved_path.as_path();
@@ -1557,10 +1557,8 @@ fn save_jsonl_full_rewrite_blocking(
     drop(prepare);
     let index_generation = begin_session_index_namespace_change(sessions_root)?;
     persist_jsonl_snapshot_locked(path, &header_to_write, &entries_to_write)?;
-    let mut entries_for_stats = entries_to_write.clone();
-    let finalized = finalize_loaded_entries(&mut entries_for_stats);
-    let message_count = finalized.message_count;
-    let session_name = finalized.name;
+    // Use the merged disk order, not the caller's possibly stale session caches.
+    let (message_count, session_name) = crate::session_index::session_stats(&entries_to_write);
     enqueue_session_index_snapshot_update(
         sessions_root,
         path,
@@ -2092,7 +2090,7 @@ impl Drop for SessionPersistenceLockGuard {
 fn prepare_jsonl_full_rewrite(
     path: &Path,
     header: &SessionHeader,
-    entries: &[SessionEntry],
+    entries: Vec<SessionEntry>,
     header_dirty: bool,
 ) -> Result<(SessionHeader, Vec<SessionEntry>)> {
     let mut header_to_write = header.clone();
@@ -2118,7 +2116,7 @@ fn prepare_jsonl_full_rewrite(
             Vec::new()
         };
 
-    let mut merged_positions = HashMap::with_capacity(merged_entries.len() + entries.len());
+    let mut merged_positions = HashMap::with_capacity(merged_entries.len());
     for (index, entry) in merged_entries.iter().enumerate() {
         let id = entry
             .base_id()
@@ -2142,15 +2140,14 @@ fn prepare_jsonl_full_rewrite(
         }
         if let Some(index) = merged_positions.get(id).copied() {
             let persisted = serde_json::to_vec(&merged_entries[index])?;
-            let local = serde_json::to_vec(entry)?;
+            let local = serde_json::to_vec(&entry)?;
             if persisted != local {
                 return Err(Error::session(format!(
                     "session entry ID {id} has conflicting persisted and in-memory payloads"
                 )));
             }
         } else {
-            merged_positions.insert(id.clone(), merged_entries.len());
-            merged_entries.push(entry.clone());
+            merged_entries.push(entry);
         }
     }
 
@@ -2268,20 +2265,33 @@ fn validate_loaded_session_entry_graph(entries: &[SessionEntry]) -> Result<()> {
 /// whose on-disk line was corrupt: a disk-first union initially places that row
 /// after descendants that survived parsing.
 fn stable_parent_topological_order(entries: Vec<SessionEntry>) -> Result<Vec<SessionEntry>> {
-    if entries.len() < 2 {
+    // A single append normally references a parent in the persisted prefix.
+    if let [entry] = entries.as_slice()
+        && entry.base().parent_id != entry.base().id
+    {
         return Ok(entries);
     }
 
+    let mut already_ordered = true;
     let mut positions = HashMap::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let id = entry
             .base_id()
             .ok_or_else(|| Error::session("session entry is missing its ID"))?;
-        if positions.insert(id.clone(), index).is_some() {
+        // Check before inserting: a self-parent must still reach cycle detection.
+        if let Some(parent) = &entry.base().parent_id {
+            already_ordered &= positions.contains_key(parent.as_str());
+        }
+        if positions.insert(id.as_str(), index).is_some() {
             return Err(Error::session(format!(
                 "session contains duplicate entry ID {id}"
             )));
         }
+    }
+    // Stable ordering always chooses the earliest ready row, so a parent-first
+    // input (including branches) needs neither an adjacency list nor a heap.
+    if already_ordered {
+        return Ok(entries);
     }
 
     let mut indegree = vec![0_u8; entries.len()];
@@ -2291,7 +2301,7 @@ fn stable_parent_topological_order(entries: Vec<SessionEntry>) -> Result<Vec<Ses
             .base()
             .parent_id
             .as_ref()
-            .and_then(|parent_id| positions.get(parent_id))
+            .and_then(|parent_id| positions.get(parent_id.as_str()))
             .copied()
         {
             indegree[index] = 1;
@@ -5270,7 +5280,6 @@ impl Session {
                     if self.v2_partial_hydration {
                         self.ensure_full_v2_hydration_before_save()?;
                     }
-                    // Gap C: use incrementally maintained stats instead of O(n) scan.
                     // === Full rewrite path (first save, header change, checkpoint) ===
                     let header_snapshot = self.header.clone();
                     let entries_to_save = self.entries.clone();
@@ -5283,7 +5292,7 @@ impl Session {
                                 &path_for_task,
                                 &sessions_root_for_task,
                                 &header_snapshot,
-                                &entries_to_save,
+                                entries_to_save,
                                 header_dirty,
                             )
                         })
@@ -9955,7 +9964,7 @@ mod tests {
                 &path,
                 dir.path(),
                 &session.header,
-                &session.entries,
+                session.entries.clone(),
                 false,
             )
             .expect("save session");
@@ -10456,7 +10465,7 @@ mod tests {
             &path,
             temp_dir.path(),
             &updated_header,
-            &seed.entries,
+            seed.entries,
             true,
         )
         .expect("persist newer same-session header");
@@ -18016,7 +18025,7 @@ mod tests {
             id: "jsonl-session-a".to_string(),
             ..SessionHeader::default()
         };
-        save_jsonl_full_rewrite_blocking(&path, temp_dir.path(), &original_header, &[], true)
+        save_jsonl_full_rewrite_blocking(&path, temp_dir.path(), &original_header, vec![], true)
             .expect("seed JSONL session");
         let before = std::fs::read(&path).expect("read seeded JSONL");
         let different_header = SessionHeader {
@@ -18024,9 +18033,14 @@ mod tests {
             ..original_header
         };
 
-        let error =
-            save_jsonl_full_rewrite_blocking(&path, temp_dir.path(), &different_header, &[], true)
-                .expect_err("different session identity must fail closed");
+        let error = save_jsonl_full_rewrite_blocking(
+            &path,
+            temp_dir.path(),
+            &different_header,
+            vec![],
+            true,
+        )
+        .expect_err("different session identity must fail closed");
 
         assert!(error.to_string().contains("header ID"), "{error}");
         assert_eq!(
@@ -18044,21 +18058,42 @@ mod tests {
             id: "jsonl-header-intent".to_string(),
             ..SessionHeader::default()
         };
-        save_jsonl_full_rewrite_blocking(&path, temp_dir.path(), &original_header, &[], true)
+        save_jsonl_full_rewrite_blocking(&path, temp_dir.path(), &original_header, vec![], true)
             .expect("seed JSONL session");
         let mut newer_header = original_header.clone();
         newer_header.provider = Some("newer-provider".to_string());
-        save_jsonl_full_rewrite_blocking(&path, temp_dir.path(), &newer_header, &[], true)
+        save_jsonl_full_rewrite_blocking(&path, temp_dir.path(), &newer_header, vec![], true)
             .expect("persist explicit header update");
 
-        let (adopted_header, _) =
-            save_jsonl_full_rewrite_blocking(&path, temp_dir.path(), &original_header, &[], false)
-                .expect("stale clean rewrite must adopt disk header");
+        let (adopted_header, _) = save_jsonl_full_rewrite_blocking(
+            &path,
+            temp_dir.path(),
+            &original_header,
+            vec![],
+            false,
+        )
+        .expect("stale clean rewrite must adopt disk header");
         let (reloaded, diagnostics) = open_jsonl_blocking(&path).expect("reload JSONL session");
 
         assert!(diagnostics.skipped_entries.is_empty());
         assert_eq!(adopted_header.provider.as_deref(), Some("newer-provider"));
         assert_eq!(reloaded.header.provider.as_deref(), Some("newer-provider"));
+    }
+
+    #[test]
+    fn rewrite_order_repairs_forward_links_and_rejects_self_parents() -> Result<()> {
+        let mut session = Session::in_memory();
+        session.append_message(make_test_message("parent"));
+        session.append_message(make_test_message("child"));
+        let mut rows = session.entries;
+        let parent = rows[0].base_id().cloned();
+        rows.reverse();
+        let mut ordered = stable_parent_topological_order(rows)?;
+        assert_eq!(ordered[0].base_id(), parent.as_ref());
+        ordered.truncate(1);
+        ordered[0].base_mut().parent_id = parent;
+        assert!(stable_parent_topological_order(ordered).is_err());
+        Ok(())
     }
 
     #[test]
@@ -18075,12 +18110,23 @@ mod tests {
             run_async(async { Session::open(path.to_string_lossy().as_ref()).await }).unwrap();
         let mut appender =
             run_async(async { Session::open(path.to_string_lossy().as_ref()).await }).unwrap();
+        stale_rewriter.session_dir.clone_from(&session.session_dir);
+        appender.session_dir.clone_from(&session.session_dir);
 
         appender.append_message(make_test_message("from appender"));
+        appender.append_session_info(Some("writer's title".to_string()));
+        appender.append_session_info(None);
         run_async(async { appender.save().await }).unwrap();
 
         stale_rewriter.set_model_header(Some("new-provider".to_string()), None, None);
+        stale_rewriter.append_message(make_test_message("from rewriter"));
         run_async(async { stale_rewriter.save().await }).unwrap();
+
+        let index = SessionIndex::for_sessions_root(temp_dir.path());
+        let rows = index.list_sessions(None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message_count, 3);
+        assert_eq!(rows[0].name.as_deref(), Some("writer's title"));
 
         let loaded =
             run_async(async { Session::open(path.to_string_lossy().as_ref()).await }).unwrap();
