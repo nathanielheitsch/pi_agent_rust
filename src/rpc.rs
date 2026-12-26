@@ -2028,25 +2028,14 @@ pub async fn run(
     // AskTool's own pending map (with its built-in wait budget), so no
     // active/queue ordering state is needed here.
     if let Some(ref ask) = options.ask_tool {
-        let (ask_ui_tx, mut ask_ui_rx) =
-            asupersync::channel::mpsc::channel::<crate::ask::AskUiRequest>(4);
-        ask.install_channel_ui(ask_ui_tx);
-        let ask_forwarder = ask.clone();
-        let out_tx_ask = out_tx.clone();
-        options.runtime_handle.spawn(async move {
-            let cx = AgentCx::for_request();
-            while let Ok(request) = ask_ui_rx.recv(&cx).await {
-                let frame = event(&ask_request_rpc_event(&request));
-                ask_forwarder.try_forward_channel_ui_request(&request.id, || {
-                    out_tx_ask.try_send(frame).is_ok()
-                });
-            }
+        // Do not keep a task alive just to forward an idle picker channel:
+        // asupersync 0.5 block_on rechecks every millisecond while tasks live
+        // without a timer. The bounded stdout queue is already nonblocking.
+        ask.install_rpc_ui(out_tx.clone(), |request| {
+            event(&ask_request_rpc_event(request))
         });
     }
-    // The spawned forwarder owns both a receiver and an AskTool clone whose
-    // installed handler owns the matching sender. This guard breaks that
-    // ownership cycle even if a later `?` or task cancellation exits `run`
-    // before the explicit stdin-EOF close below.
+    // Release the output sender and dismiss outstanding cards on every exit.
     let _ask_ui_close_guard = options
         .ask_tool
         .as_ref()

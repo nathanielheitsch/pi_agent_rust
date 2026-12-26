@@ -10,7 +10,8 @@
 //!   default user root); speaks a stdin/stdout JSON-line protocol driven by
 //!   an external driver, with one `Session::create_with_dir` per process.
 //!   Set `PI_BENCH_CORE=1` on macOS/Linux to share exact token tables in
-//!   a fresh, private fleet root. This never changes the installed CLI.
+//!   a fresh, private fleet root. Pass the same random 64 hex digits in
+//!   `PI_BENCH_CORE_KEY` to every client. This never changes the installed CLI.
 
 #![cfg_attr(
     any(target_os = "macos", target_os = "linux"),
@@ -487,6 +488,110 @@ fn fleet_corpus() -> String {
     corpus
 }
 
+// Fixed message boundaries shared by the real local planner, pressure shadow
+// and the IPC replay. Only synthetic text can reach the experiment.
+fn fleet_turn(corpus: &str, turn: usize) -> [String; 2] {
+    let question = token_payload(&format!("question {turn}"), 0, 10);
+    let reply = match turn % 32 {
+        0 => corpus.repeat(3),
+        8 | 16 | 24 => corpus.to_owned(),
+        _ => format!("turn {turn}: {}", corpus.lines().next().unwrap_or_default()),
+    };
+    [question, reply]
+}
+
+fn fleet_history(corpus: &str, measured: bool) -> Session {
+    let mut session = Session::in_memory();
+    for turn in 0..128 {
+        let [question, text] = fleet_turn(corpus, turn);
+        session.append_message(SessionMessage::User {
+            content: UserContent::Text(question),
+            timestamp: None,
+        });
+        let mut assistant = build_assistant_message(text);
+        if measured && turn == 127 {
+            assistant.usage.total_tokens = 42_000;
+        }
+        session.append_message(SessionMessage::Assistant { message: assistant });
+    }
+    session
+}
+
+fn fleet_plan(history: &Session, shadow: bool) -> Result<serde_json::Value> {
+    use pi::compaction::shadow::{Evidence, Shadow};
+    use pi::compaction::{ResolvedCompactionSettings, prepare_compaction};
+
+    if shadow {
+        let mut pressure = Shadow::new(
+            &pi::provider::Context::default(),
+            "openai",
+            32_000,
+            4096,
+            2048,
+            false,
+        )
+        .ok_or_else(|| pi::Error::session("invalid pressure settings"))?;
+        let messages = history.to_messages();
+        for group in messages.chunks(2) {
+            pressure.append(group, Evidence::Protected);
+        }
+        let record = pressure.evaluate();
+        return Ok(json!({"tokens": record.projected_tokens, "messages": messages.len()}));
+    }
+    let settings = ResolvedCompactionSettings {
+        context_window_tokens: 32_000,
+        reserve_tokens: 4096,
+        keep_recent_tokens: 2048,
+        ..Default::default()
+    };
+    let plan = prepare_compaction(&history.entries, settings)
+        .ok_or_else(|| pi::Error::session("expected a compaction cut"))?;
+    Ok(json!({
+        "tokens": plan.tokens_before,
+        "summarize": plan.messages_to_summarize.len(),
+        "prefix": plan.turn_prefix_messages.len(),
+        "split": plan.is_split_turn,
+    }))
+}
+
+/// Replay exactly the independent O200k strings counted by `fleet_history`.
+/// Assistant text blocks include the planner's trailing newline. Never take
+/// command-supplied input or persistent session messages here.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn fleet_scan(
+    corpus: &str,
+    mut core: Option<&mut token_core::Client>,
+    width: usize,
+) -> serde_json::Value {
+    use pi::token_count::{TokenTable, active_counter};
+
+    let mut texts = Vec::with_capacity(256);
+    for turn in 0..128 {
+        let [question, mut reply] = fleet_turn(corpus, turn);
+        reply.push('\n');
+        texts.extend([question, reply]);
+    }
+    let table = TokenTable::O200k;
+    let mut counts = Vec::with_capacity(texts.len());
+    let mut pids = std::collections::BTreeSet::new();
+    let mut local = 0;
+    for group in texts.chunks(width) {
+        let inputs: Vec<_> = group.iter().map(String::as_str).collect();
+        if let Some((batch, pid)) = core.as_mut().and_then(|c| c.batch(&inputs, table)) {
+            counts.extend(batch);
+            pids.insert(pid);
+        } else {
+            local += inputs.len();
+            counts.extend(
+                inputs
+                    .iter()
+                    .map(|text| active_counter().count(text, table)),
+            );
+        }
+    }
+    json!({"counts": counts, "cores": pids, "local": local})
+}
+
 /// Each client owns one session; the parent coordinates operations with line barriers.
 fn run_fleet(root: &Path) -> Result<()> {
     init_persistence_trace();
@@ -503,8 +608,11 @@ fn run_fleet(root: &Path) -> Result<()> {
         .map_err(|err| pi::Error::session(format!("runtime init failed: {err}")))?;
     let corpus = fleet_corpus();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let mut core =
-        (std::env::var("PI_BENCH_CORE").as_deref() == Ok("1")).then(token_core::Client::default);
+    let mut core = (std::env::var("PI_BENCH_CORE").as_deref() == Ok("1"))
+        .then(|| token_core::Client::new(root))
+        .transpose()?;
+    let mut history = None;
+    let mut measured = None;
     let mut output = std::io::stdout().lock();
     let mut emit = |value: serde_json::Value| -> Result<()> {
         writeln!(output, "{value}")?;
@@ -531,6 +639,19 @@ fn run_fleet(root: &Path) -> Result<()> {
                 }
                 json!({"rows": rows})
             }
+            "compact" | "shadow" => fleet_plan(
+                history.get_or_insert_with(|| fleet_history(&corpus, false)),
+                command == "shadow",
+            )?,
+            "measured" => fleet_plan(
+                measured.get_or_insert_with(|| fleet_history(&corpus, true)),
+                false,
+            )?,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            "batch" | "scalar" => {
+                let width = if command == "batch" { 32 } else { 1 };
+                fleet_scan(&corpus, core.as_mut(), width)
+            }
             "o200k" | "cl100k" => {
                 let table = if command == "o200k" {
                     pi::token_count::TokenTable::O200k
@@ -540,7 +661,8 @@ fn run_fleet(root: &Path) -> Result<()> {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 let shared = core
                     .as_mut()
-                    .and_then(|client| client.count(root, &corpus, table));
+                    .and_then(|client| client.batch(&[&corpus], table))
+                    .and_then(|(tokens, pid)| tokens.first().map(|&count| (count, pid)));
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 let shared: Option<(u64, u32)> = None;
                 let tokens = shared.map_or_else(

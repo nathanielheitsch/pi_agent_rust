@@ -1829,27 +1829,38 @@ fn estimate_context_tokens(messages: &[SessionMessage]) -> ContextUsageEstimate 
         .map(estimate_tokens)
         .fold(0u64, u64::saturating_add);
 
-    // Calibration (bd-cv653.7.1): when measured usage exists, estimate the
-    // SAME span with the active counter and log the drift so the compaction
-    // quality harness can observe token_estimate_delta over time.
-    let estimated_total = messages
-        .iter()
-        .map(estimate_tokens)
-        .fold(0u64, u64::saturating_add);
     let measured_total = usage_tokens.saturating_add(trailing_tokens);
-    if estimated_total > 0 && measured_total > 0 {
-        let delta = i64::try_from(estimated_total).unwrap_or(i64::MAX)
-            - i64::try_from(measured_total).unwrap_or(i64::MAX);
-        #[allow(clippy::cast_precision_loss)] // diagnostic ratio only
-        let ratio = estimated_total as f64 / measured_total as f64;
-        tracing::debug!(
-            event = "pi.compaction.token_estimate_delta",
-            estimated_total,
-            measured_total,
-            delta,
-            ratio,
-            "token estimate calibration"
-        );
+    // Only calibration needs an estimate of the provider-measured prefix.
+    // Don't initialize a BPE table for a disabled debug event or count the
+    // trailing messages twice when calibration is enabled.
+    if tracing::event_enabled!(
+        tracing::Level::DEBUG,
+        event,
+        estimated_total,
+        measured_total,
+        delta,
+        ratio,
+        message
+    ) {
+        let estimated_total = messages
+            .iter()
+            .take(usage_index + 1)
+            .map(estimate_tokens)
+            .fold(trailing_tokens, u64::saturating_add);
+        if estimated_total > 0 {
+            let delta = i64::try_from(estimated_total).unwrap_or(i64::MAX)
+                - i64::try_from(measured_total).unwrap_or(i64::MAX);
+            #[allow(clippy::cast_precision_loss)] // diagnostic ratio only
+            let ratio = estimated_total as f64 / measured_total as f64;
+            tracing::debug!(
+                event = "pi.compaction.token_estimate_delta",
+                estimated_total,
+                measured_total,
+                delta,
+                ratio,
+                "token estimate calibration"
+            );
+        }
     }
 
     ContextUsageEstimate {
@@ -4289,6 +4300,37 @@ mod tests {
         // Trailing after that: "bye" = ceil(3/3) = 1
         assert_eq!(estimate.tokens, 61);
         assert_eq!(estimate.last_usage_index, Some(1));
+    }
+
+    #[cfg(all(feature = "bpe-tokens", feature = "ftui"))]
+    #[test]
+    fn measured_history_only_counts_prefix_for_debug_calibration() {
+        let messages = [
+            make_user_text("hi"),
+            make_assistant_text("hello", 50, 10),
+            make_user_text("bye"),
+        ];
+        let run = || {
+            let (usage, trace) =
+                crate::latency_trace::testing(true, || estimate_context_tokens(&messages));
+            let counts = trace
+                .iter()
+                .filter(|row| {
+                    let [_, _, kind, phase, ..] = **row;
+                    kind == crate::latency_trace::Event::TokenCount as u64 && phase == 1
+                })
+                .count();
+            (usage.tokens, usage.last_usage_index, counts)
+        };
+        let quiet =
+            tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), run);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::sink)
+            .finish();
+        let debug = tracing::subscriber::with_default(subscriber, run);
+        assert_eq!(quiet, (61, Some(1), 1));
+        assert_eq!(debug, (61, Some(1), 3));
     }
 
     #[test]

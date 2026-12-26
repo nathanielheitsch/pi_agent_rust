@@ -407,13 +407,52 @@ impl AskTool {
     /// flow out through `sender`, and the host answers via
     /// [`Self::respond_ui`]. Mirrors the extension-UI request/response
     /// bridge, including the wait budget.
+    pub fn install_channel_ui(&self, sender: asupersync::channel::mpsc::Sender<AskUiRequest>) {
+        self.install_picker(move |request| {
+            let sender = sender.clone();
+            move || {
+                sender
+                    .try_send(request)
+                    .map(|()| None)
+                    .map_err(|_| Error::tool("ask", "picker surface unavailable"))
+            }
+        });
+    }
+
+    /// Prepare outside the pending lock, then publish under it so close cannot
+    /// race a new frame. The publisher must not block or re-enter this tool.
+    /// A disconnected RPC output dismisses the card, as the UI forwarder did.
+    pub(crate) fn install_rpc_ui(
+        &self,
+        output: std::sync::mpsc::SyncSender<String>,
+        encode: fn(&AskUiRequest) -> String,
+    ) {
+        self.install_picker(move |request| {
+            let output = output.clone();
+            let frame = encode(&request);
+            move || {
+                if output.try_send(frame).is_err() {
+                    return Ok(Some(AskResponse {
+                        answers: Vec::new(),
+                        dismissed: true,
+                    }));
+                }
+                Ok(None)
+            }
+        });
+    }
+
     // Guard scope is deliberate; tightening drops would change lock-hold semantics.
     #[allow(clippy::significant_drop_tightening)]
-    pub fn install_channel_ui(&self, sender: asupersync::channel::mpsc::Sender<AskUiRequest>) {
+    fn install_picker<P>(&self, prepare: impl Fn(AskUiRequest) -> P + Send + Sync + 'static)
+    where
+        P: FnOnce() -> Result<Option<AskResponse>> + Send,
+    {
+        let prepare = Arc::new(prepare);
         let pending = Arc::clone(&self.pending_ui);
         let channel_ui_open = Arc::clone(&self.channel_ui_open);
         let handler: AskHandler = Arc::new(move |request: AskRequest| {
-            let sender = sender.clone();
+            let prepare = Arc::clone(&prepare);
             let pending = Arc::clone(&pending);
             let channel_ui_open = Arc::clone(&channel_ui_open);
             Box::pin(async move {
@@ -423,10 +462,10 @@ impl AskTool {
                 }
                 let id = uuid::Uuid::new_v4().to_string();
                 let (reply_tx, mut reply_rx) = asupersync::channel::oneshot::channel();
-                let ui_request = AskUiRequest {
+                let publish = prepare(AskUiRequest {
                     id: id.clone(),
                     request,
-                };
+                });
                 {
                     let mut pending = pending
                         .lock()
@@ -434,11 +473,10 @@ impl AskTool {
                     if !channel_ui_open.load(std::sync::atomic::Ordering::Acquire) {
                         return Err(Error::tool("ask", "picker surface closed"));
                     }
-                    pending.insert(id.clone(), reply_tx);
-                    if sender.try_send(ui_request).is_err() {
-                        pending.remove(&id);
-                        return Err(Error::tool("ask", "picker surface unavailable"));
+                    if let Some(response) = publish()? {
+                        return Ok(response);
                     }
+                    pending.insert(id.clone(), reply_tx);
                 }
                 // Cancellation can drop this future without entering any of
                 // the result branches below. Keep removal tied to ownership
@@ -1076,6 +1114,25 @@ mod tests {
                 0,
                 "failed outbound dispatch must remove its pending waiter"
             );
+        });
+    }
+
+    #[test]
+    fn full_rpc_output_dismisses_without_leaving_a_waiter() {
+        asupersync::test_utils::run_test(|| async {
+            let tool = AskTool::new(AskPolicy::Error);
+            let (tx, _rx) = std::sync::mpsc::sync_channel(0);
+            tool.install_rpc_ui(tx, |request| request.id.clone());
+            let result = tool
+                .prompt_installed(question(serde_json::json!({
+                    "questions": [{
+                        "question": "Pick?",
+                        "options": [{"label": "A"}, {"label": "B"}]
+                    }]
+                })))
+                .await;
+            assert!(result.is_ok_and(|reply| reply.dismissed));
+            assert_eq!(tool.close_channel_ui(), 0);
         });
     }
 

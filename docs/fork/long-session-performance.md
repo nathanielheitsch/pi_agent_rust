@@ -899,8 +899,10 @@ then `list` on one client; repeat three times. For tracing only, set
 times, with a barrier after each command. Each reply includes microseconds,
 count, bytes and the helper PID or null. Send `quit` to each and wait for exit.
 
-On macOS/Linux, set `PI_BENCH_CORE=1` **only on the example** for the shared
-arm. Binding a versioned Unix socket elects the launcher on first demand; it
+For the current macOS/Linux example set `PI_BENCH_CORE=1` and provide a fresh
+shared `PI_BENCH_CORE_KEY` as described under **Batched token replay** below.
+The original experiment here used a different protocol. On first demand,
+binding a versioned Unix socket elects the launcher; in that version it
 passes the listener across exec with an empty environment. Both ends verify
 the effective UID. Up to 32 connections, one thread each, 8 KiB maximum frame,
 no response cache. No TCP listener. The connection is the lease; after the
@@ -954,3 +956,130 @@ Final `scripts/verify_local.sh` run `pi-verify-local.s9dh44rp` passed all
 seven lanes (45,473 reported passes, zero failures, 40 ignored), including
 lock exclusion and retry bounds, explicit fleet root, protocol rejection,
 disconnect fallback, both token tables and idle shutdown.
+
+## Idle RPC and compaction under load — bd-bdo72, bd-gggcc, bd-30ao6
+
+Two changes belong in Pi: remove the idle RPC picker task and skip unobserved
+compaction calibration. Keep tokenization local. Sharing the tokenizer cuts
+memory in a synthetic fleet but still costs too much time under contention.
+
+### Idle RPC
+
+The RPC picker forwarder waited for a channel even with `--tools read`. With
+a live task and no timer, asupersync 0.5.0's `block_on` rechecks after 1 ms.
+RPC now formats a picker frame on demand and tries the existing bounded stdout
+queue directly. Publication and registration share the close/response lock;
+a full or disconnected queue dismisses the request. No runtime polling, worker
+count, TUI transport or permission changes.
+
+| RPC clients | Interrupt wakeups/s before → after | CPU ms/s before → after | All ready, ms before → after |
+| ---: | ---: | ---: | ---: |
+| 1 | 669 → 4 | 9.15 → 0.19 | 40.7 → 39.7 |
+| 5 | 3,371 → 20 | 43.77 → 0.85 | 43.9 → 44.7 |
+| 20 | 13,524 → 80 | 201.11 → 2.93 | 93.7 → 89.5 |
+
+Four alternating pairs per size. Real offline CLI, synthetic provider, shared
+directory, 400 ms settle, 2 s idle. Totals from macOS `proc_pid_rusage` per
+fleet; medians across runs. These are interrupt wakeups, not energy readings.
+At 20, physical footprint stayed about 700 MiB. Other live tasks can still
+trigger the runtime recheck.
+
+A burst of 20 simultaneous `get_state` calls was noisier and sometimes slower:
+median run p95 0.80 → 2.31 ms, including the driver's serial write/read and JSON
+processing. In six extra alternating pairs with one request outstanding at a
+time (200 per fleet), p95 was 0.206 → 0.195 ms. Do not claim uniformly faster
+responses. Four additional single-process pairs each cancelled five 2 s sleeps
+and checked `printf done`: median abort 29.2 → 30.3 ms, echo 12.71 → 12.71 ms.
+Idle wakeups after those commands were 671 → 4/s. Single-client SIGINT and
+normal EOF checks passed.
+
+A separate eight-pair burst test rotated write order, timed raw line receipt
+and parsed JSON only after all 20 replies arrived. Over 30 bursts per fleet,
+median run p95 from first write to last response was 4.58 → 5.47 ms (six of
+eight pairs slower). All 9,600 replies matched their sessions. Treat this as
+a latency tradeoff; investigate scheduling under orchestrator load (`bd-xp1up`)
+rather than restoring the millisecond poll.
+
+### Local compaction planner
+
+`estimate_context_tokens` used to recount the whole history for a debug event
+even with logging off. When the latest assistant reports nonzero usage, only
+estimate messages after it; calibration now counts the prefix only when debug
+is enabled and reuses the trailing estimate. The cut can still require BPE.
+
+| Clients | Warm measured plan, ms before → after | First measured plan, ms before → after | Warm without usage, ms before → after |
+| ---: | ---: | ---: | ---: |
+| 1 | 9.34 → 0.53 | 86.47 → 78.32 | 9.38 → 9.43 |
+| 5 | 9.85 → 0.61 | 93.67 → 83.79 | 9.81 → 9.89 |
+| 20 | 9.96 → 0.63 | 153.89 → 143.25 | 9.87 → 9.93 |
+
+Run the fleet protocol above with sharing off. Send `measured`, `compact`,
+then `shadow`, five times each in blocks, with a barrier per call. First plan
+includes history construction. Each row is the median of four alternating
+runs' per-client medians, excluding first calls for warm results. These are
+the real `prepare_compaction` and pressure `Shadow` paths on synthetic 128-turn
+histories, not model summaries. Measured usage was 42,000; unmeasured totals
+were 35,280; shadow included 1,024 extra tokens. Every plan agreed on 226
+messages to summarize, one prefix message and a split turn. Warm 20-client
+shadow evaluation was 9.27 → 9.35 ms.
+
+### Batched token replay
+
+Use a new private root and the same fresh 64 random hex digits in
+`PI_BENCH_CORE_KEY` across one shared fleet. Only the benchmark reads the key.
+The listener inherits it but no other environment. The peers check UID and
+exchange role-specific HMAC proofs over nonces, protocol, directory and executable
+file identity. This is a trusted synthetic fixture, not a security boundary
+against other code running as the same user. No real session text crosses IPC.
+
+Use `scalar` and `batch` five times each, reversing order between pairs. They
+replay the same 256 strings as the local planner (including assistant newlines)
+with one or 32 strings per request. No joins across token boundaries. Each
+reply reports per-string counts, fallback count and helper PIDs. Four pairs
+per size, same executable. Warm medians below exclude the first scan of each
+kind. Footprints include the helper, sampled after O200k only, **not** after
+both tables as in the earlier experiment.
+
+| Clients | Local batch, ms | Shared scalar, ms | Shared batch, ms | Local → shared MiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 9.00 | 11.35 | 9.04 | 49.0 → 51.8 |
+| 5 | 9.29 | 22.24 | 15.98 | 246.7 → 69.2 |
+| 20 | 9.45 | 56.25 | 48.63 | 994.8 → 134.6 |
+
+Every string matched the local oracle. Both table probes also matched. At
+20, batching saved 14% over scalar IPC but still took 5.1× local time. This
+is a token replay, not a shared implementation of the planner. In particular,
+the improved measured path often does not need a full scan at all.
+
+The helper permits 32 connections, 64 items per frame, 16 KiB per string and
+64 KiB total text. Client socket operations share a two-second deadline per
+exchange, including one reconnect on established transport loss. A refused
+owned endpoint can advance to another of eight names; nothing is unlinked.
+A five-client forced crash recovered exact counts through one replacement.
+Separate roots produced distinct helpers. A wrong key on the same root fell
+back locally without disturbing the existing fleet. All 15 normal helper exits
+and the deliberate crash were observed. A connected idle peer can keep a lease;
+do not deploy this protocol as a general service.
+
+### Other sharing candidates
+
+`src/autocomplete.rs` already refreshes on demand off-thread with a 30 s TTL
+and retains at most 5,000 paths. On this checkout, `fd 10.4.2 --type f
+--strip-cwd-prefix` returned 3,874 paths (201,198 bytes). Three repetitions at
+1/5/20 concurrent launches gave median per-command times of 15.9/39.9/66.5 ms
+during compilation. This measures directory enumeration, not keystroke latency.
+Before adding IPC, try skipping extra roots once the ordered result is full;
+test invalidation when roots, ignore rules or worktrees change. Do not pool
+live MCP or language-server connections: `src/mcp/manager.rs` binds discovery
+and trust to the workspace; `src/lsp.rs` serializes document synchronization,
+edits and action identity within a tool instance.
+
+Evidence: optimized Apple Silicon builds from `6fe605724` plus these edits.
+Private archive `~/orca/archives/pi_agent_rust/idle-core-9UYLQ7De/` contains
+drivers, logs, samples and receipts (`askAB`, `latency`, `live`, `planner`,
+`shared`, `burst`, `index.log`). Build inputs and hashes are in the sibling
+`pi-core-CELdomrJ/idle8{base,ask,bench,candidate}` directories. The RPC pair
+differs only in `ask.rs` and `rpc.rs`; the planner pair also includes benchmark
+cleanup, with unchanged synthetic inputs. After measuring, the example dropped
+a redundant `Result` wrapper from `fleet_scan` and fixed two doc comments.
+No live provider or Orca load claim.
