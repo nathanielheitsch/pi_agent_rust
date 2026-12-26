@@ -171,6 +171,81 @@ describe run variability on this host, not different workloads. Other local
 compilation overlapped sampling. A second series gave +0.14 ms short paired
 wall, +0.02 MiB RSS and 94.6 ms cold catch-up. Neither is a quiet-host gate.
 
+## Native RPC startup and nested resume (`bd-a4xoy`)
+
+**The deferred planner met the 5% startup and peak RSS budgets on this
+replay. It still delayed the first reply.** Compared with lossless folding
+alone, the large resume added a median **22.9 ms** to first text, slower in
+60/60 pairs. This is local processing, not a percentage prediction for a
+live model. No tools were hidden and no retrieval or reasoning was tested.
+
+Medians on the same M4 Max. Arrows run from folding alone to folding plus
+deferred observation. Bounds are one-sided 95% upper bounds on the median
+paired percentage change, not differences of column medians.
+
+| Scenario | RPC ready (ms) | Upper | Peak RSS (MiB) | Upper | Prompt to first text (ms) |
+|---|---:|---:|---:|---:|---:|
+| New | 34.06 → 34.00 | +0.36% | 104.97 → 105.02 | +0.14% | 48.43 → 48.86 |
+| Depth two, short tail | 41.24 → 41.42 | +0.65% | 106.24 → 106.34 | +0.11% | 136.13 → 136.48 |
+| Depth two, four reads | 41.60 → 41.62 | +0.61% | 108.10 → 108.48 | +0.76% | 154.43 → 177.39 |
+
+The new and short-tail checks took 60 and 61 µs respectively. On the large
+resume, the existing path had already called the O200k counter **19 times**
+before observation. The planner used that same table but made **31 more
+calls** for 20 visible messages, nine tool schemas, the prompt and hypothetical
+reader. Median observation cost was 22.92 ms (p95 23.33 ms); paired changes
+were +23.15 ms process CPU, +22.63 ms to idle and +0.43 MiB peak RSS. No
+second tokenizer-sized memory increase appeared here. This does not rule
+out one on a model switch or on a path that otherwise avoids tokenization.
+
+**Cold first request, separate diagnostic.** A 59,822-byte text-only prompt
+tripped the conservative byte check despite an exact planner estimate of
+only 12,996 tokens against a 52,224 trigger. No prior table calls. In 20
+additional alternating pairs after warm-up, median first text moved from
+51.7 to 137.5 ms (+86.0 ms paired), while idle moved by only +3.1 ms paired.
+The timing is consistent with moving work from after the reply to before it.
+Startup and full-process memory alone would miss that regression.
+
+**Design implication:** in an active policy, skip exact *paging* work when
+there is no eligible evidence to hide. Preserve the independent overflow
+and fold checks. Do not drop no-op attempts from shadow measurements or
+reuse a fold token count for differently screened or framed content.
+
+### Native method and limits
+
+- One instrumented copy of `a9ca1c834`, default features, pinned nightly,
+  optimized Cargo profile. No changes to the shipping CLI. Both arms ran
+  native RPC with lossless folding enabled, a fresh profile per process and
+  one measured prompt to a loopback Chat Completions fixture. Observation
+  ran **after** outbound secret screening and **after** RPC readiness. It
+  received only the visible request. This isolates the incremental cost of
+  the first attempt, not TUI startup, repeated appends or future indexing.
+- Create two explicit folds via RPC, keeping a later correction visible.
+  Snapshot that JSONL, then add four native `read` results (540 generated
+  lines each) and snapshot again. Reopen identical bytes within each pair.
+  Stress window 65,536, reserve and recent floor 4,096 each. Only the large
+  resume activated exact counting (52,456 estimated). All resumed evidence
+  was protected: no trusted provenance survives this fixture's restart.
+- All 120 resume pairs matched raw HTTP request bodies byte for byte, kept
+  the saved prefix unchanged and sent the correction but not the archived
+  text. All 60 new pairs matched after normalizing only the checked, unique
+  session UUID in `prompt_cache_key`. On every resume, counters read one
+  `validate_entries` call and 17 fold decodes before observation, unchanged
+  immediately afterward. These are not shutdown totals. Corrupting either
+  archive digest separately produced `PI_FOLD_INTEGRITY` in both arms
+  without a provider call or a write to the session file.
+- Freeze after pilot; one warm-up pair then 60 alternating pairs per case.
+  Ready = before launch through first `get_state` reply. Peak = macOS
+  `wait4` through exit after the turn. Upper bound = 37th smallest of 60
+  paired changes (sign test, rounded up). Bounds describe run noise assuming
+  independent pairs, not workload diversity. Other local build activity
+  overlapped the run. First text and idle are diagnostics, not verified
+  completion. The cold diagnostic was not part of the scored sample.
+- Private host evidence: `~/orca/archives/pi_agent_rust/adaptive-native-nNvkt9dJ/`
+  (`probe/`, `frozen/`, `scored/measurements.jsonl`, `summary.txt`, `cold/`).
+  The analysis print format needed an escaped percent sign; no sample or
+  calculation changed. This benchmark is separate from the code quality gate.
+
 ## Review and validation boundary
 
 The [replay](../../examples/adaptive_context.rs) feeds scripted messages to
@@ -193,11 +268,11 @@ operator paths, not per-attempt pressure checks. None invokes the experiment.
 The synthetic retry probes are identical continuations, not induced stream-rule
 interruptions, SDK overflow or both TUIs' manual-command captures.
 
-**Hold before B/C.** `bd-a4xoy` remains open for paired optimized native
-startup/RSS and validated nested v4 resume. The deferred offline experiment
-does not satisfy that requirement. `bd-97nmy` tracks outstanding paired surface traces
-and broader fixtures. No quality claim or default change without those checks
-and the later model-specific trial. Do not relax eligibility to improve the score.
+**Decision:** the frozen opportunity and native RPC resource checks support
+continuing the offline evaluation. `bd-97nmy` still tracks paired surface
+traces and more varied workloads. Keep paging off and retain folding. No
+quality claim or default change without those checks and the later model-
+specific trial. Do not relax eligibility to improve the score.
 
 ## Verification
 
