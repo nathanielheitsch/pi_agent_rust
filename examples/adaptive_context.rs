@@ -4,7 +4,9 @@
 
 use anyhow::{Context as _, Result, bail, ensure};
 use pi::agent::{Agent, AgentConfig};
-use pi::compaction::shadow::{ContextPressureRecord, Evidence, PressureBound, Shadow};
+use pi::compaction::shadow::{
+    ContextPressureRecord, Evidence, PageOpportunity, PressureBound, Shadow,
+};
 use pi::model::{
     AssistantMessage, ContentBlock, Message, StopReason, TextContent, ToolCall, ToolResultMessage,
     UserContent, UserMessage,
@@ -19,6 +21,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+#[path = "adaptive_context/recovery.rs"]
+mod recovery;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +128,7 @@ enum Arm {
     Off,
     Eager,
     Deferred,
+    Guarded,
 }
 
 fn append_attempt(planner: &mut Shadow, suffix: &[Message], evidence: Evidence) {
@@ -139,6 +145,10 @@ struct Trace {
     generation_base: u64,
     planner: Option<Shadow>,
     bound: Option<PressureBound>,
+    opportunity: PageOpportunity,
+    selections: Vec<Vec<usize>>,
+    screened: Option<[u8; 32]>,
+    recovered: usize,
     // Only offsets and fixture provenance; repeated offsets are retries.
     pending: Vec<(usize, Evidence)>,
     skipped: Vec<usize>,
@@ -163,28 +173,46 @@ impl Capture {
             .map_err(|_| anyhow::anyhow!("capture failed"))
     }
 
+    fn should_count(&self, context: &Context<'_>, trace: &mut Trace) -> Result<bool> {
+        if self.arm == Arm::Guarded {
+            if context.messages.len() > trace.consumed {
+                trace.opportunity.append(trace.evidence);
+            }
+            if !self.reader || !trace.opportunity.possible() {
+                return Ok(false);
+            }
+        }
+        // The first actionable group may follow a long protected prefix.
+        // Include that prefix once, even if it alone would trigger pressure.
+        let start = if trace.bound.is_some() {
+            trace.consumed
+        } else {
+            trace.bound =
+                PressureBound::new(context, self.spec.window, self.spec.reserve, self.reader);
+            0
+        };
+        let bound = trace.bound.as_mut().context("invalid preflight budget")?;
+        let suffix = context.messages.get(start..).context("unexpected rewind")?;
+        Ok(bound.may_trigger(suffix))
+    }
+
     fn measure(&self, context: &Context<'_>, trace: &mut Trace) -> Result<()> {
         let start = Instant::now();
         let suffix = context
             .messages
             .get(trace.consumed..)
             .context("unexpected rewind")?;
+        let activating =
+            matches!(self.arm, Arm::Deferred | Arm::Guarded) && trace.planner.is_none();
+        let skip = activating && !self.should_count(context, trace)?;
         trace.consumed = context.messages.len();
-        let activating = self.arm == Arm::Deferred && trace.planner.is_none();
-        if activating {
-            if trace.bound.is_none() {
-                trace.bound =
-                    PressureBound::new(context, self.spec.window, self.spec.reserve, self.reader);
+        if skip {
+            trace.pending.push((trace.consumed, trace.evidence));
+            trace.skipped.push(trace.requests.len());
+            if trace.costs.is_empty() {
+                trace.costs.push(start.elapsed().as_micros());
             }
-            let bound = trace.bound.as_mut().context("invalid preflight budget")?;
-            if !bound.may_trigger(suffix) {
-                trace.pending.push((trace.consumed, trace.evidence));
-                trace.skipped.push(trace.requests.len());
-                if trace.costs.is_empty() {
-                    trace.costs.push(start.elapsed().as_micros());
-                }
-                return Ok(());
-            }
+            return Ok(());
         }
         if trace.planner.is_none() {
             let mut planner = Shadow::new(
@@ -203,7 +231,10 @@ impl Capture {
                 let group = context.messages.get(from..end).context("invalid segment")?;
                 append_attempt(&mut planner, group, evidence);
                 let prior = planner.evaluate();
-                ensure!(prior.projected_tokens < prior.threshold, "missed pressure");
+                ensure!(!prior.would_reduce, "missed selection");
+                if self.arm == Arm::Deferred {
+                    ensure!(prior.projected_tokens < prior.threshold, "missed pressure");
+                }
                 from = end;
             }
             trace.planner = Some(planner);
@@ -228,6 +259,14 @@ impl Capture {
         if self.arm != Arm::Off {
             self.measure(context, &mut trace)?;
         }
+        if self.arm == Arm::Guarded {
+            trace.screened = Some(Sha256::digest(serde_json::to_vec(&context.messages)?).into());
+        }
+        let batch = trace
+            .planner
+            .as_ref()
+            .map_or_else(Vec::new, |planner| planner.selected().to_vec());
+        trace.selections.push(batch);
         // Hash the actual provider-bound context *after* observation. Neither
         // this digest nor the synthetic request is part of measurement output.
         ensure!(context.tools.iter().all(|tool| tool.name != "observation"));
@@ -355,6 +394,7 @@ async fn replay(spec: &Arc<Manifest>, case: &Scenario, arm: Arm) -> Result<Trace
         },
     );
     let mut history = Session::in_memory();
+    let mut audit = recovery::Audit::default();
     let mut active = capture;
     let mut kinds = pattern.bytes().cycle();
     for step in 0..*steps {
@@ -362,6 +402,8 @@ async fn replay(spec: &Arc<Manifest>, case: &Scenario, arm: Arm) -> Result<Trace
             let mut trace = std::mem::take(&mut *active.lock()?);
             trace.planner = None;
             trace.bound = None;
+            trace.opportunity = PageOpportunity::default();
+            audit = recovery::Audit::default();
             trace.pending.clear();
             trace.consumed = 0;
             // One distinct generation per step, even if preflight skipped it.
@@ -383,16 +425,25 @@ async fn replay(spec: &Arc<Manifest>, case: &Scenario, arm: Arm) -> Result<Trace
             messages.insert(0, user(prompt));
         }
         history_append(&mut history, &messages);
+        if arm == Arm::Guarded {
+            audit.admit(&history, evidence)?;
+        }
         for message in messages {
             agent.add_message(message);
         }
         active.lock()?.evidence = evidence;
         // Probe the real attempt boundary; discard the canned reply, not the
         // scripted call/result history. Repeat one identical request per case.
-        for _ in 0..=usize::from(step == steps / 2) {
+        for retry in 0..=usize::from(step == steps / 2) {
             let len = agent.messages().len();
             agent.run_continue_with_abort(None, |_| {}).await?;
             agent.truncate_messages(len);
+            if arm == Arm::Guarded {
+                let mut trace = active.lock()?;
+                let recovered =
+                    audit.verify(&history, &trace, active.provider, reader, retry != 0)?;
+                trace.recovered += recovered;
+            }
         }
     }
     ensure!(
@@ -414,10 +465,15 @@ fn check_deferred(eager: &Trace, deferred: &Trace) -> Result<()> {
         eager.requests == deferred.requests,
         "deferred request drift"
     );
+    ensure!(eager.selections == deferred.selections, "selection drift");
     let mut exact = deferred.records.iter();
     for (index, reference) in eager.records.iter().enumerate() {
         if deferred.skipped.binary_search(&index).is_ok() {
-            ensure!(reference.projected_tokens < reference.threshold);
+            if deferred.screened.is_some() {
+                ensure!(!reference.would_reduce);
+            } else {
+                ensure!(reference.projected_tokens < reference.threshold);
+            }
         } else {
             let mut record = exact.next().context("missing decision")?.clone();
             record.latency_micros = reference.latency_micros;
@@ -432,6 +488,9 @@ async fn run() -> Result<()> {
     let spec = Arc::new(manifest()?);
     ensure!(spec.revision == 1);
     let mode = std::env::args().nth(1).unwrap_or_else(|| "paired".into());
+    if mode == "recovery" {
+        return recovery::run(&spec).await;
+    }
     // Separate process per arm, including runtime and first request. Never
     // include startup probes in the opportunity denominator.
     if let Some(probe) = mode.strip_prefix("startup-") {
@@ -626,6 +685,43 @@ mod tests {
         let record = trace.records.first().context("missing activation")?;
         ensure!(record.generation == 2 && record.attempt == 3);
         ensure!(trace.pending.is_empty() && trace.catch_up_us.len() == 1);
+        Ok(())
+    }
+
+    #[test]
+    fn protected_pressure_and_retries_defer_until_supersession() -> Result<()> {
+        let capture = Capture {
+            trace: Mutex::default(),
+            arm: Arm::Guarded,
+            reader: true,
+            provider: "openai-codex",
+            spec: Arc::new(manifest()?),
+        };
+        let mut context = Context::default();
+        context.messages.to_mut().push(user(" old".repeat(22000)));
+        capture.observe(&context)?;
+        let (read, evidence) = group(b'r', 1, 0, 104)?;
+        capture.lock()?.evidence = evidence;
+        context.messages.to_mut().extend(read);
+        capture.observe(&context)?;
+        capture.observe(&context)?;
+        let (partial, evidence) = group(b'p', 1, 1, 104)?;
+        capture.lock()?.evidence = evidence;
+        context.messages.to_mut().extend(partial);
+        capture.observe(&context)?;
+        {
+            let trace = capture.lock()?;
+            ensure!(trace.bound.is_none() && trace.planner.is_none());
+            ensure!(trace.skipped == [0, 1, 2, 3]);
+        }
+        let (next, evidence) = group(b'r', 1, 2, 104)?;
+        capture.lock()?.evidence = evidence;
+        context.messages.to_mut().extend(next);
+        capture.observe(&context)?;
+        let trace = capture.lock()?;
+        let first = trace.records.first().context("missed activation")?;
+        ensure!(first.projected_tokens > first.threshold);
+        ensure!(first.attempt == 5 && first.generation == 4 && first.repeat_reads == 1);
         Ok(())
     }
 

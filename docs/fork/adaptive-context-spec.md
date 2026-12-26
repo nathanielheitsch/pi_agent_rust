@@ -8,7 +8,10 @@ quality gain, a live trial, or a change to the default.
 
 [Offline benchmark, revision 1](adaptive-context-benchmark.md): 64/76
 tool-heavy pressure events reached the simulated target. Eager counting
-missed the resource budgets. **Hold before B/C; no live changes.**
+missed the resource budgets. Deferred counting passed the native startup
+and RSS checks, and a synthetic recovery audit restored all 142 selected
+results. **Hold before B/C integration:** cross-surface traces (`bd-97nmy`)
+remain incomplete. The audit is not a live reader or a quality trial.
 
 Inputs of record, verified against `fa49a78d6`:
 

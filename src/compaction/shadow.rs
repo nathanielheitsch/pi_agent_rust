@@ -28,6 +28,33 @@ pub enum Evidence {
     FullRead(u32),
 }
 
+/// Cheap negative test for paging only, never a pressure or overflow check.
+///
+/// Feed trusted provenance once per appended group (not per retry). Reset on
+/// any segment change. A positive answer still requires full eligibility checks.
+#[derive(Default)]
+pub struct PageOpportunity {
+    reads: std::collections::HashSet<u32>,
+    possible: bool,
+}
+
+impl PageOpportunity {
+    pub fn append(&mut self, evidence: Evidence) {
+        if !self.possible {
+            self.possible = match evidence {
+                Evidence::Protected => false,
+                Evidence::Lookup => true,
+                Evidence::FullRead(source) => !self.reads.insert(source),
+            };
+        }
+    }
+
+    #[must_use]
+    pub const fn possible(&self) -> bool {
+        self.possible
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
@@ -99,6 +126,7 @@ pub struct Shadow {
     ready: BTreeMap<(bool, usize), Candidate>,
     eligible: u64,
     repeat_reads: u64,
+    selected: Vec<usize>,
     last: Option<ContextPressureRecord>,
 }
 
@@ -233,6 +261,7 @@ impl Shadow {
             ready: BTreeMap::new(),
             eligible: 0,
             repeat_reads: 0,
+            selected: Vec::new(),
             last: None,
         })
     }
@@ -259,6 +288,13 @@ impl Shadow {
             .total
             .saturating_add(message_cost(message, Some(self.provider)));
         self.messages += 1;
+    }
+
+    /// Result ordinals selected by the last evaluation, stable on retry.
+    /// For offline verification only; ordinals are not retrieval credentials.
+    #[must_use]
+    pub fn selected(&self) -> &[usize] {
+        &self.selected
     }
 
     fn candidate(&self, group: &[Message], evidence: Evidence) -> Option<Candidate> {
@@ -357,8 +393,7 @@ impl Shadow {
             .saturating_add(self.fixed);
         let eligible = self.eligible;
         let mut after = projected;
-        let mut earliest = None::<usize>;
-        let mut count = 0;
+        self.selected.clear();
         if projected >= self.threshold {
             while after > self.target {
                 let Some((_, next)) = self.ready.pop_first() else {
@@ -367,10 +402,11 @@ impl Shadow {
                 self.eligible = self.eligible.saturating_sub(next.body);
                 self.saved = self.saved.saturating_add(next.saving);
                 after = after.saturating_sub(next.saving);
-                earliest = Some(earliest.map_or(next.ordinal, |old| old.min(next.ordinal)));
-                count += 1;
+                self.selected.push(next.ordinal);
             }
         }
+        let count = self.selected.len();
+        let earliest = self.selected.iter().copied().min();
         let reason = if projected < self.threshold {
             Reason::BelowThreshold
         } else if self.reader == 0 {

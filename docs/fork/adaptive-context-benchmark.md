@@ -246,6 +246,71 @@ reuse a fold token count for differently screened or framed content.
   The analysis print format needed an escaped percent sign; no sample or
   calculation changed. This benchmark is separate from the code quality gate.
 
+## Skip impossible paging and verify historical recovery (`bd-n45os`, `bd-yey10`)
+
+**Keep the negative check.** The offline `recovery` arm waits for a trusted
+lookup or a second complete read of the same source before doing paging
+accounting. A partial read or an identical retry cannot retire edit evidence.
+Without the reader it never activates. On activation it accounts for the full
+visible prefix once, including the protected groups, then counts appends.
+The model-switch fixture resets eligibility. This is **not** a test for
+overflow: never skip the baseline pressure, fold or recovery checks. Keep
+the eager arm as the denominator, including unsuccessful pressure events.
+
+### First reply on the two problem cases
+
+Native RPC, local scripted responses, one measured request per fresh process.
+Medians in ms, except peak RSS in MiB. Compare within rows only.
+
+| Workload | Folding only | Byte check | Eligibility first | Paired first-text delta vs folding | Guarded vs folding peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Large first prompt | 56.9 | 185.3 | 57.7 | +0.67 ms | 105.89 vs 105.95 |
+| Depth-two resume, four protected reads | 214.6 | 249.9 | 215.8 | +1.14 ms | 109.29 vs 109.17 |
+
+- Same two inputs and method as the native probe above, instrumented copy
+  of `7887af22f` plus the opportunity check. Warm up once, then cycle all
+  six orders six times per workload (36 triples each). Concurrent compiler
+  activity; not a comparison against earlier absolute timings. Paired median
+  reductions vs the byte check: 127.2 and 34.6 ms to first text, but only
+  5.2 and 35.2 ms to idle. The first case mostly changes *when* Pi counts.
+- In both cases the guard saw only protected evidence. It added zero BPE
+  calls, vs 12 and 31 for byte-only deferral. The resumed path still made
+  19 prior O200k calls, 17 fold decodes and one validation. Matched HTTP
+  bodies in every triple (same fresh-session UUID normalization as above).
+  Private host evidence: `~/orca/archives/pi_agent_rust/adaptive-skip-ukgiUNEo/`
+  (`probe/`, `compare.py`, `timing/triples.jsonl`, `compare.log`). This does
+  not measure the cost of admitting live evidence, paging or retrieval.
+
+### Does each simulated replacement have a way back?
+
+Run `cargo run --locked --example adaptive_context -- recovery`. The
+[offline audit](../../examples/adaptive_context/recovery.rs) uses the frozen
+scenarios. All 258 provider-bound contexts and ordered selections matched
+the eager arm. The guard skipped exact work on 58 attempts (vs 17 with the
+byte check). All **142** selected results (134 tool-heavy, eight model-switch)
+round-tripped exactly through serialized pages. Only a **separate copy**
+receives descriptors. The audit checks retry identity and verifies that each
+descriptor with a full 64-hex-digit locator is cheaper than its body. The
+frozen policy still prices a 32-digit ordinal placeholder; the audit does
+not recalculate its landing rate or measure API savings.
+
+Each locator binds the session, entry and exact text. An independent fixture
+identifies trusted sources, never a saved tool name alone. The audit rechecks
+the active plain-message path, call/result witness, source permission and
+whole body before slicing UTF-8. Pages are marked historical and untrusted,
+bounded to 8 KiB and 2,048 estimated tokens including JSON metadata. Each
+source is tested in isolation with up to eight calls; this does **not** prove
+that all sources can be recovered in one turn. The audit deliberately scans
+history and rechecks old masks; it is not a runtime index or a latency test.
+
+Tests also reopen JSONL and SQLite before and after source save with external
+fixture provenance. These are normal save boundaries, not crash injection.
+Remaining before exposure: native origin and live-ID reservation, transactional
+screening and authority changes, bounded indexing, per-turn budgets and pins,
+full reader registration, and the cross-surface traces in `bd-97nmy`. Neither
+this replay nor the latency results show that a model will notice, retrieve
+or use the right evidence. No live provider or default change.
+
 ## Review and validation boundary
 
 The [replay](../../examples/adaptive_context.rs) feeds scripted messages to
@@ -275,6 +340,14 @@ quality claim or default change without those checks and the later model-
 specific trial. Do not relax eligibility to improve the score.
 
 ## Verification
+
+**Eligibility and recovery.** Shared `scripts/verify_local.sh` run
+`pi-verify-local.s9dh44rp` passed all seven lanes on `7887af22f` plus this
+experiment and concurrent resource work (45,473 passed, zero failed, 40
+ignored). All 11 adaptive example tests passed. The test suite exercises
+the first tool-heavy case and all controls for recovery; the separate
+`recovery` command above exercises all 15 scenarios. The earlier unrelated
+PageDown timeout (`bd-kca9e`) passed in both subsequent test runs.
 
 **Deferred follow-up.** A third series after the build ended (same binary
 and method) reproduced the pattern: short paired +0.14 ms, +0.04 MiB;
