@@ -690,8 +690,9 @@ impl SessionIndex {
         // upstream TS pi locks with `proper-lockfile`. Use the directory-based
         // protocol (see `crate::file_lock`) so the two interoperate.
         let wait = PersistenceTimer::start("session_index_lock");
-        let _lock = crate::file_lock::DirLock::acquire(&self.lock_path, SESSION_INDEX_LOCK_TIMEOUT)
-            .map_err(|e| Error::session(format!("session index lock: {e}")))?;
+        let _lock =
+            crate::file_lock::DirLock::acquire_index(&self.lock_path, SESSION_INDEX_LOCK_TIMEOUT)
+                .map_err(|e| Error::session(format!("session index lock: {e}")))?;
         drop(wait);
 
         // Opens with strict multi-process refusal and a 5s busy timeout.

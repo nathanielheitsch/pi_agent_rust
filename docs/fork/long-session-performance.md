@@ -811,3 +811,146 @@ the benchmarked sources. `scripts/verify_local.sh` passed all seven lanes
 40 ignored. The new tests check that a failed sync neither replaces nor
 evicts the previous index row, and that a new process sees the correct
 session ID and count immediately after both the first save and an append.
+
+## Concurrent Pi clients and the Pi Core experiment — bd-kskok
+
+**Decision:** change retry timing only for the shared session index. Keep the
+four-worker runtime and local token counting in Pi. The optional token service
+is a synthetic benchmark, not an installed daemon. No session, provider,
+permission, credential, tool or workspace state moves into it.
+
+### Why not put the database in a daemon?
+
+The normal JSONL file is authoritative. Its generation counter helps detect
+gaps in the shared SQLite discovery index. An index update takes a directory
+lock compatible with TypeScript Pi, opens the database, updates the row and
+closes inside the lock. This is not one resident index connection per agent.
+The optional SQLite transcript backend is a separate concern.
+
+At 20 writers a separate traced run measured p95 **535 ms waiting for the
+index lock**, 171 ms for generation bookkeeping, 8 ms to open the database
+and 16 ms for commit. These are not additive. Reusing connections alone
+would miss the dominant delay. The old deterministic retry sequence left
+contenders sleeping up to 240 ms between attempts. Index callers now wait
+4–12 ms with independent jitter for the first 64 conflicts, then revert to
+the slow cadence for long holds. No extra polling on uncontended acquisition.
+Other locks, exclusivity, stale recovery, heartbeat, timeouts, JSONL sync,
+generation checks, transaction scope and FULL commit policy are unchanged.
+
+| Writers | Save median, old → new (ms) | Save p95, old → new (ms) | p95 reduction |
+| ---: | ---: | ---: | ---: |
+| 5 | 84.7 → 84.6 | 197.9 → 129.8 | 34% |
+| 10 | 169.7 → 154.2 | 394.6 → 221.1 | 44% |
+| 15 | 255.2 → 221.9 | 637.9 → 354.4 | 44% |
+| 20 | 325.9 → 263.9 | 870.1 → 398.2 | 54% |
+
+Four paired trials per size, alternating order, two shared and two distinct
+working-directory layouts, one common sessions root per arm. Three synchronized
+one-message saves per client, with one client verifying the complete index
+after **each** barrier and all transcript IDs and message counts checked on
+disk at the end. Timings are inside each process, excluding pipe delivery and
+the verification query. Pooled nearest-rank p95, 60–240 saves per arm above.
+All four 20-client p95s were lower (351–419 vs 626–1,057 ms). Faster polling
+can cost CPU: average total client CPU including verification rose 142 → 150 ms
+at five and fell 806 → 753 ms at twenty. No claim of a universal CPU win.
+
+The four single-writer trials were noisy (combined median 14.9 → 18.3 ms).
+In 32 additional alternating pairs the median first save was 45.02 → 43.31 ms
+and append was 13.93 → 13.91 ms. Treat solo performance as unchanged.
+
+### Runtime and startup
+
+Actual optimized Rust RPC processes, synthetic model, no network, no tools
+executed. First successful `get_state` response, not time to model output.
+The sandbox denied stored auth access; the fixture passed an explicit dummy
+key. The table shows one shared-directory wave per size with default workers,
+0.4 s settling then 3 s idle. Footprint is the sum of macOS per-process
+physical footprints, **not** summed RSS, exact unique pages or peak memory.
+
+| Clients | Footprint (MiB) | Threads | CPU ms/s | Interrupt wakes/s | Median ready (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 35.7 | 11 | 9.5 | 677 | 49 |
+| 5 | 180.3 | 55 | 49.3 | 3,399 | 54 |
+| 10 | 355.4 | 109 | 140.9 | 6,810 | 52 |
+| 15 | 525.2 | 159 | 122.1 | 10,253 | 54 |
+| 20 | 701.4 | 212 | 265.8 | 13,590 | 50 |
+
+At 20, two workers gave 174 threads and 697 MiB; one gave 157 and 693 MiB.
+Interrupt wakes stayed above 13,500/s. Across separate working directories
+default CPU was only 145 ms/s, so do not infer CPU savings from thread count.
+The experimental override was removed. Attribute wakeups before changing
+runtime scheduling or risking cancellation latency (`bd-bdo72`).
+
+In a second experiment each new process waited for its predecessor to be
+ready. Four paired 20-process waves per mode, alternating arm order, default
+workers. Median for clients 2–20: 30.34 → 30.04 ms with saving enabled and
+30.03 → 29.77 ms with `--no-session`. No prompt or save in this probe. First
+launch varied from 36 to 548 ms; caches were not flushed. Neither the 20%
+warm startup nor the 30% idle CPU goal is demonstrated.
+
+### Pi Core: shared tokenizer, benchmark only
+
+`session_workload_bench --mode fleet --session <root>` requires a fresh, short,
+private directory, shared only by clients in the same experiment. Never point
+this at a real profile. Start N copies in isolated synthetic environments. Wait
+for each JSON `ready` line. Send `save` to all, flush, collect all JSON replies,
+then `list` on one client; repeat three times. For tracing only, set
+`RUST_LOG=pi_persistence=trace`. Send `o200k` four times, then `cl100k` four
+times, with a barrier after each command. Each reply includes microseconds,
+count, bytes and the helper PID or null. Send `quit` to each and wait for exit.
+
+On macOS/Linux, set `PI_BENCH_CORE=1` **only on the example** for the shared
+arm. Binding a versioned Unix socket elects the launcher on first demand; it
+passes the listener across exec with an empty environment. Both ends verify
+the effective UID. Up to 32 connections, one thread each, 8 KiB maximum frame,
+no response cache. No TCP listener. The connection is the lease; after the
+last disconnect the helper exits after about two seconds. A failed request
+pins that client to local counting. The disposable directory can retain a
+socket after exit: never unlink or take over a path of unknown ownership.
+Use a new root per arm. An initial run exposed a bind-before-listen race;
+the client now retries refusal for up to 31 ms of sleeps before falling back.
+
+| Clients | Both tables local (MiB) | Shared, including helper (MiB) |
+| ---: | ---: | ---: |
+| 1 | 60.6–62.6 | 63.9–64.3 |
+| 5 | 312.9–313.4 | 89.1–89.5 |
+| 10 | 611.6–615.7 | 122.3 |
+| 15 | 928.9–935.5 | 150.9–151.4 |
+| 20 | 1,241.7–1,241.8 | 181.6–184.0 |
+
+Two runs per arm and size, opposing order, shared and split working directories.
+These are small synthetic session clients **after both tables were used**,
+not the idle CLI above. The 4,112-byte mixed source/Unicode fixture counted
+1,142 and 1,143 ordinary tokens respectively in both arms. At 20, first O200k
+count medians fell from 152–156 to 103–116 ms, but warm medians rose from
+0.34 to 1.49–1.63 ms; warm Cl100k rose from 0.50 to 2.08–2.20 ms.
+The shared arm used 62 threads versus 40. All ten helper exits were checked;
+a separate forced helper failure left both clients able to count locally and
+read the expected index. This is not evidence for sharing real session text.
+
+Pi already avoids loading exact tables below many compaction thresholds.
+The pinned tokenizer uses heap maps and compiled regexes, not a directly
+mappable immutable image. Before considering deployment, measure batched
+counts on representative compaction workloads, authenticate build/profile
+identity, bound connect and whole-request time, test stale endpoint recovery,
+and verify isolation and process cleanup beyond a trusted fixture (`bd-30ao6`).
+Do not pool MCP, language servers, HTTP clients or credentials on this evidence.
+
+### Evidence and limits
+
+Apple Silicon, pinned nightly, optimized local builds from `7887af22f` plus
+the recorded worktree changes. Common checkout including concurrent adaptive
+context work. The save comparisons use the same synthetic client protocol;
+the token comparison uses one binary with sharing off/on. Source and executable
+hashes, driver scripts, stderr, PID and sample receipts are in the private
+`~/orca/archives/pi_agent_rust/pi-core-CELdomrJ/` archive (`initial`, `idle`,
+`saves`, `confirm`, `sequential`, `finalAB`). `tokenAB` before the final
+framing, visibility and test cleanup showed the same tradeoff. The earlier
+failed launch is excluded. Separate directories mimic worktree layout, not
+full Orca or live-provider activity. No result here measures inference, active
+tool peaks, or cross-platform speedups.
+
+Final `scripts/verify_local.sh` run `pi-verify-local.s9dh44rp` passed all
+seven lanes (45,473 reported passes, zero failures, 40 ignored), including
+lock exclusion and retry bounds, explicit fleet root, protocol rejection,
+disconnect fallback, both token tables and idle shutdown.

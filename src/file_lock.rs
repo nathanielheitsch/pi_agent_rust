@@ -273,8 +273,7 @@ fn refresh_identity_at(lock_handle: &File) -> io::Result<LockIdentity> {
     lock_identity(&lock_handle.metadata()?)
 }
 
-/// Exponential backoff with light jitter, capped, mirroring the previous
-/// `fs4`-based retry loops in this crate.
+/// Deterministic exponential backoff for general-purpose locks.
 fn backoff(attempt: u32) -> Duration {
     let base_ms: u64 = 10;
     let cap_ms: u64 = 500;
@@ -284,6 +283,17 @@ fn backoff(attempt: u32) -> Duration {
         .min(cap_ms);
     let jitter = (sleep_ms / 4).max(1);
     Duration::from_millis(sleep_ms / 2 + jitter)
+}
+
+/// Short index transactions often finish while a whole wave of writers is
+/// asleep. Spread the retries instead of waking everyone at the same 240 ms
+/// cap. Resume slow polling for a prolonged hold (migration, rescan or crash).
+fn index_backoff(attempt: u32) -> Duration {
+    if attempt >= 64 {
+        return backoff(attempt);
+    }
+    let jitter = getrandom::u32().unwrap_or(attempt) % 8_001;
+    Duration::from_micros(4_000 + u64::from(jitter))
 }
 
 /// A held directory lock. Releases (`rmdir`) on drop.
@@ -309,7 +319,11 @@ impl DirLock {
     /// Semantics match proper-lockfile: `mkdir` to acquire; on `EEXIST`, reclaim
     /// the lock if its mtime is stale, otherwise wait and retry until `timeout`.
     pub fn acquire(lock_path: &Path, timeout: Duration) -> io::Result<Self> {
-        Self::acquire_with_timing(lock_path, timeout, STALE, UPDATE)
+        Self::acquire_with_timing(lock_path, timeout, STALE, UPDATE, backoff)
+    }
+
+    pub(crate) fn acquire_index(lock_path: &Path, timeout: Duration) -> io::Result<Self> {
+        Self::acquire_with_timing(lock_path, timeout, STALE, UPDATE, index_backoff)
     }
 
     fn acquire_with_timing(
@@ -317,6 +331,7 @@ impl DirLock {
         timeout: Duration,
         stale: Duration,
         update: Duration,
+        retry_delay: fn(u32) -> Duration,
     ) -> io::Result<Self> {
         if let Some(parent) = lock_path.parent()
             && !parent.as_os_str().is_empty()
@@ -360,7 +375,7 @@ impl DirLock {
                     format!("timed out waiting for lock at {}", lock_path.display()),
                 ));
             }
-            std::thread::sleep(backoff(attempt));
+            std::thread::sleep(retry_delay(attempt));
             attempt = attempt.saturating_add(1);
         }
     }
@@ -712,6 +727,26 @@ mod tests {
     }
 
     #[test]
+    fn index_retry_is_bounded_and_respects_general_lock() -> io::Result<()> {
+        for attempt in 0..64 {
+            let delay = index_backoff(attempt);
+            assert!((Duration::from_millis(4)..=Duration::from_millis(12)).contains(&delay));
+        }
+        assert_eq!(index_backoff(64), backoff(64));
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session-index.lock");
+        let held = DirLock::acquire(&path, Duration::from_secs(1))?;
+        let blocked = DirLock::acquire_index(&path, Duration::from_millis(25));
+        assert_eq!(
+            blocked.err().map(|err| err.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        drop(held);
+        let _guard = DirLock::acquire_index(&path, Duration::from_secs(1))?;
+        Ok(())
+    }
+
+    #[test]
     fn heartbeat_prevents_reclaiming_a_live_long_held_lock() {
         let dir = tempfile::tempdir().expect("tempdir");
         let lp = dir.path().join("session-index.lock");
@@ -720,6 +755,7 @@ mod tests {
             Duration::from_secs(1),
             Duration::from_millis(180),
             Duration::from_millis(40),
+            backoff,
         )
         .expect("first acquire");
 
@@ -729,6 +765,7 @@ mod tests {
             Duration::from_millis(120),
             Duration::from_millis(180),
             Duration::from_millis(40),
+            backoff,
         )
         .expect_err("a refreshed live lock must not be reclaimed");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);

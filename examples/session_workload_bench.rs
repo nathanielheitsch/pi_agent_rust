@@ -5,8 +5,24 @@
 //!   compactions, extension activity, slash-like state changes, forks, and exports.
 //! - `index`: save two new sessions, save `--append` more messages one at a time,
 //!   then query the index twice. Always uses a temporary root, not `--session`.
+//! - `fleet`: synthetic cross-process fleet client. Requires explicit
+//!   `--session <existing-directory>` as the shared sessions root (never a
+//!   default user root); speaks a stdin/stdout JSON-line protocol driven by
+//!   an external driver, with one `Session::create_with_dir` per process.
+//!   Set `PI_BENCH_CORE=1` on macOS/Linux to share exact token tables in
+//!   a fresh, private fleet root. This never changes the installed CLI.
+
+#![cfg_attr(
+    any(target_os = "macos", target_os = "linux"),
+    feature(peer_credentials_unix_socket)
+)]
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "session_workload_bench/core.rs"]
+mod token_core;
 
 use std::fmt::Write as _;
+use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -23,6 +39,7 @@ enum Mode {
     PrepareRealistic,
     WorkloadRealistic,
     Index,
+    Fleet,
 }
 
 #[derive(Debug, Clone)]
@@ -60,8 +77,12 @@ struct Report {
 }
 
 fn parse_args() -> Result<Args> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args> {
     let mut mode = Mode::Workload;
-    let mut session_path = PathBuf::from("/tmp/pi_session_bench/rust_large_session.jsonl");
+    let mut session_path = None;
     let mut messages = 5_000usize;
     let mut append = 10usize;
     let mut target_tokens = 0usize;
@@ -71,7 +92,6 @@ fn parse_args() -> Result<Args> {
     let mut forks = 0usize;
     let mut exports = 0usize;
 
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--mode" => {
@@ -82,16 +102,17 @@ fn parse_args() -> Result<Args> {
                     "prepare-realistic" => Mode::PrepareRealistic,
                     "workload-realistic" => Mode::WorkloadRealistic,
                     "index" => Mode::Index,
+                    "fleet" => Mode::Fleet,
                     _ => {
                         return Err(pi::Error::session(
-                            "invalid --mode; use prepare|workload|prepare-realistic|workload-realistic|index",
+                            "invalid --mode; use prepare|workload|prepare-realistic|workload-realistic|index|fleet",
                         ));
                     }
                 };
             }
             "--session" => {
                 let value = next_arg_value(&mut args, "--session")?;
-                session_path = PathBuf::from(value);
+                session_path = Some(PathBuf::from(value));
             }
             "--messages" => messages = parse_usize_flag(&mut args, "--messages")?,
             "--append" => append = parse_usize_flag(&mut args, "--append")?,
@@ -105,6 +126,13 @@ fn parse_args() -> Result<Args> {
         }
     }
 
+    let session_path = match session_path {
+        Some(path) => path,
+        None if mode == Mode::Fleet => {
+            return Err(pi::Error::session("fleet needs --session <dir>"));
+        }
+        None => PathBuf::from("/tmp/pi_session_bench/rust_large_session.jsonl"),
+    };
     Ok(Args {
         mode,
         session_path,
@@ -146,6 +174,7 @@ const fn mode_to_str(mode: &Mode) -> &'static str {
         Mode::PrepareRealistic => "prepare-realistic",
         Mode::WorkloadRealistic => "workload-realistic",
         Mode::Index => "index",
+        Mode::Fleet => "fleet",
     }
 }
 
@@ -154,6 +183,7 @@ const fn scenario_for_mode(mode: &Mode) -> &'static str {
         Mode::Prepare | Mode::Workload => "synthetic",
         Mode::PrepareRealistic | Mode::WorkloadRealistic => "realistic",
         Mode::Index => "index",
+        Mode::Fleet => "fleet",
     }
 }
 
@@ -378,9 +408,7 @@ fn seed_realistic_session(session: &mut Session, args: &Args) {
     }
 }
 
-// Use a private sessions root even if the invoking shell points at a real profile.
-// Time the same filtered index query the picker uses, not terminal rendering.
-fn run_index(append: usize) -> Result<()> {
+fn init_persistence_trace() {
     if std::env::var("RUST_LOG").as_deref() == Ok("pi_persistence=trace") {
         tracing_subscriber::fmt()
             .with_env_filter("pi_persistence=trace")
@@ -388,6 +416,11 @@ fn run_index(append: usize) -> Result<()> {
             .with_ansi(false)
             .init();
     }
+}
+
+// Time the same filtered index query the picker uses, not terminal rendering.
+fn run_index(append: usize) -> Result<()> {
+    init_persistence_trace();
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;
     let index = pi::session_index::SessionIndex::for_sessions_root(&root);
@@ -435,10 +468,112 @@ fn run_index(append: usize) -> Result<()> {
     Ok(())
 }
 
+/// Fixed ~4 KiB mixed source/text corpus for the fleet token-count commands.
+/// Includes Unicode and literal special-token strings that must be counted as
+/// ordinary text, never collapsed into control tokens.
+fn fleet_corpus() -> String {
+    let mut corpus = String::from(
+        "fn main() { let greeting = \"héllo wörld 漢字 ñ o_O 🦀\"; }\n\
+         Mixed prose with literal special-token strings: <|endoftext|> and <|file_separator|> stay ordinary text.\n",
+    );
+    let mut idx = 0usize;
+    while corpus.len() < 4096 {
+        let _ = writeln!(
+            corpus,
+            "segment {idx}: cargo build --release; async {{}}; commenté àéîõü 中文字"
+        );
+        idx += 1;
+    }
+    corpus
+}
+
+/// Each client owns one session; the parent coordinates operations with line barriers.
+fn run_fleet(root: &Path) -> Result<()> {
+    init_persistence_trace();
+    if !root.is_dir() {
+        return Err(pi::Error::session(format!(
+            "--session for fleet mode must be an existing directory: {}",
+            root.display()
+        )));
+    }
+    let mut session = Session::create_with_dir(Some(root.to_path_buf()));
+    let index = pi::session_index::SessionIndex::for_sessions_root(root);
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .map_err(|err| pi::Error::session(format!("runtime init failed: {err}")))?;
+    let corpus = fleet_corpus();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let mut core =
+        (std::env::var("PI_BENCH_CORE").as_deref() == Ok("1")).then(token_core::Client::default);
+    let mut output = std::io::stdout().lock();
+    let mut emit = |value: serde_json::Value| -> Result<()> {
+        writeln!(output, "{value}")?;
+        output.flush()?;
+        Ok(())
+    };
+    emit(json!({"op": "ready", "id": session.header.id}))?;
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        let command = line.trim();
+        let start = Instant::now();
+        let mut reply = match command {
+            "save" => {
+                append_user_messages(&mut session, 1, "fleet", 12);
+                runtime.block_on(session.save())?;
+                json!({"count": session.entries.len()})
+            }
+            "list" => {
+                let mut rows = std::collections::BTreeMap::new();
+                for row in index.list_sessions(None)? {
+                    if rows.insert(row.id, row.message_count).is_some() {
+                        return Err(pi::Error::session("duplicate session id in index"));
+                    }
+                }
+                json!({"rows": rows})
+            }
+            "o200k" | "cl100k" => {
+                let table = if command == "o200k" {
+                    pi::token_count::TokenTable::O200k
+                } else {
+                    pi::token_count::TokenTable::Cl100k
+                };
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let shared = core
+                    .as_mut()
+                    .and_then(|client| client.count(root, &corpus, table));
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                let shared: Option<(u64, u32)> = None;
+                let tokens = shared.map_or_else(
+                    || pi::token_count::active_counter().count(&corpus, table),
+                    |(tokens, _)| tokens,
+                );
+                json!({"tokens": tokens, "bytes": corpus.len(), "core": shared.map(|v| v.1)})
+            }
+            "quit" => json!({}),
+            _ => return Err(pi::Error::session("unknown fleet command")),
+        };
+        let fields = reply
+            .as_object_mut()
+            .ok_or_else(|| pi::Error::session("expected a fleet reply object"))?;
+        fields.insert("us".into(), json!(start.elapsed().as_micros()));
+        fields.insert("op".into(), json!(command));
+        emit(reply)?;
+        if command == "quit" {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if std::env::args_os().nth(1).as_deref() == Some("--bench-token-listener".as_ref()) {
+        return token_core::run().map_err(Into::into);
+    }
     let args = parse_args()?;
     let prepare = match args.mode {
         Mode::Index => return run_index(args.append),
+        Mode::Fleet => return run_fleet(&args.session_path),
         Mode::Prepare | Mode::PrepareRealistic => true,
         Mode::Workload | Mode::WorkloadRealistic => false,
     };
@@ -545,5 +680,28 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("session_workload_bench error: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod fleet_tests {
+    use super::*;
+
+    #[test]
+    fn fleet_requires_a_root_even_with_default_workload_path() -> Result<()> {
+        let flags = ["--mode", "fleet"];
+        if parse_args_from(flags.into_iter().map(String::from)).is_ok() {
+            return Err(pi::Error::session("fleet accepted an implicit root"));
+        }
+        let args = parse_args_from(
+            flags
+                .into_iter()
+                .chain(["--session", "private"])
+                .map(String::from),
+        )?;
+        if args.session_path != Path::new("private") {
+            return Err(pi::Error::session("fleet ignored the explicit root"));
+        }
+        Ok(())
     }
 }
