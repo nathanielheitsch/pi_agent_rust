@@ -1229,3 +1229,172 @@ Private evidence: `~/orca/archives/pi_agent_rust/fleet-next-FEJIjAgW/`
 `stream`, `diag.patch`, `burst5.py`, `finalAB`, `metrics.py`, `focused.log`).
 Binary and input hashes: sibling `pi-core-CELdomrJ/` directories
 `idle8candidate`, `fleet5diag` and `fleet5final`. No deployment or release.
+
+## Concurrent session index attribution — bd-p8ecl
+
+**The common shared-index case waits for exclusivity, not a connection.**
+This is an attribution experiment, not a before/after optimization. Same
+optimized Apple Silicon `fleet5final` Pi as the compaction candidate above
+(SHA-256 `5f6a301d49891ed96d7790bfad5158bc3e135ecef678054735fc34a9ac0461d8`).
+20 synchronized clients, each with its own work directory, fixture provider,
+profile and saved JSONL session. Only the sessions root is shared in the
+shared arms. Fresh means empty, warm means one completed and resumed workflow
+per root before the wave. Four randomized blocks (seed 329), 80 measured
+sessions per condition. Local replay, no inference; tracing enabled throughout.
+The headless RPC driver checked tool schema, read + two anchored edits, final
+bytes, saved messages, restart identity and the resumed sentinel exchange.
+Excluded a pilot with a zero-RSS sample during process launch. The new sampler
+re-reads such samples up to ten times at 5 ms before rejecting the run.
+
+| Sessions root | Edit to idle ms p50 / p95 | Index lock ms | Connect ms | Schema ms | Resume prompt to idle ms p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Private, fresh | 864 / 971 | 40 | 354 | 60 | 258 / 284 |
+| Private, warm | 510 / 625 | 42 | 2.1 | 0.8 | 286 / 321 |
+| Shared, fresh | 742 / 873 | 518 | 2.2 | 0.8 | 434 / 561 |
+| Shared, warm | 675 / 857 | 418 | 2.3 | 0.8 | 415 / 560 |
+
+Phase columns are medians of per-client sums over the edit turn. They overlap
+with other work. Lock includes acquisition and heartbeat setup, not just sleep.
+Only one client creates a shared database; a median hides that first open
+but includes other clients waiting behind it. Pre-seeding is **not free**.
+
+After each wave, checked a copy of each quiescent database and WAL with
+SQLite quick_check, matched every path, ID, cwd, message count and byte
+size against JSONL, and checked four generation increments per session,
+no fabricated complete-scan generation and no stranded index lock. Five
+additional sandboxes denied database creation on the first turn only. All
+five saved and resumed the same session, repaired the row and retained the
+two extra invalidation increments from failed writes. No lock, sync, commit
+or recovery policy changed.
+
+The same pattern held when **both profile and sessions root** were shared:
+three more alternating fresh/warm pairs, 60 clients per condition. All 120
+measured workflows passed the same checks. A common local provider router
+used unique synthetic request keys; do not pool these times with the private
+profile experiment. Median edit was 787 / 698 ms fresh / warm; lock
+570 / 439 ms, connection 2.4 / 2.3 ms. The next useful split is lock-holder
+time (including any wait for JSONL sync) versus gaps between holders.
+
+### RPC scheduling — bd-nei8h
+
+The optimized diagnostic binary at `e9463372f` plus temporary probes timed
+line read, return from the existing send helper, entry to the poll that
+returned Ready, and its return. We wrapped the actual pinned receive future;
+no additional poll, timer or wake. All stage intervals are same-process
+Instant differences. A receive can race the sender returning. The gap is
+not a direct kernel scheduler measurement. No instrumentation remains.
+
+Four alternating pairs, one or twenty clients, 100 quiet bursts per wave,
+one outstanding get_state per client, rotating send order, 20 ms between
+bursts. Median of wave p95s in ms for the last responder. Columns are
+independent quantiles. The uninstrumented control is the earlier
+`fleet5final` build; these are attribution checks, not a speedup claim.
+
+| Clients | Whole burst control / traced | Read → send return | Send return → ready poll entry | Ready poll duration |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.681 / 0.737 | 0.030 | 0.036 | 0.010 |
+| 20 | 3.507 / 3.584 | 0.019 | 2.108 | 0.005 |
+
+All 16,800 burst replies matched ID and session. Idle interrupt wakeups/s
+were 4 single and about 80 across twenty for both builds. Every client
+acknowledged idle abort, answered a subsequent state request and exited on
+EOF. Three active aborts per arm while the loopback provider withheld its
+response all yielded an aborted assistant, the original idle session and
+clean EOF; the provider can see a broken pipe after cancellation. No reason
+here to replace the queue or bring back 1 ms idle polling.
+
+### Repeated exact compaction checks — bd-gbekv
+
+Three real saved RPC sessions using scripted text responses, **not** a sample
+of user histories. Eleven consecutive prompts per session. Checked the full
+message prefix at the provider on every request, streamed text, stable session
+identity and saved assistant usage. With the same temporary build, recorded
+numeric bounds and exact estimator calls. At a 111,616-token threshold:
+
+- Short, no usage: no exact calls. Long, with synthetic nonzero usage:
+  no exact calls either.
+- Long, no usage: 270 repeated lines per response (about 18.6 kB).
+  After turn six the byte bound reached 111,846 while exact usage was
+  only 21,078 tokens. Eleven exact calls covered six different histories.
+  The 12, 14, 16, 18 and 20-message prefixes each appeared twice, at
+  RPC finalization and before the next prompt. The last 22-message
+  prefix appeared once. No threshold crossing by exact count or summary.
+
+This establishes a duplicate-work case, not a 45% user latency saving.
+A message count, mutable entry ID, leaf ID or digest alone cannot prove
+identity. Before retaining anything, require an exact immutable snapshot or
+a mutation witness covering in-place edits, branches, usage and provider
+changes, attachments, folds and compaction. Overflow still needs its own
+forced decision. No text, counts or decisions retained across requests.
+
+### Packed ordinary token counting — bd-ez6b2
+
+**Promising standalone Rust experiment, not the Pi binary.** The comparison
+used tiktoken-rs 0.12.1 singleton count_ordinary versus a safe Rust counter
+with the same regular expressions (fancy-regex 0.19.2), a packed ordinary
+rank table and count-only adjacent merges. No special token interpretation.
+The packed bytes are compiled in with include_bytes, not mapped unsafely.
+This version buckets by the high 18 / 17 bits of a 32-bit FNV-1a hash,
+uses a little-endian u32 offset directory with one terminal offset, and
+stores a one-byte length, three-byte rank and raw key per entry. Always
+compare the bytes. O200k / Cl100k blobs were 3,246,242 / 1,569,146 bytes.
+A lookup examines at most **seven** entries in either pinned asset, instead
+of up to 178 in the earlier linear-probe test. No claim about future assets.
+
+Short pieces (up to 96 bytes) use a stack array, merging lowest rank first,
+ties leftmost. Longer pieces use a linked sequence and a min-heap. The first
+prototype queued rank plus three positions. In 12 shuffled solo triples it
+lost every 32 KiB repeated-letter comparison. Keeping only rank and left
+position, validating the current rank at pop and invalidating removed nodes
+reversed all 24 comparisons across both tables. The same rank at a live
+position cannot denote a longer byte string in a one-to-one vocabulary.
+
+Each version matched all **318,319** ordinary count comparisons: 208,636
+O200k and 109,683 Cl100k. Included every individually valid UTF-8 ordinary
+key, literals such as <|endoftext|>, combining marks, whitespace, repeated
+pieces and 10,000 seeded cases per family. Also checked all 300,254 raw
+keys by rank and the same number of constructed misses. This is differential
+evidence, not proof over arbitrary input.
+
+Four alternating pairs of 20 fresh processes, pinned nightly, offline Cargo,
+release profile (z, LTO, one codegen unit). Medians across waves of sums
+for physical footprint or within-wave client medians for time. Both arms
+used the same payload, loading O200k then Cl100k. First call includes regex
+and table initialization plus counting about 4 KiB of code. Footprint
+samples follow warm counts, not simultaneous peak RSS or a system memory
+meter. File-backed pages still consume memory.
+
+| Standalone 20-process benchmark | Current | Revised packed |
+| --- | ---: | ---: |
+| Ready, MiB | 28.5 | 28.5 |
+| After O200k, MiB | 997.3 | 128.2 |
+| After both, MiB | 1,216.0 | 146.8 |
+| First O200k call, ms | 134.94 | 3.62 |
+| First Cl100k call, ms | 52.31 | 2.48 |
+| Stripped executable, bytes | 6,533,776 | 6,021,488 |
+
+Warm solo medians in µs, 12 trials, eight counts per observation:
+
+| Input | O200k current → revised | Cl100k current → revised |
+| --- | ---: | ---: |
+| Code | 311 → 312 | 602 → 628 |
+| Mixed Unicode | 396 → 330 | 663 → 606 |
+| 32 KiB repeated letter | 4,693 → 4,545 | 4,718 → 4,493 |
+| Whitespace and punctuation | 1,004 → 965 | 1,637 → 1,625 |
+| Mixed identifier | 305 → 305 | 566 → 573 |
+
+Warm performance is mixed. In particular, Cl100k code also went from 680 to
+766 µs in the 20-process test. Test concurrent calls *inside* one process,
+pathological inputs, build cost and actual Pi sessions before replacing the
+library. An integration candidate could generate the blobs in OUT_DIR from
+a pinned build dependency, checking all ordinary ranks without using a local
+Cargo registry path or a runtime network fetch. No production change to
+token counting or token budgets.
+
+Local probe archive: `~/orca/archives/pi_agent_rust/fleet-follow-5Vdf8as6/`
+(index.py, profile.py, recover.py, verified, profiles, recovered, diag.patch,
+bursts.py, bursts, abort.py, cancellation, plans.py, repeated2, pack.py,
+Cargo.lock, src/main.rs, compile.py, heap, compare2, solo, compute.py).
+The diagnostic binary and clean rebuild are under sibling
+`pi-core-CELdomrJ/{follow6diag,follow6clean}`. No private user sessions,
+live inference or deployment.
