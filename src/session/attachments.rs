@@ -401,7 +401,13 @@ impl Write for EntryFingerprint {
 /// never an entry ID or a replacement for validating authoritative blob bytes.
 pub(super) fn native_entry_fingerprint(entry: &SessionEntry) -> Result<[u8; 32]> {
     let mut writer = EntryFingerprint::default();
-    serde_json::to_writer(&mut writer, entry)?;
+    // Coalesce serde's many punctuation and field-name writes into a
+    // bounded digest update. Large strings still stream directly through.
+    {
+        let mut buffered = std::io::BufWriter::with_capacity(1024, &mut writer);
+        serde_json::to_writer(&mut buffered, entry)?;
+        buffered.flush()?;
+    }
     Ok(writer.digest.finalize().into())
 }
 
@@ -593,20 +599,22 @@ impl StoredEntry {
     /// only the ID-less row being normalized, preserving the existing collision
     /// order, and discard its bytes before advancing to the next row.
     pub(super) fn normalize_and_validate(entries: &mut [Self], source: &Path) -> Result<()> {
-        let mut existing = entries
-            .iter()
-            .filter_map(|entry| entry.base().id.clone())
-            .collect::<std::collections::HashSet<_>>();
-        for stored in entries.iter_mut() {
-            if stored.base().id.is_none() {
-                let id = if stored.references.0.is_empty() {
-                    super::generate_loaded_entry_id(&stored.entry, &existing)
-                } else {
-                    let hydrated = stored.hydrate_for_legacy_id(source)?;
-                    super::generate_loaded_entry_id(&hydrated, &existing)
-                };
-                stored.entry.base_mut().id = Some(id.clone());
-                existing.insert(id);
+        if entries.iter().any(|entry| entry.base().id.is_none()) {
+            let mut existing = entries
+                .iter()
+                .filter_map(|entry| entry.base().id.clone())
+                .collect::<std::collections::HashSet<_>>();
+            for stored in entries.iter_mut() {
+                if stored.base().id.is_none() {
+                    let id = if stored.references.0.is_empty() {
+                        super::generate_loaded_entry_id(&stored.entry, &existing)
+                    } else {
+                        let hydrated = stored.hydrate_for_legacy_id(source)?;
+                        super::generate_loaded_entry_id(&hydrated, &existing)
+                    };
+                    stored.entry.base_mut().id = Some(id.clone());
+                    existing.insert(id);
+                }
             }
         }
         let bases = entries.iter().map(Self::base).collect::<Vec<_>>();

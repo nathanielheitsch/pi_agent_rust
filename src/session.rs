@@ -1744,6 +1744,15 @@ impl JsonlAppendOutcome {
     /// The writer never owns the caller's complete history. Until its receipt
     /// is accepted, cancellation therefore leaves every in-memory byte intact.
     fn accept(self, current: &mut Vec<SessionEntry>) -> Result<(SessionHeader, Vec<SessionEntry>)> {
+        // In the single-writer case the receipt proves every position is
+        // present exactly once, in order. Keep the caller's allocation.
+        if self.entries.len() == current.len()
+            && self.entries.iter().enumerate().all(
+                |(i, entry)| matches!(entry, JsonlPersistedEntry::Reuse(position) if *position == i),
+            )
+        {
+            return Ok((self.header, std::mem::take(current)));
+        }
         let mut reused = HashSet::new();
         for entry in &self.entries {
             if let JsonlPersistedEntry::Reuse(position) = entry
@@ -1776,6 +1785,8 @@ impl JsonlAppendOutcome {
 async fn jsonl_reusable_entries(
     entries: &[SessionEntry],
 ) -> Result<HashMap<String, JsonlReusableEntry>> {
+    let _timer = PersistenceTimer::start("jsonl_append_fingerprint");
+    let mut slice = Instant::now();
     let mut reusable = HashMap::with_capacity(entries.len());
     for (position, entry) in entries.iter().enumerate() {
         let id = entry
@@ -1788,10 +1799,13 @@ async fn jsonl_reusable_entries(
                 fingerprint: attachments::native_entry_fingerprint(entry)?,
             },
         );
-        // Public entries can be mutated in place, so cached IDs or allocation
-        // addresses cannot prove payload equality. Yield between bounded rows
-        // while inspecting the caller's data, before admitting a disk writer.
-        asupersync::runtime::yield_now().await;
+        // A row can be large, so check the time budget after each one.
+        // Batch small rows without losing the final pre-writer yield.
+        if position + 1 == entries.len() || slice.elapsed() >= std::time::Duration::from_micros(250)
+        {
+            asupersync::runtime::yield_now().await;
+            slice = Instant::now();
+        }
     }
     Ok(reusable)
 }
@@ -2254,16 +2268,29 @@ fn validate_session_entry_graph_inner(
 /// shares this validator without cloning or hydrating conversation payloads.
 fn validate_entry_base_graph(entries: &[&EntryBase], allow_missing_parents: bool) -> Result<()> {
     let mut positions = HashMap::with_capacity(entries.len());
+    let mut parent_first = true;
     for (index, entry) in entries.iter().enumerate() {
         let id = entry
             .id
             .as_ref()
             .ok_or_else(|| Error::session("session entry is missing its ID"))?;
+        // Check before inserting this ID: a self-link is not a prior parent.
+        parent_first = parent_first
+            && entry
+                .parent_id
+                .as_deref()
+                .is_none_or(|parent| positions.contains_key(parent));
         if positions.insert(id.as_str(), index).is_some() {
             return Err(Error::session(format!(
                 "session contains duplicate entry ID {id}"
             )));
         }
+    }
+
+    // Every edge strictly decreases the row number. Forward references
+    // (including valid out-of-order files) still need the general check.
+    if parent_first {
+        return Ok(());
     }
 
     let mut indegree = vec![0_u8; entries.len()];
@@ -9723,6 +9750,9 @@ struct LoadFinalization {
 
 /// Assign stable IDs to legacy rows before graph validation or cache building.
 fn normalize_loaded_entry_ids(entries: &mut [SessionEntry]) {
+    if entries.iter().all(|entry| entry.base_id().is_some()) {
+        return;
+    }
     // Re-opening the same JSONL must synthesize the same IDs so a later
     // multi-writer merge recognizes the persisted prefix instead of duplicating it.
     let mut entry_ids: HashSet<String> = entries
@@ -17545,6 +17575,45 @@ mod tests {
             before,
             "missing-parent rejection must precede the first append byte"
         );
+    }
+
+    #[test]
+    fn append_receipt_keeps_only_an_exact_identity_in_place() {
+        let mut session = Session::create();
+        session.append_message(make_test_message("first"));
+        session.append_message(make_test_message("second"));
+        let receipt = |positions: &[usize]| JsonlAppendOutcome {
+            header: session.header.clone(),
+            entries: positions
+                .iter()
+                .copied()
+                .map(JsonlPersistedEntry::Reuse)
+                .collect(),
+        };
+        let mut entries = session.entries.clone();
+        let original = entries.as_ptr();
+        for invalid in [[0, 0], [0, 2]] {
+            assert!(receipt(&invalid).accept(&mut entries).is_err());
+            assert_eq!(entries.as_ptr(), original);
+        }
+        let (_, mut accepted) = receipt(&[0, 1]).accept(&mut entries).unwrap();
+        assert_eq!(accepted.as_ptr(), original);
+        let (_, reordered) = receipt(&[1, 0]).accept(&mut accepted).unwrap();
+        assert_eq!(reordered[0].base_id(), session.entries[1].base_id());
+        assert_eq!(reordered[1].base_id(), session.entries[0].base_id());
+    }
+
+    #[test]
+    fn graph_admits_forward_links_but_not_self_or_longer_cycles() {
+        let mut a = EntryBase::new(None, "a".into());
+        let b = EntryBase::new(Some("a".into()), "b".into());
+        let c = EntryBase::new(Some("b".into()), "c".into());
+        validate_entry_base_graph(&[&a, &b, &c], false).unwrap();
+        validate_entry_base_graph(&[&c, &b, &a], false).unwrap();
+        for parent in ["a", "c"] {
+            a.parent_id = Some(parent.into());
+            assert!(validate_entry_base_graph(&[&a, &b, &c], true).is_err());
+        }
     }
 
     #[test]

@@ -1802,3 +1802,68 @@ This is not live inference, an Orca measurement or a crash-equivalence test.
 
 Private evidence: `~/orca/archives/pi_agent_rust/saved-turn-uFbauPOa/`
 (`compile.py`, `candidate`, `paired.py`, `trial`, `cross.py`, `cross`).
+
+## Saved RPC: long-history appends — bd-4uxk6
+
+**Resumed turns with 2,000 extra text messages reached idle about 24 ms
+sooner. Short sessions showed no consistent change.** Each resumed turn
+saves twice: once for the prompt and again for the assistant response.
+The old path yielded to the scheduler for every row and fed individual JSON
+punctuation and fields into the digest. The new path checks a 250 µs budget
+between rows, still yields before admitting the writer, and uses a 1 KiB
+buffer per active fingerprint. A single large row can exceed that budget.
+
+Both sides still fingerprint the full native payload and validate the disk
+history under lock. Ordered parent links prove acyclicity once IDs are
+unique; forward links still use the general graph check. Histories with
+IDs skip the legacy collision set. Only a complete in-order reuse receipt
+can transfer the existing vector unchanged. No sync, commit or acknowledgment
+moved, and no index lock spans a provider call.
+
+### Offline optimized Rust pairs
+
+Same arm64 Mac and build flags as bd-6vdag, using that candidate as baseline
+(SHA-256 `366e1e1a7a40a87e4df6b94940a87adf941af07d67aa65564acece7937257090`).
+New binary `d10016d616d47b11b5accfc083cae4e944a6698e727f3ef34316a979d4d58e7e`.
+Production source changes: `src/session.rs` and `src/session/attachments.rs`.
+A concurrent change to test-only `src/agent_tests.rs` invalidated the initial
+source snapshot; the repeated build passed the before/after identity check.
+
+The [offline RPC workflow](headless-rpc-benchmark.md) populated a fresh
+index with a read and two edits. Between processes the driver appended and
+synced 0, 500 or 2,000 alternating short user/assistant messages to the
+synthetic JSONL. Thus the first resumed flush also refreshed an out-of-date
+index row. The loopback endpoint admitted up to 1 MiB and checked the extra
+messages on the wire. Clients synchronized before prompts; four-writer runs
+used separate sessions on one index, not concurrent edits to one file.
+
+Untraced resumed prompt to observed idle, ms. Alternating order, median per
+arm and median of paired differences. Four-writer observations are wave
+medians. These are local replay times, not live inference or terminal latency.
+
+| Extra messages | Writers | Before | After | Paired change | After lower |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 1 | 34.84 | 35.60 | +0.16 | 5/10 |
+| 500 | 1 | 50.51 | 44.84 | −5.75 | 8/8 |
+| 2,000 | 1 | 99.05 | 74.62 | −23.12 | 12/12 |
+| 0 | 4 | 104.84 | 99.35 | −10.94 | 2/4 |
+| 2,000 | 4 | 155.47 | 130.56 | −23.39 | 6/6 |
+
+With 2,000 added messages and one writer, first text took 60.83 vs 48.21 ms.
+First text to agent end took 37.23 vs 25.51 ms. CPU through the resumed
+process's 0.6 s idle sample fell from 167.01 to 109.35 ms.
+
+Four separate traced pairs on that workload put the final save at 38.85 vs
+27.55 ms. Subtracting generation, file sync and index commit **per sample**
+left 25.35 vs 13.97 ms, including scheduling and lock waits. Time outside
+the blocking append fell from 14.10 to 4.47 ms; this includes both preparation
+and receipt acceptance. Opening and validating the JSONL still took 4.94 ms.
+This remains a full-history operation, not constant-time persistence.
+
+All 188 paired workflows (including traced controls) verified edits, restored
+history, session identity, clean exits, SQLite quick_check, row counts and
+sizes, generation increments and index lock release. Extended sessions also
+preserved the seeded byte prefix and parent chain. Not a power-loss test.
+Private harness, binaries and raw evidence:
+`~/orca/archives/pi_agent_rust/long-save-zf01e1TV/` (`measure_long.py`,
+`checked`, `paired`); baseline in `saved-turn-uFbauPOa/candidate`.
