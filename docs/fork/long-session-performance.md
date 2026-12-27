@@ -1549,3 +1549,185 @@ Control: sibling `pi-core-CELdomrJ/follow6clean`. The timed experimental
 builds predate a build-script diagnostic change for unexpected ranks or
 lengths; the final feature tests regenerated identical table bytes.
 No private sessions, live provider, or deployment.
+
+## Packed BPE qualification — bd-palmm
+
+**Decision: use the packed counter for the existing default `bpe-tokens`
+feature.** The separate experimental `packed-bpe` switch is retired.
+Keeping two production paths would leave the reference splitter's panic
+reachable. Minimal builds still use the heuristic. The pinned decoder is
+the build input and differential oracle, not a per-process writable map.
+
+Compiled the actual packed module against the pinned dependencies and the
+same generated tables as Pi. Optimized arm64 macOS, alternating order,
+one warmed process per arm and family, 12 counts after a warm-up per
+thread, eight pairs. One caller, median microseconds per 16 KiB excerpt:
+
+| Source | O200k reference → packed | Cl100k reference → packed |
+| --- | ---: | ---: |
+| Compaction | 1,045 → 1,015 | 1,891 → 1,862 |
+| FTUI | 1,149 → 1,129 | 2,084 → 2,051 |
+| Python RPC driver | 1,261 → 1,240 | 2,240 → 2,219 |
+| Generated TypeScript | 2,046 → 1,959 | 3,369 → 3,280 |
+| Cargo.lock | 1,850 → 1,785 | 3,133 → 3,062 |
+
+Eight callers in one process, barrier before counting, slowest worker's
+mean per call. An initial 11.6% O200k slowdown on compaction code did not
+repeat: 2,188 → 2,153 µs across 16 more alternating pairs with 24 counts
+per worker. In that repeat the ratios of arm medians across the five
+excerpts plus mixed Unicode were 0.895–1.041 (O200k) and 0.936–1.053
+(Cl100k). This does not establish a general warm speedup. All compared
+counts matched, including the separate eight-thread 512-byte Rust cases.
+
+### Long unbroken inputs
+
+Fresh processes after warming one family. Sampled process physical footprint
+every ~2 ms; not allocation totals or a guarantee of the instantaneous peak.
+Three trials per case, medians in MiB. Narrowing the heap position and link
+offsets to checked 32-bit positions halves their storage on this host.
+The end sentinel must fit too; otherwise count bytes rather than truncate.
+
+| Repeated letter | Reference | Initial packed | Revised packed |
+| --- | ---: | ---: | ---: |
+| O200k, 4 MiB | 241.6 | 168.0 | 87.9 |
+| Cl100k, 4 MiB | 223.1 | 167.2 | 87.0 |
+| O200k, eight concurrent 512 KiB counts | 241.9 | 165.6 | 85.5 |
+| Cl100k, eight concurrent 512 KiB counts | 219.0 | 164.4 | 84.3 |
+
+Also checked long punctuation, mixed case, CJK and blanks. One exception
+to reference comparison: the optimized upstream O200k counter aborted
+on 1 MiB of spaces (regex stack limit). The experimental fallback had
+charged 1,048,576 tokens. A remaining run of spaces/tabs at end of text
+with no line breaks is unambiguously one splitter piece; we now merge it
+directly on that error. The stress run returned 8,192 tokens. Test the
+preceding text as well so a partial result cannot pass. Other splitter
+errors still use the conservative whole-text byte bound.
+
+### Build cost
+
+The pre-change locked release library graphs had 836 Cargo units for
+both regular and packed BPE. Both already included the host decoder and
+its dependencies as well as target tiktoken-rs. The minimal graph had
+neither decoder. Ran both compiled build scripts six times in alternating
+order, each into a fresh empty output directory. Identical common files
+and identical packed table hashes to the previous trial. Generating the
+tables added 459 ms (median paired difference). This isolates generation,
+not total clean-build wall time; the shared Cargo cache was not purged.
+
+## Where session-index transfers wait — bd-anv7s
+
+Compared the same optimized default source with and without temporary
+directory timing, including the shared-index lock in the saved RPC edit
+and restart. Six alternating pairs of 20 writers on one seeded index;
+three pairs each of 20 separate seeded indexes and a solo writer. Each
+client acquired twice per turn. Checked provider history, persisted rows,
+file sizes, IDs, generations, SQLite quick_check, absence of leftover locks
+and clean exits. Median shared edit-to-idle across wave medians was 679 ms
+without diagnostics vs 653 ms with them; wave p95 medians were 819 ms
+in both. Treat small differences as noise, not a speedup from tracing.
+
+Mean elapsed ms per acquisition during edits:
+
+| Component | Shared (240) | Private (120) | Solo (6) |
+| --- | ---: | ---: | ---: |
+| Total acquisition | 192.96 | 26.33 | 0.37 |
+| Actual retry sleep | 176.76 | 0 | 0 |
+| Failed mkdir + stale checks | 12.17 | 0 | 0 |
+| Successful mkdir | 3.03 | 17.46 | 0.22 |
+| Initial mtime refresh and identity | 0.88 | 8.75 | 0.11 |
+| Heartbeat start | 0.02 | 0.04 | 0.01 |
+| Stop and join on release | 0.03 | 0.06 | 0.02 |
+| Directory removal on release | 1.80 | 7.16 | 0.07 |
+
+Sleep included 28.18 ms beyond the requested delay. It is **not** all
+recoverable: aligning timestamps shows 143.44 ms of acquisition overlapped
+other holders, including 99.92 ms inside commits. Another 48.71 ms
+overlapped intervals between removal and the next completed acquisition.
+That interval averaged 5.15 ms per transfer, including successful mkdir and
+setup. These are overlapping views, not additional times to sum. Even
+writers with separate indexes paid substantial filesystem costs without
+a single failed attempt. Retain the heartbeat, retry policy, cross-client
+directory protocol, commit and sync barriers. No timing patch shipped.
+
+## Saved workflow refresh — bd-dc2o0
+
+Compared the previous default (source inputs matching `c15dc9fa7`, executable
+SHA-256 `23f6952f21d840af29429c7c67f97d597e85a73f466905f70f8216587ba58439`)
+to the new default
+(`b3fb727c204416a6a00c461a21d1ab980b61cec042c2d288b344d01e9531d32e`).
+The optimized local executable shrank from 43,773,280 to 43,244,704 bytes.
+
+### Twenty simultaneous saved RPC sessions
+
+Four alternating Rust pairs, 20 independent processes and profiles per arm.
+Eight synthetic long turns without provider usage, 270 reply lines each.
+All 160 clients checked the conversation, replies, stored session and exit.
+Memory is the sum of sampled physical footprints after the turn; medians
+across waves. Time is the median of client medians within each wave,
+then across waves. Turn 6 first needs exact counting.
+
+| Metric | Previous default | Packed default |
+| --- | ---: | ---: |
+| After turn 5, MiB | 847 | 841 |
+| After turn 6, MiB | 1,723 | 872 |
+| After turn 8, MiB | 1,749 | 902 |
+| Turn 6 CPU, ms per client | 116.5 | 32.2 |
+| Turn 6 to first text, ms | 141.7 | 163.2 |
+| Turn 6 to idle, ms | 416.6 | 279.1 |
+| Turns 7–8 to idle, ms | 278.6 | 284.5 |
+
+The benefit appears **when the table is used**, not at startup. First text
+was later in three of four pairs on turn 6; the gain is in completing the
+turn, not starting the reply. No claim of better warm latency.
+
+### Final Rust build vs frozen TypeScript Pi 1.8.0
+
+Same arm64 Mac, pinned nightly, locked optimized default build. Repeated the
+[offline daily replay](#daily-replay) before and after the default change.
+These numbers are for the **final** build only. For each protocol: a new
+qualification pair, one discarded warm-up, ten alternating measured pairs.
+Read, two anchored edits, restart with the saved history, then a sentinel.
+TypeScript used its usual frozen extensions and `read`/`edit`. Rust used
+`read`/`hashline_edit`, advertised `xdev` and also `submit_plan` in RPC.
+Separate raw audits checked the wire data, files, process identities and
+exit across 48 private roots and 96 processes per build. Four transient TS
+process-group permission observations in the final RPC run; all groups
+subsequently confirmed absent. Medians, lower is better:
+
+| Interactive PTY, warmed Node/jiti caches | Rust | TypeScript | Rust lower |
+| --- | ---: | ---: | ---: |
+| Editable prompt | 58.6 ms | 294.6 ms | 10/10 |
+| Restart to editable prompt | 61.3 ms | 297.4 ms | 10/10 |
+| Idle RSS after five seconds | 41.2 MiB | 147.2 MiB | 10/10 |
+| Sampled peak RSS | 49.9 MiB | 171.9 MiB | 10/10 |
+| CPU through both exits | 223 ms | 1,040 ms | 10/10 |
+| Edit reply visible | 87.6 ms | 103.9 ms | 7/10 |
+| Resumed reply visible | 30.5 ms | 50.7 ms | 10/10 |
+| Sum of prompt and reply waits | 230.1 ms | 744.4 ms | 10/10 |
+
+| Direct RPC, fresh workspace caches | Rust | TypeScript | Rust lower |
+| --- | ---: | ---: | ---: |
+| Ready | 40.5 ms | 1,610.3 ms | 10/10 |
+| Edit to first text | 72.2 ms | 52.8 ms | 0/10 |
+| Edit to idle | 86.3 ms | 54.5 ms | 0/10 |
+| Restart to restored history | 36.0 ms | 293.2 ms | 10/10 |
+| Resumed prompt to first text | 21.8 ms | 23.8 ms | 9/10 |
+| Resumed prompt to idle | 35.8 ms | 25.7 ms | 0/10 |
+| CPU through both exits | 112 ms | 2,997 ms | 10/10 |
+| Sampled peak RSS | 59.7 MiB | 442.6 MiB | 10/10 |
+
+Do not mix visible terminal replies with the RPC idle-state acknowledgment.
+In RPC the first read event arrived at 48.3 vs 29.4 ms. The read itself
+took 0.26 vs 3.62 ms and last tool end to agent end took 16.0 vs 5.8 ms.
+These are observed event intervals, not isolated disk or tool timings.
+The previous Rust build vs TS also showed a gap (87.6 vs 51.8 ms to idle).
+The short fixture does not exercise the long-session counting optimization.
+These results describe synthetic local replay, not live model latency,
+Orca integration, a release or the current TypeScript launcher.
+
+Private evidence for these three investigations:
+`~/orca/archives/pi_agent_rust/pi-qual-jyj7mHKy/` (tokens.py, stress.py,
+cost.py, baseline, compact, finalcost, diagnostic.patch, handoff.py,
+analyze.py, compare, compile.py, paired.py, real8.py, twenty, daily.py,
+rerun.py, final-replay, final). Synthetic fixture roots are identified in
+the corresponding process records. No daemon or shared writable cache added.

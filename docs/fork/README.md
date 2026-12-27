@@ -18,15 +18,16 @@
 >    tests together - never to weaken a safety mechanism or add shipped machinery to keep
 >    an inherited design alive.
 
-## Saved workflow checkpoint — 2026-12-25
+## Saved workflow checkpoint — 2026-12-27
 
 [Try the preview](#try-the-development-binary-without-changing-your-usual-pi).
-The optimized development build measured for `bd-5lf9m` reached an editable
-prompt in 61 ms and used 41.5 MiB at idle (TypeScript Pi 1.8.0: 305 ms and
-147.8 MiB). Rust showed the edit reply sooner in all ten terminal pairs,
-but direct RPC reached idle **later** in all ten pairs. These are different
-completion criteria on one Mac, with a local replay, not live inference or
-the current TypeScript launcher. [Method, save timings and limitations](long-session-performance.md#saved-workflow-and-native-tools--bd-5lf9m).
+The optimized development build reached an editable prompt in 59 ms and used
+41.2 MiB at idle (TypeScript Pi 1.8.0: 295 ms and 147.2 MiB). Rust showed the
+edit reply sooner in seven of ten terminal pairs, but direct RPC reached idle
+**later** in all ten pairs. With 20 long Rust sessions using exact counts,
+default packed BPE cut the combined physical footprint from 1,749 to 902 MiB.
+These are different workloads on one Mac, not live inference or the current
+TypeScript launcher. [Method and limitations](long-session-performance.md#saved-workflow-refresh--bd-dc2o0).
 
 ## Previous development checkpoint — 2026-12-23
 

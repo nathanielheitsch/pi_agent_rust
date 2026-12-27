@@ -1,4 +1,4 @@
-//! Experimental ordinary-text BPE. The rank bytes stay in the executable;
+//! Count-only ordinary-text BPE. The rank bytes stay in the executable;
 //! only the splitter and per-piece merge state need writable memory.
 
 use super::TokenTable;
@@ -68,11 +68,20 @@ impl Counter {
 
     pub(super) fn count_ordinary(&self, text: &str) -> usize {
         let mut count = 0;
+        let mut consumed = 0;
         for result in self.splitter.find_iter(text) {
             let Ok(piece) = result else {
-                // Preserve the conservative byte bound even on a regex limit.
+                // O200k can exhaust the regex stack on a long blank suffix.
+                // Without a line break or following non-space, both splitters
+                // would consume these bytes as one ordinary piece.
+                let tail = &text.as_bytes()[consumed..];
+                if tail.len() > 128 && tail.iter().all(|b| matches!(b, b' ' | b'\t')) {
+                    return count + self.large(tail);
+                }
+                // Never return a partial count on other splitter errors.
                 return text.len();
             };
+            consumed = piece.end();
             let bytes = piece.as_str().as_bytes();
             count += if bytes.len() <= 1 || self.rank(bytes) != ABSENT {
                 1
@@ -125,26 +134,31 @@ impl Counter {
     // at its left position suffices to reject stale queue entries.
     fn large(&self, bytes: &[u8]) -> usize {
         struct Link {
-            prev: usize,
-            next: usize,
+            prev: u32,
+            next: u32,
             rank: u32,
         }
-        let len = bytes.len();
-        let mut links: Vec<_> = (0..=len)
+        // Keep links and heap entries compact even on 64-bit hosts. The
+        // sentinel links one past the end; never truncate a larger offset.
+        let Ok(limit) = u32::try_from(bytes.len() + 1) else {
+            return bytes.len();
+        };
+        let len = limit - 1;
+        let mut links: Vec<_> = (0..limit)
             .map(|i| Link {
                 prev: i.saturating_sub(1),
                 next: i + 1,
                 rank: ABSENT,
             })
             .collect();
-        let mut queue = BinaryHeap::with_capacity(len);
+        let mut queue = BinaryHeap::with_capacity(bytes.len());
         let update = |queue: &mut BinaryHeap<_>, links: &mut [Link], left, end| {
             let rank = if end <= len {
-                self.rank(&bytes[left..end])
+                self.rank(&bytes[left as usize..end as usize])
             } else {
                 ABSENT
             };
-            links[left].rank = rank;
+            links[left as usize].rank = rank;
             if rank != ABSENT {
                 queue.push(Reverse((rank, left)));
             }
@@ -152,22 +166,23 @@ impl Counter {
         for i in 0..len - 1 {
             update(&mut queue, &mut links, i, i + 2);
         }
-        let mut count = len;
+        let mut count = bytes.len();
         while let Some(Reverse((rank, left))) = queue.pop() {
-            if links[left].rank != rank {
+            let index = left as usize;
+            if links[index].rank != rank {
                 continue;
             }
-            let prev = links[left].prev;
-            let removed = links[left].next;
+            let prev = links[index].prev;
+            let removed = links[index].next as usize;
             let end = links[removed].next;
-            links[left].next = end;
-            links[end].prev = left;
+            links[index].next = end;
+            links[end as usize].prev = left;
             links[removed].rank = ABSENT;
             count -= 1;
             if left > 0 {
                 update(&mut queue, &mut links, prev, end);
             }
-            let next = links[end].next;
+            let next = links[end as usize].next;
             update(&mut queue, &mut links, left, next);
         }
         count
@@ -201,6 +216,34 @@ mod tests {
                 }
                 key.extend([0, 255]);
                 assert_eq!(packed.rank(&key), ABSENT);
+            }
+        }
+    }
+
+    #[test]
+    fn long_blank_suffix_is_one_piece_even_at_the_regex_limit() {
+        // Both tables merge 128 spaces into one token. The reference
+        // splitter itself can abort on this input.
+        let text = format!("hello{}", " ".repeat(1 << 20));
+        for table in [TokenTable::O200k, TokenTable::Cl100k] {
+            assert_eq!(counter(table).count_ordinary(&text), 1 + (1 << 13));
+        }
+    }
+
+    #[test]
+    fn ordinary_counts_match_on_source_and_long_mixed_pieces() {
+        for (table, reference) in [
+            (TokenTable::O200k, tiktoken_rs::o200k_base_singleton()),
+            (TokenTable::Cl100k, tiktoken_rs::cl100k_base_singleton()),
+        ] {
+            let packed = counter(table);
+            for text in [
+                include_str!("packed.rs"),
+                &"abcddcba".repeat(8193),
+                &"工具\u{301}ß".repeat(8193),
+                &" \t".repeat(8193),
+            ] {
+                assert_eq!(packed.count_ordinary(text), reference.count_ordinary(text));
             }
         }
     }

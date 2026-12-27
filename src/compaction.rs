@@ -1790,14 +1790,12 @@ impl<'a> EstimateAccumulator<'a> {
     /// Cheap provable upper bound on `exact_tokens` that never touches the
     /// counter (so it never initializes the BPE tables).
     ///
-    /// Bound argument (tiktoken-rs 0.12.1, the pinned `bpe-tokens` backend,
-    /// count_ordinary -> encode_ordinary): the input is partitioned by the
-    /// pattern regex into byte pieces; each piece is either one vocabulary
-    /// token (1) or goes through byte-pair merge, whose terminal step
-    /// (`_byte_pair_merge`/`_byte_pair_merge_large`) splits every piece into
-    /// segments of at least one byte, and the merge only ever combines
-    /// adjacent segments. Hence each output token covers at least one input
-    /// byte: tokens <= piece bytes summed <= UTF-8 byte length. Every
+    /// The packed BPE counter partitions the input into nonempty pieces.
+    /// Each vocabulary hit contributes one token. Otherwise `small` and
+    /// `large` start with one token per byte and only merge adjacent tokens.
+    /// Even the conservative fallback on a splitter or offset limit counts
+    /// at most one token per byte. Summing over disjoint pieces therefore
+    /// cannot exceed the UTF-8 byte length of the original text. Every
     /// separator/newline this module appends to the counted text is also
     /// counted because it is part of that byte length. The feature-off
     /// counter is ceil(bytes/4) <= bytes for all byte lengths. Flat image/

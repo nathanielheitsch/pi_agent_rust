@@ -91,7 +91,7 @@ fn compress_embedded_text_assets() -> Result<(), Box<dyn std::error::Error>> {
 
 // Generate from the pinned decoder, not a registry path or a network fetch.
 // Directory offsets are absolute; each bucket holds (length:u8, rank:u24, key).
-#[cfg(feature = "packed-bpe")]
+#[cfg(feature = "bpe-tokens")]
 fn pack_token_tables() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
     for (name, decoder, ranks, bits) in [
@@ -159,7 +159,7 @@ fn emit_benchmark_build_fingerprint() -> Result<(), Box<dyn std::error::Error>> 
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     compress_embedded_text_assets()?;
-    #[cfg(feature = "packed-bpe")]
+    #[cfg(feature = "bpe-tokens")]
     pack_token_tables()?;
     emit_benchmark_build_fingerprint()?;
 

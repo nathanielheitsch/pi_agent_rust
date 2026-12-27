@@ -1,7 +1,7 @@
 //! BPE token counting (bd-cv653.7.1).
 //!
-//! Real O200k (OpenAI) + Cl100k (Anthropic-approx) BPE counting via
-//! tiktoken-rs replaces the bytes/4 heuristic on the estimation path.
+//! Packed O200k (OpenAI) and Cl100k (Anthropic approximation) ranks
+//! are generated from the pinned tiktoken-rs decoder at build time.
 //! Hybrid accounting is preserved: measured API usage still wins when
 //! present; BPE replaces ONLY the heuristic path. Rounded-up bytes/4 is
 //! the approximate fallback when `bpe-tokens` is off (minimal builds).
@@ -11,7 +11,7 @@
 //! diverge mostly on code-token frequencies, so O200k is the safer default
 //! for OpenAI-compatible hosts).
 
-#[cfg(feature = "packed-bpe")]
+#[cfg(feature = "bpe-tokens")]
 mod packed;
 
 /// Token table families.
@@ -63,13 +63,7 @@ impl TokenCounter for BpeCounter {
             crate::latency_trace::Event::TokenAcquire,
             [table_id, bytes, u64::from(first)],
         );
-        #[cfg(feature = "packed-bpe")]
         let bpe = packed::counter(table);
-        #[cfg(not(feature = "packed-bpe"))]
-        let bpe = match table {
-            TokenTable::O200k => tiktoken_rs::o200k_base_singleton(),
-            TokenTable::Cl100k => tiktoken_rs::cl100k_base_singleton(),
-        };
         acquire.finish();
         let count = crate::latency_trace::Span::new(
             crate::latency_trace::Event::TokenCount,

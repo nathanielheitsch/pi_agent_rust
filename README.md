@@ -1721,7 +1721,7 @@ The algorithm runs automatically after each agent turn when estimated token usag
 └──────────────────────────────────────────────────────────────┘
 ```
 
-**Token estimation** counts tokens with real BPE tables (O200k/Cl100k, enabled by the default `bpe-tokens` feature); when BPE is unavailable it falls back to a conservative `chars ÷ 3` heuristic for text, plus a flat 1,200 tokens per image. When an assistant message includes a `usage` field from the API, that measured value takes precedence over the estimate.
+**Token estimation** uses packed O200k and Cl100k tables generated at build time. The default `bpe-tokens` feature needs no runtime downloads. Without it, the token counter estimates one token per four UTF-8 bytes, rounding up. Compaction budgets 1,200 tokens per image. Reported API usage takes precedence over estimates.
 
 **Cut point selection** prefers boundaries between complete user-assistant turns. If the budget forces a mid-turn cut, the algorithm includes prefix messages from the split turn so the model retains context about what was being discussed at the boundary.
 
