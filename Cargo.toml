@@ -511,11 +511,9 @@ full = [
     "bpe-tokens",
     "rich_rust/full",
 ]
-# BPE token counting (bd-cv653.7.2.1): real O200k/Cl100k tables replace the
-# chars/4 heuristic; default-on, disable for size-critical minimal builds.
-bpe-tokens = ["dep:tiktoken-rs"]
-# Experimental count-only backend. Keep the reference available to differential tests.
-packed-bpe = ["bpe-tokens", "dep:fancy-regex"]
+# Generate packed O200k/Cl100k tables from the pinned decoder at build time.
+# Disable for minimal builds that use the rounded-up bytes/4 heuristic.
+bpe-tokens = ["dep:tiktoken-rs", "dep:fancy-regex"]
 # PDF extraction for URL reads (bd-cv653.2.2) — opt-in to keep the default
 # release binary inside the 22 MiB size budget.
 url-pdf = ["dep:pdf-extract"]
