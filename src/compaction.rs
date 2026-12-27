@@ -1666,10 +1666,29 @@ const fn get_assistant_usage(message: &SessionMessage) -> Option<&Usage> {
     Some(&message.usage)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ContextUsageEstimate {
     tokens: u64,
     last_usage_index: Option<usize>,
+    // Exact counts in message order after the last usable provider total.
+    // Local to this plan: no retained text or cross-session invalidation.
+    suffix_counts: Vec<u64>,
+}
+
+impl ContextUsageEstimate {
+    // Only tokenize the provider-covered prefix if the cut reaches that far.
+    fn recent_counts<'a>(
+        &'a self,
+        messages: &'a [SessionMessage],
+    ) -> impl Iterator<Item = u64> + 'a {
+        let mut cached = self.suffix_counts.iter().rev();
+        messages.iter().rev().map(move |msg| {
+            cached
+                .next()
+                .copied()
+                .unwrap_or_else(|| estimate_tokens(msg))
+        })
+    }
 }
 
 /// Countable-text accumulator shared by the exact estimator and the
@@ -1799,35 +1818,20 @@ fn estimate_context_tokens(messages: &[SessionMessage]) -> ContextUsageEstimate 
         }
     }
 
-    let Some((usage, usage_index)) = last_usage else {
-        let total = messages
-            .iter()
-            .map(estimate_tokens)
-            .fold(0u64, u64::saturating_add);
+    // Zero usage on the latest eligible assistant invalidates older totals.
+    let measured = last_usage
+        .map(|(usage, index)| (calculate_context_tokens(usage), index))
+        .filter(|(tokens, _)| *tokens != 0);
+    let start = measured.map_or(0, |(_, index)| index + 1);
+    let suffix_counts: Vec<_> = messages[start..].iter().map(estimate_tokens).collect();
+    let trailing_tokens = suffix_counts.iter().copied().fold(0, u64::saturating_add);
+    let Some((usage_tokens, usage_index)) = measured else {
         return ContextUsageEstimate {
-            tokens: total,
+            tokens: trailing_tokens,
             last_usage_index: None,
+            suffix_counts,
         };
     };
-
-    let usage_tokens = calculate_context_tokens(usage);
-
-    // Fall back to heuristic estimation if the provider didn't return usage metrics
-    if usage_tokens == 0 {
-        let total = messages
-            .iter()
-            .map(estimate_tokens)
-            .fold(0u64, u64::saturating_add);
-        return ContextUsageEstimate {
-            tokens: total,
-            last_usage_index: None,
-        };
-    }
-
-    let trailing_tokens = messages[usage_index + 1..]
-        .iter()
-        .map(estimate_tokens)
-        .fold(0u64, u64::saturating_add);
 
     let measured_total = usage_tokens.saturating_add(trailing_tokens);
     // Only calibration needs an estimate of the provider-measured prefix.
@@ -1866,6 +1870,7 @@ fn estimate_context_tokens(messages: &[SessionMessage]) -> ContextUsageEstimate 
     ContextUsageEstimate {
         tokens: measured_total,
         last_usage_index: Some(usage_index),
+        suffix_counts,
     }
 }
 
@@ -2103,6 +2108,7 @@ fn find_cut_point(
     start_index: usize,
     end_index: usize,
     keep_recent_tokens: u32,
+    mut recent_counts: impl Iterator<Item = u64>,
 ) -> CutPointResult {
     let cut_points = find_valid_cut_points(entries, start_index, end_index);
     if cut_points.is_empty() {
@@ -2117,12 +2123,13 @@ fn find_cut_point(
     let mut cut_index = cut_points[0];
 
     for i in (start_index..end_index).rev() {
-        let entry = &entries[i];
-        if let Some(msg) = message_from_entry(entry) {
-            accumulated_tokens = accumulated_tokens.saturating_add(estimate_tokens(&msg));
-        } else {
+        if !entry_is_message_like(&entries[i]) {
             continue;
         }
+        let Some(tokens) = recent_counts.next() else {
+            break;
+        };
+        accumulated_tokens = accumulated_tokens.saturating_add(tokens);
 
         if accumulated_tokens >= u64::from(keep_recent_tokens) {
             // Binary search: find the largest cut point <= i.
@@ -2773,18 +2780,22 @@ where
             0,
         ],
     );
-    let tokens_before = exact_estimator(&usage_messages).tokens;
+    let estimate = exact_estimator(&usage_messages);
+    let tokens_before = estimate.tokens;
     exact_span.finish();
 
     if !force && !should_compact(tokens_before, settings.context_window_tokens, &settings) {
         return None;
     }
 
+    // Metadata is skipped in both scans. The previous summary precedes the
+    // cut range, so its count is never consumed by the reverse scan.
     let mut cut_point = find_cut_point(
         path_entries,
         boundary_start,
         boundary_end,
         settings.keep_recent_tokens,
+        estimate.recent_counts(&usage_messages),
     );
     if force {
         // An overflowing current tool result may exceed keep_recent_tokens by
@@ -4357,6 +4368,41 @@ mod tests {
         assert!(estimate.last_usage_index.is_none());
     }
 
+    #[test]
+    fn cut_reuses_only_the_exact_suffix_and_skips_the_previous_summary() {
+        for usage in [0, 100] {
+            let entries = vec![
+                compact_entry("old", "summary", 900),
+                user_entry("a", "question"),
+                assistant_entry("b", "answer", usage, 0),
+                branch_entry("c", "branch"),
+                user_entry("d", "follow up"),
+            ];
+            let messages: Vec<_> = entries.iter().filter_map(message_from_entry).collect();
+            let estimate = estimate_context_tokens(&messages);
+            let start = if usage == 0 { 0 } else { 3 };
+            assert_eq!(
+                estimate.suffix_counts,
+                messages[start..]
+                    .iter()
+                    .map(estimate_tokens)
+                    .collect::<Vec<_>>()
+            );
+            for keep in [1, 4, 20, u32::MAX] {
+                let exact = messages.iter().rev().map(estimate_tokens);
+                let expected = find_cut_point(&entries, 1, entries.len(), keep, exact);
+                let cached = estimate.recent_counts(&messages);
+                let actual = find_cut_point(&entries, 1, entries.len(), keep, cached);
+                assert_eq!(
+                    actual.first_kept_entry_index,
+                    expected.first_kept_entry_index
+                );
+                assert_eq!(actual.turn_start_index, expected.turn_start_index);
+                assert_eq!(actual.is_split_turn, expected.is_split_turn);
+            }
+        }
+    }
+
     // ── estimate_entries_context_tokens (tokensAfter heuristic) ──────
 
     #[test]
@@ -5480,7 +5526,12 @@ mod tests {
             keep_recent_tokens: 1,
             ..Default::default()
         };
-        let ordinary_cut = find_cut_point(&entries, 0, entries.len(), 1);
+        let counts = entries
+            .iter()
+            .rev()
+            .filter_map(message_from_entry)
+            .map(|message| estimate_tokens(&message));
+        let ordinary_cut = find_cut_point(&entries, 0, entries.len(), 1, counts);
         assert!(ordinary_cut.first_kept_entry_index > 2);
         let prepared = prepare_overflow_compaction(&entries, settings.clone()).unwrap();
         assert_eq!(prepared.first_kept_entry_id, "current-user");
@@ -6511,6 +6562,7 @@ mod tests {
                     ContextUsageEstimate {
                         tokens: 1,
                         last_usage_index: None,
+                        suffix_counts: Vec::new(),
                     }
                 });
             assert!(result.is_none());
@@ -6529,6 +6581,7 @@ mod tests {
             ContextUsageEstimate {
                 tokens: 1,
                 last_usage_index: None,
+                suffix_counts: Vec::new(),
             }
         });
         assert!(result.is_none());
@@ -6641,6 +6694,7 @@ mod tests {
             ContextUsageEstimate {
                 tokens: 0,
                 last_usage_index: None,
+                suffix_counts: Vec::new(),
             }
         });
         assert!(forced.is_some());
@@ -6657,6 +6711,7 @@ mod tests {
                 ContextUsageEstimate {
                     tokens: 0,
                     last_usage_index: None,
+                    suffix_counts: Vec::new(),
                 }
             })
             .is_none()
@@ -6676,6 +6731,7 @@ mod tests {
                 ContextUsageEstimate {
                     tokens: 0,
                     last_usage_index: None,
+                    suffix_counts: Vec::new(),
                 }
             })
             .is_none()

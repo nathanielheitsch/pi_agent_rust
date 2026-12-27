@@ -18,7 +18,6 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::resources::ResourceLoader;
-use ignore::WalkBuilder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutocompleteItemKind {
@@ -429,7 +428,7 @@ impl AutocompleteProvider {
         };
 
         let mut items = Vec::new();
-        for entry in WalkBuilder::new(&dir_path)
+        for entry in ignore::WalkBuilder::new(&dir_path)
             .require_git(false)
             .max_depth(Some(1))
             .build()
@@ -625,6 +624,9 @@ struct FileCache {
     last_update_request: Option<Instant>,
     update_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
     updating: bool,
+    /// Ordered roots the current listing or in-flight update was built from;
+    /// a different list invalidates even inside the TTL (bd-hbutm).
+    cached_roots: Option<Vec<PathBuf>>,
 }
 
 impl FileCache {
@@ -636,6 +638,7 @@ impl FileCache {
             last_update_request: None,
             update_rx: None,
             updating: false,
+            cached_roots: None,
         }
     }
 
@@ -645,9 +648,20 @@ impl FileCache {
         // Drop stale in-flight updates so old cwd results cannot repopulate cache.
         self.update_rx = None;
         self.updating = false;
+        self.cached_roots = None;
     }
 
     fn refresh_if_needed(&mut self, cwd: &Path, extra_roots: &[PathBuf]) {
+        // A shared workspace can change without a set_workspace call. Drop
+        // even a completed response if it was built for a different order.
+        if self
+            .cached_roots
+            .as_deref()
+            .is_some_and(|cached| cached != extra_roots)
+        {
+            self.invalidate();
+        }
+
         // Poll for completed updates
         if let Some(rx) = &self.update_rx {
             match rx.try_recv() {
@@ -675,6 +689,7 @@ impl FileCache {
             let roots_buf = extra_roots.to_vec();
             let (tx, rx) = std::sync::mpsc::channel();
             self.update_rx = Some(rx);
+            self.cached_roots = Some(roots_buf.clone());
 
             std::thread::spawn(move || {
                 let files = collect_project_files_multi(&cwd_buf, &roots_buf);
@@ -703,15 +718,31 @@ fn collect_project_files(cwd: &Path) -> Vec<String> {
 /// files are listed as `<root>/<rel>` so same-named files cannot collide in
 /// suggestion labels.
 fn collect_project_files_multi(primary: &Path, roots: &[PathBuf]) -> Vec<String> {
-    let mut files = collect_project_files(primary);
-    for root in roots.iter().skip(1) {
-        for file in collect_project_files(root) {
+    collect_root_listings(
+        collect_project_files(primary),
+        roots.get(1..).unwrap_or_default(),
+        MAX_FILE_CACHE_ENTRIES,
+        collect_project_files,
+    )
+}
+
+/// Root order determines priority. No later root can displace a retained path.
+fn collect_root_listings(
+    mut files: Vec<String>,
+    additional_roots: &[PathBuf],
+    capacity: usize,
+    mut scan: impl FnMut(&Path) -> Vec<String>,
+) -> Vec<String> {
+    for root in additional_roots {
+        if files.len() >= capacity {
+            break;
+        }
+        let remaining = capacity - files.len();
+        for file in scan(root).into_iter().take(remaining) {
             files.push(format!("{}/{file}", root.display()));
         }
     }
-    if files.len() > MAX_FILE_CACHE_ENTRIES {
-        files.truncate(MAX_FILE_CACHE_ENTRIES);
-    }
+    files.truncate(capacity);
     files
 }
 
@@ -2659,6 +2690,96 @@ mod tests {
         assert!(cache.last_update_request.is_none());
         assert!(cache.update_rx.is_none());
         assert!(!cache.updating);
+    }
+
+    #[test]
+    fn ordered_root_scan_retains_the_same_prefix_and_skips_full_roots() {
+        let roots = [PathBuf::from("b"), PathBuf::from("a"), PathBuf::from("c")];
+        let expected = ["main", "b/x", "b/y", "a/x", "a/y", "c/x", "c/y"];
+        for capacity in 0..=8 {
+            let mut scanned = Vec::new();
+            let files = collect_root_listings(vec!["main".into()], &roots, capacity, |root| {
+                scanned.push(root.to_path_buf());
+                vec!["x".into(), "y".into()]
+            });
+            assert_eq!(files, expected[..capacity.min(expected.len())]);
+            assert_eq!(scanned, roots[..(capacity / 2).min(roots.len())]);
+        }
+    }
+
+    #[test]
+    fn reordered_roots_discard_cached_and_pending_paths_inside_ttl() {
+        let dir = tempfile::tempdir().expect("primary");
+        let root = dir.path().to_path_buf();
+        let mut roots = vec![root.clone(), root.join("a"), root.join("b")];
+        let mut cache = FileCache::new();
+        cache.cached_roots = Some(roots.clone());
+        cache.last_update_request = Some(Instant::now());
+        cache.files.push("cached".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        cache.update_rx = Some(rx);
+        cache.updating = true;
+        cache.refresh_if_needed(&root, &roots);
+        assert_eq!(cache.files, ["cached"]);
+        tx.send(vec!["obsolete".into()]).expect("pending result");
+        roots.swap(1, 2);
+        cache.refresh_if_needed(&root, &roots);
+        assert!(cache.files.is_empty());
+        assert_eq!(cache.cached_roots.as_ref(), Some(&roots));
+        let fresh = cache.update_rx.take().expect("replacement scan");
+        let files = fresh
+            .recv_timeout(Duration::from_secs(10))
+            .expect("listing");
+        assert!(!files.iter().any(|file| file == "obsolete"));
+    }
+
+    #[test]
+    fn multi_root_rescan_picks_up_ignore_changes() {
+        let primary = tempfile::tempdir().expect("primary");
+        let other = tempfile::tempdir().expect("other");
+        let roots = [primary.path().to_path_buf(), other.path().to_path_buf()];
+        std::fs::write(other.path().join("sample.txt"), "sample").expect("file");
+        let target = format!("{}/sample.txt", other.path().display());
+        assert!(collect_project_files_multi(primary.path(), &roots).contains(&target));
+        std::fs::write(other.path().join(".ignore"), "sample.txt\n").expect("ignore");
+        assert!(!collect_project_files_multi(primary.path(), &roots).contains(&target));
+    }
+
+    #[test]
+    #[ignore = "manual multi-root filesystem timing"]
+    fn bench_multi_root_early_stop() {
+        let dirs = [5_050, 500, 500].map(|count| {
+            let dir = tempfile::tempdir().expect("root");
+            for i in 0..count {
+                std::fs::write(dir.path().join(format!("file{i:05}.txt")), "").expect("file");
+            }
+            dir
+        });
+        let roots = dirs.each_ref().map(|dir| dir.path().to_path_buf());
+        let timed = |bounded| {
+            let start = Instant::now();
+            let files = if bounded {
+                collect_project_files_multi(&roots[0], &roots)
+            } else {
+                let mut all = collect_project_files(&roots[0]);
+                for root in &roots[1..] {
+                    for file in collect_project_files(root) {
+                        all.push(format!("{}/{file}", root.display()));
+                    }
+                }
+                all.truncate(MAX_FILE_CACHE_ENTRIES);
+                all
+            };
+            (start.elapsed().as_micros(), files)
+        };
+        for i in 0..12 {
+            let bounded_first = i % 2 == 0;
+            let first = timed(bounded_first);
+            let second = timed(!bounded_first);
+            assert_eq!(first.1.len(), MAX_FILE_CACHE_ENTRIES);
+            assert_eq!(first.1, second.1);
+            eprintln!("bounded_first={bounded_first} us={} {}", first.0, second.0);
+        }
     }
 
     // ── NamedEntry equality ──────────────────────────────────────────

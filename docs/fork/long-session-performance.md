@@ -1083,3 +1083,149 @@ differs only in `ask.rs` and `rpc.rs`; the planner pair also includes benchmark
 cleanup, with unchanged synthetic inputs. After measuring, the example dropped
 a redundant `Result` wrapper from `fleet_scan` and fixed two doc comments.
 No live provider or Orca load claim.
+
+## Concurrent saved workflows and local counting — bd-38y85, bd-bc81g
+
+### Saved workflows in Orca terminals
+
+Baseline **before** this round, same optimized Apple Silicon `pi` as the
+preceding checkpoint (`idle8candidate`, SHA-256
+`d96f7463af9f02aab74907a48fae95e29fcb2721b57967b06667b39eb8502327`).
+Twenty local Orca terminals each hosted an independent replay driver. Groups
+of 5, 10 and 20 started together in rotating order (5/10/20, 20/5/10,
+10/20/5). Idle slots waited at barriers. Each active slot ran a sandboxed
+Rust RPC client with its own empty profile, working directory, JSONL store,
+index and loopback replay server. No live inference, paid calls, TUI rendering
+or shared-index contention. The sandbox denied stored auth lookup as expected;
+the only key used was synthetic. Terminal creation is outside the timings.
+
+`scripts/perf/headless_rpc_benchmark.py` checked the advertised schema, a
+read and two edits using successive returned anchors, byte snapshots, saved
+history, restart, a new sentinel turn and clean exits. All **105** distinct
+sessions (210 client processes) passed. Start, edit, restart and resumed prompt
+each had their own barrier. Times are pooled per-client median / nearest-rank
+p95 in ms, not whole-fleet completion times. Only three waves per size.
+
+| Active | Ready | Edit to idle | Restart to history | Resumed prompt to idle | Pi footprint after edit, MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 55 / 66 | 331 / 348 | 58 / 63 | 97 / 120 | 197 |
+| 10 | 59 / 67 | 552 / 604 | 47 / 63 | 172 / 187 | 392 |
+| 20 | 80 / 95 | 971 / 1,090 | 83 / 97 | 262 / 276 | 797 |
+
+Footprint is the median of per-wave sums of `proc_pid_rusage` physical
+footprints sampled after 600 ms idle per process. Not simultaneous peak RSS;
+excludes drivers, providers and Orca. Median CPU through both exits was
+208 / 186 / 182 ms per client. At 20, prompt acknowledgement took 0.46 ms,
+but `agent_start` arrived at 675 ms. Read and edit tool intervals together
+took 202 ms; first text to idle took 85 ms. These are separate medians.
+
+A separate replay of all 105 workflows with `pi_persistence=trace` under
+shell drivers, not Orca tabs, isolated the main delay. At 20 clients, first
+JSONL rewrite including index update was 624 ms vs 90 ms for the subsequent
+append. The two index opens' combined `session_index_connect` time was 347 ms
+on the edit turn, but only 2.8 ms after restart. Index upserts totaled 572 ms
+on the edit turn. These timers nest and overlap: **do not add them**. Fresh
+per-agent databases exaggerate creation costs. Next compare existing indexes
+and the usual shared profile before changing the save path. No durability
+setting or session behavior changed.
+
+### Can the OS share the rank data?
+
+`src/token_count.rs` uses `tiktoken-rs` 0.12.1. The embedded **source** is
+already file-backed. The process-local maps, decoded keys and regex state
+are not. Gzipping the source or wiring the dormant `src/bpe.rs` would not
+share those allocations. The production counter and dependencies are unchanged.
+
+In a separate 20-process optimized `session_workload_bench` run, aggregate
+physical footprint moved from 62 MiB at ready to 983 MiB after first O200k
+count and 1,208 MiB after Cl100k as well. Median first calls including table
+setup and counting were 145 and 61 ms. These are forced table loads, **not**
+a cost paid by every short session.
+
+An external layout probe decoded the pinned assets into immutable linear-probe
+tables with 8-byte slots (offset/length and rank) and a packed byte pool.
+Read-only mappings of 3,494,822 and 1,692,406 bytes returned all 300,254
+ordinary ranks and rejected 300,254 constructed misses. Twenty Python readers
+touching every page added about 99 MiB summed RSS but under 0.1 MiB summed
+physical footprint relative to those readers before mapping. File-backed pages
+still consume system memory. This is **not** a Rust tokenizer or an estimate
+of its savings: it omits regex splitting, merges and all other tokenizer state.
+Miss probes reached 178 slots. Before considering a runtime change, benchmark
+a safe build-time packed `include_bytes!` lookup against `count_ordinary`
+including long misses, malformed-looking input and special-token literals.
+No daemon, unsafe mapping or tokenizer substitution was added.
+
+### Where RPC bursts wait — bd-xp1up
+
+In a temporary optimized diagnostic build, timestamps were buffered until
+shutdown: line read, async receive, `get_state` entry, response ready, writer
+dequeue and flush. The server intervals use `Instant` internally. The client
+timed first write through last raw line, rotated send order, then verified JSON
+and session identity. No timing patch remains in `src/rpc.rs`.
+
+Four waves per condition, 20 clients, one outstanding request each, 20 ms
+between bursts. Forty bursts per quiet wave, 100 per loaded wave. Load was a
+five-client saved replay overlapping part of the wave, not sustained traffic.
+All 14,400 burst replies passed. Median of per-wave p95s in ms for the **last
+responder**; columns are independent quantiles, not additive:
+
+| Condition | Whole burst | Read → async receive | Handler incl. encoding | Ready → writer | Write + flush |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Quiet | 4.43 | 2.90 | 0.52 | 0.22 | 0.011 |
+| Overlapping replay | 4.72 | 2.91 | 0.48 | 0.32 | 0.009 |
+
+Uninstrumented baseline quiet p95 was 4.72 ms. Traced and baseline idle
+samples were both about 80 interrupt wakes/s across 20 clients. This is not
+a demonstrated speedup. The read-to-receive gap includes enqueue and thread
+scheduling; it does not prove a particular channel or runtime defect. Keep
+event-driven waiting and cancellation semantics rather than reviving polling.
+
+### Ordered workspace scans — bd-hbutm
+
+`src/autocomplete.rs` stops scanning once earlier roots fill the 5,000-entry
+limit and formats only the remaining paths in the last root. The cache now
+checks root order before accepting even a queued result. Per-root discovery,
+sorting, ignore handling and the 30 s refresh policy are unchanged. Tests
+cover prefix equivalence and scan counts, reordering while a result waits,
+and changed ignore rules on the next scan.
+
+Run the ignored `autocomplete::tests::bench_multi_root_early_stop` test with
+`--nocapture`. Twelve alternating pairs in the test profile, with 5,050 files
+in the first directory and 500 in each of two more, yielded median **21.56 ms
+full vs 9.74 ms bounded**. All retained paths were identical. Bounded was
+faster in 11/12 pairs; the first bounded scan took 33.76 ms. This measures
+background refresh on saturated roots, not keystroke latency or a benefit
+when all roots fit.
+
+### Reuse counts within a compaction plan — bd-gqky1
+
+`src/compaction.rs` records one `u64` per exactly estimated suffix message,
+not the text, and consumes those counts backwards while finding the cut.
+With no usable provider total the suffix is the full history. If the cut
+reaches provider-covered messages they are counted lazily. Counts live only
+for this invocation; there is **no reuse across requests** and no new cache
+invalidation contract. The cheap below-threshold check still runs first.
+
+Optimized `session_workload_bench` fleet protocol as above, four alternating
+pairs per size, five calls per operation, first excluded, median of per-run
+warm medians. Each arm returned the same token total, 226 messages to
+summarize, one prefix message and the same split decision. No RPC timing
+hooks in this comparison. The only Rust change after timing was qualifying
+`ignore::WalkBuilder` at an autocomplete call site.
+
+| Clients | No usage, ms before → after | Provider usage, ms before → after | Unchanged shadow path, ms before → after |
+| ---: | ---: | ---: | ---: |
+| 1 | 9.402 → 9.122 | 0.536 → 0.559 | 8.834 → 8.975 |
+| 5 | 9.876 → 9.478 | 0.603 → 0.614 | 9.294 → 9.415 |
+| 20 | 9.959 → 9.544 | 0.627 → 0.645 | 9.315 → 9.443 |
+
+Without usage the candidate was faster in all 12 pairs (3–4% lower medians).
+With usage it was slower in all 12 pairs (about 10–23 µs higher medians).
+The unchanged shadow path also ran slightly slower. Do not infer a universal
+speedup or attribute small differences entirely to count reuse.
+
+Private evidence: `~/orca/archives/pi_agent_rust/fleet-next-FEJIjAgW/`
+(`fleet.py`, `active`, `audit.py`, `traces`, `timings.py`, `ranks.py`,
+`stream`, `diag.patch`, `burst5.py`, `finalAB`, `metrics.py`, `focused.log`).
+Binary and input hashes: sibling `pi-core-CELdomrJ/` directories
+`idle8candidate`, `fleet5diag` and `fleet5final`. No deployment or release.
