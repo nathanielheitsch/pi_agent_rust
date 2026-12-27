@@ -1867,3 +1867,76 @@ preserved the seeded byte prefix and parent chain. Not a power-loss test.
 Private harness, binaries and raw evidence:
 `~/orca/archives/pi_agent_rust/long-save-zf01e1TV/` (`measure_long.py`,
 `checked`, `paired`); baseline in `saved-turn-uFbauPOa/candidate`.
+
+## Saved RPC: entry count versus tool output size — bd-1rc7h
+
+**Reopening and validating the JSONL took 9.1 ms per resumed turn at 2,000
+extra messages and 88.6 ms at 20,000.** At a fixed 24 tool calls, growing
+the saved results from 6 KiB to 1 MiB added only 1.2 ms to that step, even
+though the whole turn took 24 ms longer. These are measurements of the
+existing implementation, not speedups from an incremental validator.
+
+### Untraced replay
+
+Medians of five single-writer runs per case, in ms except RSS. Ready and
+history start at process launch; history includes the driver's decoding and
+canonicalization of the `get_messages` response. First text and idle start
+at the resumed prompt, **after** history verification. CPU is the resumed
+Rust process through the 0.6 s post-turn idle sample. Peak RSS is macOS
+`wait4` maximum resident size for that process, not the Python driver.
+
+| Added history | Ready | History | First text | Idle | CPU | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000 messages | 45.1 | 57.0 | 48.6 | 74.7 | 110.9 | 66.3 |
+| 5,000 messages | 47.5 | 76.6 | 91.2 | 137.4 | 194.5 | 90.9 |
+| 10,000 messages | 52.1 | 112.9 | 161.0 | 236.6 | 338.9 | 125.2 |
+| 20,000 messages | 70.3 | 189.7 | 300.9 | 437.1 | 624.6 | 208.8 |
+| 6 KiB tool results | 46.2 | 47.0 | 21.8 | 36.1 | 56.0 | 57.3 |
+| 256 KiB tool results | 44.7 | 47.1 | 27.2 | 43.1 | 60.2 | 60.3 |
+| 1 MiB tool results | 44.5 | 50.3 | 40.2 | 60.2 | 77.6 | 65.0 |
+
+### What could incremental validation save?
+
+Three separate traced runs per case. Medians in ms; sum both saves within
+each run before taking the median. Share is the median of that run's combined
+`jsonl_append_open_validate` divided by its own prompt-to-idle time. The
+fingerprint column is separate in-memory work (`jsonl_append_fingerprint`).
+
+| Added history | Prompt validation | Reply validation | Combined validation | Share | Fingerprints |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2,000 messages | 4.58 | 4.56 | 9.14 | 12.1% | 5.65 |
+| 5,000 messages | 11.29 | 10.96 | 22.31 | 16.2% | 14.01 |
+| 10,000 messages | 22.46 | 22.49 | 44.97 | 18.6% | 27.83 |
+| 20,000 messages | 44.45 | 44.16 | 88.64 | 20.1% | 55.82 |
+| 6 KiB tool results | 0.27 | 0.27 | 0.54 | 1.4% | 0.28 |
+| 256 KiB tool results | 0.51 | 0.43 | 0.95 | 2.1% | 1.52 |
+| 1 MiB tool results | 0.92 | 0.88 | 1.79 | 3.0% | 5.15 |
+
+The combined column is an upper bound for eliminating **only that span**.
+A fast path that establishes its baseline on the prompt save can benefit
+only the reply save on this first resumed turn. It still needs to detect
+changes under lock, including same-size edits, and handle independent writers
+and attachment changes. File length and modification time alone are not proof.
+This would not remove in-memory comparisons, graph checks, syncs, provider
+serialization or the initial restore. At 20,000 messages the combined validation
+range was 87.89–88.74 ms; the untraced turn range was 435.36–438.29 ms.
+
+### Scope and checks
+
+Same optimized `d10016d6…` binary, Mac and offline edit/restart workflow as
+bd-4uxk6. Each fresh session received either alternating short text messages
+or 50 messages: one user request, 24 assistant call/result pairs (eight each
+of `read`, `grep` and `bash`) and a final assistant answer. Byte counts cover
+the synthetic result text only. This measures **replay**, not tool execution.
+
+Both 20,000 messages and 1 MiB triggered automatic compaction in preliminary
+128,000-token fixture probes. Those probes are excluded. All measured cases
+used a simulated 2,000,000-token context to isolate intact history, with
+8 MiB loopback request and 16/32 MiB RPC line/total driver limits. This is
+not a claim about typical model capacity, compacted sessions or live latency.
+The driver shuffles case order each round and verifies the full seeded history
+on disk, over RPC and on the provider wire. All 56 measured workflows passed
+the edit, identity, prefix, parent, exit and index checks from bd-4uxk6.
+Private archive: `~/orca/archives/pi_agent_rust/scale-tools-iKYujTql/`
+(`replay.py`, `measured/`, `series.log`; rerun from the checkout with
+`WIDE=1 python3 -IB ~/orca/archives/pi_agent_rust/scale-tools-iKYujTql/replay.py NEW_OUTPUT_NAME`).
