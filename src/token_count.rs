@@ -11,6 +11,9 @@
 //! diverge mostly on code-token frequencies, so O200k is the safer default
 //! for OpenAI-compatible hosts).
 
+#[cfg(feature = "packed-bpe")]
+mod packed;
+
 /// Token table families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenTable {
@@ -60,6 +63,9 @@ impl TokenCounter for BpeCounter {
             crate::latency_trace::Event::TokenAcquire,
             [table_id, bytes, u64::from(first)],
         );
+        #[cfg(feature = "packed-bpe")]
+        let bpe = packed::counter(table);
+        #[cfg(not(feature = "packed-bpe"))]
         let bpe = match table {
             TokenTable::O200k => tiktoken_rs::o200k_base_singleton(),
             TokenTable::Cl100k => tiktoken_rs::cl100k_base_singleton(),

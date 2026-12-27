@@ -1809,7 +1809,18 @@ impl<'a> EstimateAccumulator<'a> {
     }
 }
 
+#[cfg(test)]
 fn estimate_context_tokens(messages: &[SessionMessage]) -> ContextUsageEstimate {
+    estimate_until_below(messages, None).expect("unbounded estimate")
+}
+
+/// Replace byte bounds with exact counts one message at a time. An ordinary
+/// plan can stop when the savings strictly exceed the original excess over
+/// threshold. Never expose an incomplete estimate to cut selection.
+fn estimate_until_below(
+    messages: &[SessionMessage],
+    mut excess: Option<u64>,
+) -> Option<ContextUsageEstimate> {
     let mut last_usage: Option<(&Usage, usize)> = None;
     for (idx, msg) in messages.iter().enumerate().rev() {
         if let Some(usage) = get_assistant_usage(msg) {
@@ -1823,14 +1834,29 @@ fn estimate_context_tokens(messages: &[SessionMessage]) -> ContextUsageEstimate 
         .map(|(usage, index)| (calculate_context_tokens(usage), index))
         .filter(|(tokens, _)| *tokens != 0);
     let start = measured.map_or(0, |(_, index)| index + 1);
-    let suffix_counts: Vec<_> = messages[start..].iter().map(estimate_tokens).collect();
+    // Keep measured usage and debug calibration on their existing exact path.
+    if measured.is_some() {
+        excess = None;
+    }
+    let mut suffix_counts = Vec::with_capacity(messages.len() - start);
+    for message in &messages[start..] {
+        let mut acc = EstimateAccumulator::new();
+        acc.add_message(message);
+        let exact = acc.exact_tokens();
+        if let Some(remaining) = &mut excess {
+            // Flat costs cancel. Equality still requires a full estimate.
+            let saved = acc.upper_bound_tokens().saturating_sub(exact);
+            *remaining = remaining.checked_sub(saved)?;
+        }
+        suffix_counts.push(exact);
+    }
     let trailing_tokens = suffix_counts.iter().copied().fold(0, u64::saturating_add);
     let Some((usage_tokens, usage_index)) = measured else {
-        return ContextUsageEstimate {
+        return Some(ContextUsageEstimate {
             tokens: trailing_tokens,
             last_usage_index: None,
             suffix_counts,
-        };
+        });
     };
 
     let measured_total = usage_tokens.saturating_add(trailing_tokens);
@@ -1867,14 +1893,14 @@ fn estimate_context_tokens(messages: &[SessionMessage]) -> ContextUsageEstimate 
         }
     }
 
-    ContextUsageEstimate {
+    Some(ContextUsageEstimate {
         tokens: measured_total,
         last_usage_index: Some(usage_index),
         suffix_counts,
-    }
+    })
 }
 
-/// Cheap conservative upper bound on `estimate_context_tokens(..).tokens`
+/// Cheap conservative upper bound on the complete context estimate
 /// for the same message slice. It never invokes the active counter, so it
 /// cannot initialize the BPE tables, and it only supports the
 /// no-compaction decision: when this bound is strictly below the
@@ -2660,7 +2686,7 @@ pub fn prepare_compaction(
     path_entries: &[SessionEntry],
     settings: ResolvedCompactionSettings,
 ) -> Option<CompactionPreparation> {
-    prepare_compaction_impl(path_entries, settings, false, estimate_context_tokens)
+    prepare_compaction_impl(path_entries, settings, false, estimate_until_below)
 }
 
 /// Provider overflow is stronger evidence than the local threshold estimate.
@@ -2672,7 +2698,7 @@ pub(crate) fn prepare_overflow_compaction(
     path_entries: &[SessionEntry],
     settings: ResolvedCompactionSettings,
 ) -> Option<CompactionPreparation> {
-    prepare_compaction_impl(path_entries, settings, true, estimate_context_tokens)
+    prepare_compaction_impl(path_entries, settings, true, estimate_until_below)
 }
 
 fn overflow_compaction_user_index<E: Borrow<SessionEntry>>(path_entries: &[E]) -> Option<usize> {
@@ -2716,7 +2742,7 @@ fn prepare_compaction_impl<F>(
     exact_estimator: F,
 ) -> Option<CompactionPreparation>
 where
-    F: FnOnce(&[SessionMessage]) -> ContextUsageEstimate,
+    F: FnOnce(&[SessionMessage], Option<u64>) -> Option<ContextUsageEstimate>,
 {
     let settings = settings.with_mode_applied();
     if path_entries.is_empty() {
@@ -2755,6 +2781,7 @@ where
     //
     // Ordinary preparation first consults a conservative upper bound. If it is
     // below the threshold, the unchanged exact decision must also be a no-op.
+    let mut excess = None;
     if !force {
         let bound = upper_bound_context_tokens(&usage_messages);
         let threshold = u64::from(settings.context_window_tokens)
@@ -2771,6 +2798,10 @@ where
         if settings.enabled && bound < threshold {
             return None;
         }
+        // A saturated sum may hide arbitrary overflow, so never subtract from it.
+        if settings.enabled && bound != u64::MAX {
+            excess = Some(bound - threshold);
+        }
     }
     let exact_span = crate::latency_trace::Span::new(
         crate::latency_trace::Event::ExactEstimate,
@@ -2780,9 +2811,10 @@ where
             0,
         ],
     );
-    let estimate = exact_estimator(&usage_messages);
-    let tokens_before = estimate.tokens;
+    let estimate = exact_estimator(&usage_messages, excess);
     exact_span.finish();
+    let estimate = estimate?;
+    let tokens_before = estimate.tokens;
 
     if !force && !should_compact(tokens_before, settings.context_window_tokens, &settings) {
         return None;
@@ -6542,12 +6574,49 @@ mod tests {
         ];
         let calls = Cell::new(0);
         let result =
-            prepare_compaction_impl(&entries, settings_window(128_000, 10_000), false, |_| {
+            prepare_compaction_impl(&entries, settings_window(128_000, 10_000), false, |_, _| {
                 calls.set(calls.get() + 1);
                 panic!("exact estimator must not run below the safe bound");
             });
         assert!(result.is_none());
         assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn tightening_byte_bound_is_strict_and_preserves_exact_cut_counts() {
+        let messages = [
+            make_user_text(&"test ".repeat(100)),
+            make_assistant_text("zero usage", 0, 0),
+            make_tool_result("literal <|endoftext|> 🦀"),
+        ];
+        let bound = upper_bound_context_tokens(&messages);
+        let full = estimate_context_tokens(&messages);
+        let savings = bound - full.tokens;
+        assert!(savings > 0);
+        assert!(estimate_until_below(&messages, Some(savings - 1)).is_none());
+        for excess in [savings, savings + 1, bound] {
+            let exact = estimate_until_below(&messages, Some(excess)).unwrap();
+            assert_eq!(exact.tokens, full.tokens);
+            assert_eq!(exact.suffix_counts, full.suffix_counts);
+        }
+    }
+
+    #[cfg(all(feature = "bpe-tokens", feature = "ftui"))]
+    #[test]
+    fn ordinary_plan_stops_before_counting_the_rest_of_a_long_history() {
+        let entries = [
+            user_entry("1", &"test ".repeat(100)),
+            user_entry("2", "not needed"),
+        ];
+        let (plan, rows) = crate::latency_trace::testing(true, || {
+            prepare_compaction(&entries, settings_window(500, 0))
+        });
+        assert!(plan.is_none());
+        let calls = rows
+            .iter()
+            .filter(|row| row[2] == crate::latency_trace::Event::TokenCount as u64 && row[3] == 1)
+            .count();
+        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -6557,13 +6626,13 @@ mod tests {
         for threshold in [5, 4] {
             let calls = Cell::new(0);
             let result =
-                prepare_compaction_impl(&entries, settings_window(threshold, 0), false, |_| {
+                prepare_compaction_impl(&entries, settings_window(threshold, 0), false, |_, _| {
                     calls.set(calls.get() + 1);
-                    ContextUsageEstimate {
+                    Some(ContextUsageEstimate {
                         tokens: 1,
                         last_usage_index: None,
                         suffix_counts: Vec::new(),
-                    }
+                    })
                 });
             assert!(result.is_none());
             assert_eq!(calls.get(), 1, "threshold={threshold}");
@@ -6576,14 +6645,15 @@ mod tests {
         let text = "x".repeat(50_000);
         let entries = vec![user_entry("1", &text)];
         let calls = Cell::new(0);
-        let result = prepare_compaction_impl(&entries, settings_window(20_000, 0), false, |_| {
-            calls.set(calls.get() + 1);
-            ContextUsageEstimate {
-                tokens: 1,
-                last_usage_index: None,
-                suffix_counts: Vec::new(),
-            }
-        });
+        let result =
+            prepare_compaction_impl(&entries, settings_window(20_000, 0), false, |_, _| {
+                calls.set(calls.get() + 1);
+                Some(ContextUsageEstimate {
+                    tokens: 1,
+                    last_usage_index: None,
+                    suffix_counts: Vec::new(),
+                })
+            });
         assert!(result.is_none());
         assert_eq!(calls.get(), 1);
     }
@@ -6689,13 +6759,14 @@ mod tests {
             keep_recent_tokens: 1,
             ..settings_window(128_000, 0)
         };
-        let forced = prepare_compaction_impl(&entries, forced_settings, true, |_| {
+        let forced = prepare_compaction_impl(&entries, forced_settings, true, |_, excess| {
+            assert_eq!(excess, None);
             calls.set(calls.get() + 1);
-            ContextUsageEstimate {
+            Some(ContextUsageEstimate {
                 tokens: 0,
                 last_usage_index: None,
                 suffix_counts: Vec::new(),
-            }
+            })
         });
         assert!(forced.is_some());
         assert_eq!(calls.get(), 1);
@@ -6706,13 +6777,14 @@ mod tests {
         };
         let calls = Cell::new(0);
         assert!(
-            prepare_compaction_impl(&entries, disabled, false, |_| {
+            prepare_compaction_impl(&entries, disabled, false, |_, excess| {
+                assert_eq!(excess, None);
                 calls.set(calls.get() + 1);
-                ContextUsageEstimate {
+                Some(ContextUsageEstimate {
                     tokens: 0,
                     last_usage_index: None,
                     suffix_counts: Vec::new(),
-                }
+                })
             })
             .is_none()
         );
@@ -6726,13 +6798,13 @@ mod tests {
         };
         let calls = Cell::new(0);
         assert!(
-            prepare_compaction_impl(&entries, aggressive, false, |_| {
+            prepare_compaction_impl(&entries, aggressive, false, |_, _| {
                 calls.set(calls.get() + 1);
-                ContextUsageEstimate {
+                Some(ContextUsageEstimate {
                     tokens: 0,
                     last_usage_index: None,
                     suffix_counts: Vec::new(),
-                }
+                })
             })
             .is_none()
         );

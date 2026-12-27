@@ -1398,3 +1398,154 @@ Cargo.lock, src/main.rs, compile.py, heap, compare2, solo, compute.py).
 The diagnostic binary and clean rebuild are under sibling
 `pi-core-CELdomrJ/{follow6diag,follow6clean}`. No private user sessions,
 live inference or deployment.
+
+## Packed tokenizer in Pi — bd-lqm5z
+
+**Opt-in only:** add `--features packed-bpe` to a development build. Ordinary
+builds still use the upstream counter. Minimal builds without either BPE
+feature retain the heuristic. Cargo also resolves the optional host decoder
+when the regular BPE dependency is enabled, but only the experimental build
+generates and embeds packed tables. No runtime download, disk cache, service
+or cross-client access to text.
+
+Compared the previous clean optimized build with a tokenizer-only change on
+the same Mac. Source snapshots differed only in Cargo.toml, Cargo.lock,
+build.rs and the token_count module. The build script decodes ordinary ranks
+using tiktoken-rs 0.12.1. Both generated blobs matched the earlier standalone
+experiment byte for byte. Feature tests check all 300,254 ranks and the same
+number of misses, compare counts for every valid UTF-8 key, and exercise
+eight concurrent callers, repeated runs and literal special tokens. A regex
+execution error uses the conservative whole-text byte count, not a partial
+sum. These checks are not a proof for all Unicode strings.
+
+### Saved Pi sessions
+
+Four alternating pairs, **20 real RPC clients** per wave, independent session
+directories, synthetic loopback responses, no usage reported. Eight turns
+each, synchronized at turn boundaries; checked every provider history,
+streamed reply, identity, saved assistant text and usage, and clean exit.
+The first five turns stay below the byte bound. Turn six initializes O200k
+during finalization, after first text. Medians across waves of sums for
+macOS physical footprint, client medians for time. Samples after settling,
+not peak RSS or system-wide memory. File-backed pages still cost memory.
+
+| 20 clients | Reference | Packed |
+| --- | ---: | ---: |
+| After turn five, MiB | 854.8 | 844.9 |
+| After turn six, MiB | 1,722.4 | 873.0 |
+| After turn eight, MiB | 1,754.0 | 899.5 |
+| Turn six, prompt to idle, ms | 434.6 | 306.4 |
+| Turn six, CPU per client between samples, ms | 127.7 | 33.0 |
+| Turn six, first text, ms | 142.9 | 163.6 |
+| Turns seven and eight, prompt to idle, ms | 313.2 | 293.5 |
+
+This is about **855 MiB less** after eight turns, not the full standalone
+two-table saving. It does not show faster first text. Most short or
+usage-reporting sessions never pay for a tokenizer here.
+
+### Pi library benchmark
+
+Six alternating pairs at each concurrency, fresh processes, mixed 4,112-byte
+corpus in the existing session workload example. Loaded O200k then Cl100k;
+one first and eight warm counts each. Both builds returned 1,142 and 1,143
+tokens respectively. The 256-message plans agreed on counts (35,280
+unmeasured and 42,000 measured), cut sizes and split status.
+
+| 20 processes | Reference | Packed |
+| --- | ---: | ---: |
+| Both tables loaded, MiB | 1,208.5 | 126.6 |
+| O200k first, ms | 138.06 | 4.61 |
+| Cl100k first, ms | 57.28 | 3.05 |
+| O200k warm, µs | 319 | 279 |
+| Cl100k warm, µs | 502 | 465 |
+| Unmeasured plan warm, ms | 9.67 | 8.54 |
+| Optimized Pi executable, bytes | 43,756,752 | 43,261,232 |
+
+The first feature build of Pi plus the example took 351 s with a populated
+cache, including new host dependencies. Not a clean-build delta. Mixed text
+does not resolve the earlier warm Cl100k code regression. Keep the experiment
+off by default pending broader workloads, worst-case scratch memory and
+build-cost review.
+
+The first four solo pairs were noisy. On turns 7–11, median time to idle
+rose from 64 to 82 ms, but the usage-reporting control that never initialized
+the tables also rose from 38 to 63 ms. In six further alternating triples
+(reference, packed, packed plus the following experiments, then reversed),
+the tokenizer-only comparison was 66 → 63 ms on warm long turns and 37 → 38
+ms on the usage control. The first exact turn fell from 138 to 48 ms.
+Treat the warm difference as inconclusive.
+
+## Stop counting when the remainder must fit — bd-usqul
+
+**Enabled on the normal planning path.** Session entries are publicly
+mutable. A cached result keyed by ID or length would be unsound, and an
+extra retained copy of the history is a poor fit for a memory optimization.
+Instead, on an ordinary unmeasured history, start with the existing upper
+bound minus the effective threshold. Subtract the difference between each
+message's bound and its exact count. Stop only if the remaining excess
+would go negative. At equality, continue. Never use partial counts for a
+cut. Measured usage and debug calibration, forced overflow, disabled mode
+and a saturated bound keep the complete estimator. No text, result or
+invalidation state survives the call. The two decision points still run.
+
+Six alternating solo pairs of the previous clean binary and the new default
+build, independent of the packed backend and retry trial. Same saved RPC
+fixture as above, extended to eleven turns. Median across pairs of each
+client's median for turns 7–11; CPU from the difference between the settled
+samples after turns 6 and 11 divided by five. All six long-session pairs
+improved on median time to idle.
+
+| Per turn, ms | Reference | New default |
+| --- | ---: | ---: |
+| Long, no usage: first text | 31.8 | 23.8 |
+| Long, no usage: idle | 65.5 | 53.3 |
+| Long, no usage: CPU | 37.0 | 22.8 |
+| Short, no usage: idle | 31.7 | 31.6 |
+| Long, measured: idle | 37.4 | 36.8 |
+
+The first cold exact turn still loads O200k. A separate four-pair workload
+with an actual cut kept identical plan fields; 20-process warm planning
+was 10.11 → 10.23 ms without usage and 0.70 → 0.69 ms measured. No speedup
+claimed for required cuts, live inference, or all session shapes.
+
+### Shared index: faster polling rejected — bd-gwysq
+
+Compared the original 4–12 ms index retry jitter (64 attempts before slow
+polling) to 2–6 ms (128 attempts). No lock ownership, heartbeat, JSONL sync,
+FULL commit, recovery or acknowledgment changes. Both builds used packed
+counting; the second also had the incremental compaction check below, which
+the short edit fixture never reaches. Six alternating pairs of 20 synchronized
+writers with one warm shared index and separate client profiles, four pairs
+of warm private indexes and four solo pairs. Each workflow included a
+restart. Checked provider and tool history, saved identities and messages,
+SQLite quick_check, row/file agreement, generations and lock removal.
+
+| Warm shared index, edit | Original | Faster retry |
+| --- | ---: | ---: |
+| Median of wave medians to idle, ms | 647.5 | 700.2 |
+| Median of wave p95s, ms | 811.3 | 825.2 |
+| Median summed index acquisition per client, ms | 411.3 | 441.3 |
+| Median client CPU, ms | 73.6 | 73.5 |
+
+Shared edit latency worsened in five of six pairs. Resume was mixed
+(442 → 431 ms); private edits were 551 → 533 ms and solo 62 → 65 ms.
+These are separate medians, not additive components.
+
+Aligned persistence trace timestamps for the two acquisitions per client.
+For the original policy, **126 of 199 ms mean wait per acquisition** overlapped
+a prior holder between successful acquisition and connection close, including
+101 ms in commits. Only about 1 ms overlapped an unfinished JSONL barrier
+after connection open. Of the remaining 73 ms, 24 ms overlapped post-close
+cleanup up to upsert completion or the next acquisition, whichever came
+first. The last 49 ms includes filesystem work, scheduling and retries, not
+necessarily sleep. Faster polling did not reduce it (50 ms). These boundaries
+bracket release and acquisition; they do not timestamp the kernel directory
+operations. Keep the original retry policy. No durability tradeoff.
+
+Local evidence: `~/orca/archives/pi_agent_rust/pi-trial-EwY5sJaj/`
+(trial.py, fleet.py, real.py, retry.py, handoff.py, results.py, pack1,
+pack2, standard, pair, many, one, repeat, plan, standardAB, retries).
+Control: sibling `pi-core-CELdomrJ/follow6clean`. The timed experimental
+builds predate a build-script diagnostic change for unexpected ranks or
+lengths; the final feature tests regenerated identical table bytes.
+No private sessions, live provider, or deployment.

@@ -89,6 +89,46 @@ fn compress_embedded_text_assets() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// Generate from the pinned decoder, not a registry path or a network fetch.
+// Directory offsets are absolute; each bucket holds (length:u8, rank:u24, key).
+#[cfg(feature = "packed-bpe")]
+fn pack_token_tables() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
+    for (name, decoder, ranks, bits) in [
+        ("o200k.bin", tiktoken_rs::o200k_base()?, 199_998_u32, 18),
+        ("cl100k.bin", tiktoken_rs::cl100k_base()?, 100_256, 17),
+    ] {
+        let mut buckets = vec![Vec::new(); 1 << bits];
+        for rank in 0..ranks {
+            let key = decoder.decode_bytes(&[rank])?;
+            if !(1..=128).contains(&key.len()) {
+                return Err("ordinary token length outside packed table limits".into());
+            }
+            let hash = key.iter().fold(2_166_136_261_u32, |hash, byte| {
+                (hash ^ u32::from(*byte)).wrapping_mul(16_777_619)
+            });
+            let bucket = &mut buckets[(hash >> (32 - bits)) as usize];
+            bucket.extend_from_slice(&((rank << 8) | u32::try_from(key.len())?).to_le_bytes());
+            bucket.extend_from_slice(&key);
+        }
+        if decoder.decode_bytes(&[ranks]).is_ok() {
+            return Err("unexpected extra rank in pinned token table".into());
+        }
+        let mut blob = Vec::new();
+        let mut offset = u32::try_from((buckets.len() + 1) * 4)?;
+        for bucket in &buckets {
+            blob.extend_from_slice(&offset.to_le_bytes());
+            offset += u32::try_from(bucket.len())?;
+        }
+        blob.extend_from_slice(&offset.to_le_bytes());
+        for bucket in buckets {
+            blob.extend_from_slice(&bucket);
+        }
+        std::fs::write(dir.join(name), blob)?;
+    }
+    Ok(())
+}
+
 fn emit_benchmark_build_fingerprint() -> Result<(), Box<dyn std::error::Error>> {
     fn required_env(name: &str) -> Result<String, std::io::Error> {
         std::env::var(name).map_err(|_| {
@@ -119,6 +159,8 @@ fn emit_benchmark_build_fingerprint() -> Result<(), Box<dyn std::error::Error>> 
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     compress_embedded_text_assets()?;
+    #[cfg(feature = "packed-bpe")]
+    pack_token_tables()?;
     emit_benchmark_build_fingerprint()?;
 
     let build = Build::builder().build_timestamp(true).build();
