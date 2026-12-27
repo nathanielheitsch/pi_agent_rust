@@ -1,10 +1,9 @@
 # Adaptive context — implementation specification
 
-**Design accepted for an offline, opt-in experiment. Start with A only.**
-The project lead resolved O-1 through O-7 in §14. The first deliverable is
-an opportunity report with unchanged requests, not a paging implementation.
-Later stages depend on measured gates. This is a design, not evidence of a
-quality gain, a live trial, or a change to the default.
+**Offline, opt-in experiment. Phase A results below; next: B-1 only.**
+The project lead resolved O-1 through O-7 in §14. Later stages depend on
+measured gates. This design is not evidence of a quality gain, a live
+trial, or a change to the default.
 
 [Offline benchmark, revision 1](adaptive-context-benchmark.md): 64/76
 tool-heavy pressure events reached the simulated target. Eager counting
@@ -12,7 +11,8 @@ missed the resource budgets. Deferred counting passed the native startup
 and RSS checks, and a synthetic recovery audit restored all 142 selected
 results. [Additional replay controls](adaptive-context-benchmark.md#additional-controls-saved-histories-and-native-output-shapes-bd-97nmy)
 cover interruptions, SDK overflow, manual reductions and native lookups.
-**Go for isolated B-1 testing only.** No live reader, paging or quality trial.
+**Go for isolated B-1 testing only** under the [multi-agent constraints](#67-multi-agent-resource-contract).
+No live reader, paging or quality trial.
 
 Inputs of record, verified against `fa49a78d6`:
 
@@ -157,10 +157,11 @@ each becomes a binding constraint.
   v4 header, and `fold_oldest` refuses v3 outright. Paging therefore cannot
   invent a new record type inside a v4 session without a version decision
   (§10.2).
-- **CA-7 — The archive decode is not memoized.** `bd-wiw80` is open. Any
-  paging design that re-decodes archives per request would multiply that cost.
-  §8.6 makes the projection cache the single reader and forbids per-request
-  archive work.
+- **CA-7 — Fold caching is partial.** `FoldReplay::apply_cached` can reuse
+  one decoded depth-one projection per session by immutable archive identity.
+  It still validates metadata and compares the live prefix. Nested overlays
+  can still decode; `bd-wiw80` remains open. Do not add a second decode or
+  treat a cache hit as authorization (§8.6).
 - **CA-8 — The benchmark's validity rule conflicts with this trial.**
   `scripts/perf/headless_rpc_benchmark.py:421` treats `auto_compaction_*` as an
   invalid frame. This trial *needs* to observe reduction events. Borrow the
@@ -366,15 +367,19 @@ already present in saved assistant messages. Preserve the **same** identity:
    identifies a source, never authorizes access. Require a single unambiguous
    text block unchanged by screening for initial eligibility. No raw-body hash
    is published as telemetry.
-3. At append use `Session::append_model_message_with_identity` or the same
-   checked primitive with the reserved ID, timestamp and actual parent at
-   ordered append. Preserve parent on idempotent retry. Never navigate to a
-   conflicting ID. Do not promote a reservation whose content changed. If a
-   persistence path cannot guarantee this contract, leave its results unpaged.
-4. Rebuild the index from the admitted active path on resume. No separate
-   binding file. A fork via `init_from_fork_plan` inherits entries but gets
-   a different session ID and new locators. An ordinary descendant may use
-   a shared ancestor, never a sibling-only result. No pin grants authority.
+3. Bind the actual parent once at ordered append. For a new ID require the
+   expected session and current parent; on retry check the full original
+   entry (including timestamp and parent) and current ancestry. An exact
+   replay on that path is a **no-op**, even after descendants arrive. Reject
+   conflicts and stale or foreign claims without touching the leaf, queued
+   mutations or entries. Do not call `Session::append_model_message_with_identity`
+   blindly: it calls `navigate_to` even on identical replay. Preserve terminal
+   RPC recovery semantics; if that path cannot carry the same reservation
+   through cancellation and retry, leave the result unpaged.
+4. On reopen derive bindings **on demand** from admitted active-path
+   sources (§6.7), not a separate binding file. A fork via `init_from_fork_plan`
+   gets a different session ID and new locators. An ordinary descendant may
+   use a shared ancestor, never a sibling-only result. No pin grants authority.
 
 - **R-B4.** Resolve only in the current session’s authorized live or durable
   index. Revalidate source identity, content version, originating tool access,
@@ -405,9 +410,12 @@ before its next save. Therefore:
 - **R-B7.** On save, either commit a recoverable binding **together with its
   source**, or expose neither on resume. There is no state where a handle
   survives a restart pointing at nothing.
-- **R-B8.** Crash after source persistence but before index publication:
-  reconstruct the same handle from the source. If the source is missing, never
-  synthesize it from a prior citation. Preserve existing save quarantine.
+- **R-B8.** Reconcile against `Session::accept_persisted_state` or a validated
+  reopen, not an in-memory append, scheduled autosave or picker index row.
+  Recheck the accepted session, path, source and provenance: save can replace
+  the entries and select a different leaf. If the source committed before
+  index publication, reconstruct the same handle. Never synthesize a missing
+  source from a citation. Preserve existing save quarantine.
 - **R-B9.** Never rely on temporary spill files for durable recovery. Given
   CA-4, the artifact directory is out of scope for handle resolution entirely.
   Exclude all spills, truncated previews and ambiguous origins in this trial.
@@ -492,6 +500,64 @@ response including metadata; fail explicitly if not even one character fits.
 Search only screened metadata in the first experiment. A pin prevents new
 eviction of visible evidence; it does not expand an old descriptor. Peek
 protects the recovered tail and leaves the old prefix untouched.
+
+### 6.7 Multi-agent resource contract
+
+The [concurrent saved-session measurements](long-session-performance.md#concurrent-session-index-attribution--bd-p8ecl)
+show why the observation index must not become a second shared writer.
+With 20 clients and a warm shared root, median summed index acquisition
+was 418 ms per edit, versus 2.3 ms connecting. The [ordinary planner](long-session-performance.md#stop-counting-when-the-remainder-must-fit--bd-usqul)
+also stops early on some histories. Neither result measures adaptive v4 runs.
+Review baseline: `e9463372f` → `c15dc9fa7`. Packed BPE was optional at
+that revision. The plan also covers making it the default (`bd-palmm`)
+and concurrent eval delegation (`bd-qw5l8.4`); neither is a prerequisite.
+
+- **R-B20. Keep evidence local.** Use bounded metadata owned by one session,
+  not the workspace, process fleet or `SessionIndex`. Borrow canonical bodies
+  for validation; retain neither a body copy nor a strong reference prolonging
+  its lifetime. Pins protect evidence from paging, not memory allocations.
+  No extra save, shared lock, index generation, sync, polling loop or worker.
+  Keep `SessionIndex::sync_and_index_jsonl` free to overlap connection setup
+  with sync; never run observation work inside its lock or durability barrier.
+  SQLite session storage is authoritative too; its picker row is not.
+- **R-B21. Bound cold recovery.** No eager body hashing, tokenization or
+  archive expansion on open. Reserve identity only before first exposure;
+  derive a durable locator from the existing ID, never rewrite an old row.
+  Before B-2 passes, cap metadata bytes, entries, whole-source validation
+  bytes and cold lookup work, including misses. A body digest alone is not
+  a cheap reverse lookup. Prove an early handle still resolves after cache
+  eviction, later appends and cold reopen without hashing every result.
+  If this needs a routing hint, verify the full §6.2 binding independently
+  and reprice descriptors. Never issue a handle that depends on cache
+  residency. If bounded recovery or trusted native origin cannot be proved
+  from v4, **hold paging** for that source; do not weaken screening or add a
+  sidecar. Report truncated search separately from lookup failure.
+- **R-B22. Cache hints, not authority.** `Session.entries` is publicly
+  mutable. An ID, position, length, leaf or digest alone cannot validate a
+  result or a decision. Recheck the actual call/result, selected path and
+  policy at use; reuse work only with immutable inputs or a witness covering
+  every relevant mutation. Discard stale work across awaits. `status`, RPC
+  `get_state` and redraws consume authorized receipts only; omit unavailable
+  statistics rather than warming the index, recounting or replaying history.
+- **R-B23. Preserve cheap paths.** Binding and promotion need no token
+  counts. Keep the Phase A eligibility guard for *new paging work only*,
+  not for existing handles, mandatory screening, fit checks or overflow.
+  Size the bounded serialized page with `token_count::count_tokens` for the
+  current provider, not a private tokenizer or a count of the whole source.
+  Use the byte ceiling first. With BPE disabled, bytes/4 is an estimate,
+  not a hard cap; conservatively charge one token per UTF-8 byte for the
+  reader limit. Never use a partial ordinary estimate as a receipt or cut.
+  `estimate_until_below` is not the fold path: both fold-capable entry and
+  RPC post-turn currently call `estimate_model_context_tokens`. Measure
+  those paths separately; B must not replace either reducer.
+- **R-B24. Keep delegated calls separate.** Only a direct native call with
+  a uniquely matched, admitted transcript result can supply evidence. A
+  nested `eval` read, its progress event or a script returning the same
+  text is not that result. Discovery and read-only scheduling grants do
+  not authorize retrieval. Initially refuse nested reader calls at the
+  invocation boundary, including serialized fallbacks. Reserve peek and pin
+  budgets in transcript order before concurrent work; retries and parallel
+  calls share the same per-turn peek allowance.
 
 ---
 
@@ -672,9 +738,9 @@ Deterministic, total order, no randomness:
   branch, security, schema or source changes. Recalculate fit after invalidation.
   Rebuilding the transcript on every FTUI redraw is forbidden; mutating state
   during inspection is forbidden.
-- **R-D16.** No per-request archive decode. Given `bd-wiw80` (CA-7), the
-  projection consumes the already-rebuilt message list. If memoization is
-  needed, that is `bd-wiw80`'s work, not something paging silently assumes.
+- **R-D16.** No additional per-request archive decode. Consume the already
+  rebuilt message list; preserve all existing integrity checks on hits and
+  misses (CA-7). Keep further fold memoization separate (`bd-wiw80`).
 
 ### 8.7 Cache economics
 
@@ -1215,6 +1281,30 @@ statistics.
 | AC-55 | Compare capture to generation-matched FTUI and RPC receipts; changing hook output invalidates the generation. Repeated inspection never triggers another batch. | R-C9…R-C13, R-D22, R-F2, R-F6 |
 | AC-56 | Exercise off, shadow, paging and hybrid at the legacy RPC equality boundary and on resume; no new automatic durable fold while the live suffix is unsaved. | R-C3, R-D19, R-H8 |
 
+### Multi-agent retrieval (B)
+
+| # | Case | Requirements |
+|---|---|---|
+| AC-57 | Retry after a descendant, cancellation and conflicting parent. Assert identical leaf, entries and autosave queue on no-op or refusal. Mutate same-length content or call provenance under unchanged IDs; refuse stale access even after pin. | R-B4…R-B8, R-B22 |
+| AC-58 | On JSONL and SQLite, delay or deny picker publication after source commit; reopen directly and recover. Failed source persistence cannot be rescued by a stale picker row. Compare save, lock, generation and sync counts to matched controls. | AC-14, R-B8, R-B20 |
+| AC-59 | Cold reopen a long history with nested folds. Exercise cache eviction, early hit, misses, oversized evidence and repeated inspection. Assert bounded work, no retained bodies, no extra idle or resume scans, archive decodes or counts. Test page caps on both tables and minimal builds. | AC-44, R-B21…R-B23 |
+| AC-60 | Run the paired fleet replay below. Check exact recovery, no cross-client disclosure and no extra shared writes. Missing measurements or exceeded budgets hold integration. | R-B20…R-B23, §14 |
+| AC-61 | Interleave direct and delegated reads with identical text and repeated IDs; reject ambiguous matches and nested reader calls. Race nine direct peeks, retry and switch session mid-flight: at most eight admitted, no stale disclosure. | R-B16, R-B24 |
+
+For AC-60 alternate matched optimized builds or modes (off vs retrieval
+without masking) with **1 and 20 independent Pi processes**, private vs
+shared sessions roots, distinct sessions, repeated call IDs and per-client
+sentinels. Include short edits, long histories with and without provider
+usage, nested v4 restart, first peek and idle state bursts. Match ordinary
+tool-result saves in controls. Verify captured requests for unchanged arms,
+saved paths, index rows and generations, and rejection of another client's
+handle. Record build/features and separate first text from idle (p50/p95),
+CPU, startup, peak RSS, summed physical footprint at matched turns, lock
+wait, count calls and fold decodes. Compare with the **current** counter,
+not Phase A timings. Retain §14's 5% startup and peak RSS limits; also hold
+if paired median summed footprint grows by more than 5% at any matched
+turn. Freeze wave counts and latency/CPU tolerances before measuring.
+
 ---
 
 ## 16. Implementation tickets
@@ -1222,7 +1312,7 @@ statistics.
 Rows are work units, not permission to land disconnected modules. Group
 registry, consumer and safety dependencies in the same change when needed.
 Each phase exit is a hard prerequisite in addition to the row dependencies.
-In particular B-4 must not expose a usable reader before B-5…B-8 pass in
+In particular B-4 must not expose a usable reader before B-5…B-9 pass in
 the same integration; C-5 needs all B and C-prereq exits. Run the full local
 gate on product changes. Nothing here ships enabled by default.
 
@@ -1239,18 +1329,19 @@ gate on product changes. Nothing here ships enabled by default.
 
 | Ticket | Scope | Depends on | Exit |
 |---|---|---|---|
-| **B-1** | `src/observation.rs`: handle contract, lifecycle and session/path binding | A-3, A-4 | R-B4…R-B7 |
-| **B-2** | Bounded index: metadata search, pagination, work budget, truncation markers | B-1 | R-B13 |
+| **B-1** | `bd-rfn3v`: offline live identity → ordered append → accepted save → reopen; no reader or request changes | A-3, A-4 | R-B4…R-B8, AC-57 |
+| **B-2** | Session-local metadata, bounded cold resolution, search and pagination | B-1 | R-B13, R-B21, AC-59 (index) |
 | **B-3** | `src/observation_reader.rs`: five-op tool, schema, no-path rule, historical-evidence marking | B-2 | R-B12, R-B14, R-F3…R-F5 |
 | **B-4** | Policy-gated native reader registry integration, inventory and selection tests | B-3 | O-3; AC-1, AC-52 |
-| **B-5** | Authorization re-check, pin lifetime, invalidation on branch/rewind/tool-set change | B-3 | AC-4, AC-9, AC-13 |
-| **B-6** | Live-vs-durable binding and promotion at save; crash-boundary behavior (R-B7, R-B8) | B-1 | AC-14 |
+| **B-5** | Authorization re-check, direct invocation, shared turn budgets, pin lifetime, invalidation on branch/rewind/tool-set change | B-3 | AC-4, AC-9, AC-13, AC-61 |
+| **B-6** | Fault-inject both stores, terminal RPC cancellation and independent picker failure | B-1 | AC-14, AC-58 |
 | **B-7** | Negative fixtures: guessed IDs, changed permissions, invalid pagination, injection in old output, missing spill files | B-3 | AC-5…AC-8, AC-12 |
 | **B-8** | Prove integrity/privacy against existing session, secrets and tool policies; confirm spill directory is never used for resolution (CA-4) | B-5, B-6 | AC-10, R-B9 |
+| **B-9** | Offline multi-process qualification with a harness-only reader before exposure | B-3, B-5…B-8 | AC-59, AC-60 |
 
 **B exit:** exact admitted-text recovery across supported save/restart paths,
 zero cross-branch disclosure, stale edits refused, no broken references on
-interrupted writes.
+interrupted writes, and the multi-agent resource contract met.
 
 ### Phase C-prereq — one decision per generation (can start after A)
 

@@ -27,16 +27,19 @@ Example acceptance story: the owner prohibits relaxing durability, then changes 
 
 ### B. Build safe retrieval before hiding anything (depends on A)
 
+**Next: offline B-1 only (`bd-rfn3v`).** Follow the [multi-agent contract](adaptive-context-spec.md#67-multi-agent-resource-contract) and [acceptance cases](adaptive-context-spec.md#multi-agent-retrieval-b). Prove identity through the existing save path without registering a reader, changing requests or hiding text. An identical retry after later messages must not move the leaf.
+
 1. Define opaque, non-reusable evidence handles bound to session, authorized path, stable source identity and content version. Support live uncommitted results as well as durable entries; specify promotion at save, crash boundaries and invalidation on branch/rewind. Tool call IDs or paths alone are insufficient.
 2. Design one bounded native context tool: `status`, `search`, `peek`, `pin`, `unpin`. Start with metadata search and paginated text; include continuation, truncation, not-found, permission and budget semantics. No filesystem path input. The tool must be available before a handle replaces content, including after a tool-set change. Never hide evidence in restricted runs without a reader.
 3. A peek appends historical, untrusted tool evidence at the tail. It does not replay actions, mutate old messages, authorize instructions, issue fresh edit anchors or resurrect secrets. Bound returned bytes, tokens, search work, pins and auto-pin lifetime. Protect recently recovered data against immediate eviction; prevent nested references and retrieval loops.
 4. Prove integrity and privacy against the existing session, secrets and tool policies. Never rely on temporary spill files for durable recovery. Define handling for deleted, corrupt, unavailable, truncated and no-longer-authorized sources. Prefer leaving original permitted content visible over producing an unusable reference.
+5. Keep only bounded, session-local metadata. Resolve cold handles on demand from authorized entries, never through the shared picker index. No extra writes, eager rehashing, token counts during binding, background polling or new fold decodes. Recheck mutable entries even on cache hits.
 
 **Lifecycle to specify:** admit → bind → project → retrieve → invalidate. Bind to live session-owned evidence before exposing a reference; on save, either commit a recoverable binding with its source or expose neither on resume. Separate stable source identity from the short-lived authorization snapshot: appending a turn must not break every handle, but every lookup must recheck current path membership and policy. Invalidate cached resolutions, pins and indexes when that authority changes.
 
 `tool_output_artifact_scope_dir` can fall back to call-only scope; `append_tool_output_artifact_notice` embeds a path in result text. Neither that text, a matching content digest, nor a notice copied into a fold grants file access. Do not follow those paths. Initially exclude spill-bearing results if the admitted preview and its truncation provenance cannot be safely separated. Test identical content and repeated call IDs in distinct sessions, missing spill files, revoked authorization after pinning and a crash between evidence save and index publication.
 
-**Exit:** exact admitted-text recovery across supported save/restart paths, zero cross-branch disclosure, stale edits refused, no broken references on interrupted writes. Negative fixtures must cover guessed IDs, changed permissions, invalid pagination and prompt injection in old output.
+**Exit:** exact admitted-text recovery across supported save/restart paths, zero cross-branch disclosure, stale edits refused, no broken references on interrupted writes. Negative fixtures must cover guessed IDs, changed permissions, invalid pagination and prompt injection in old output. Before exposure, compare one and twenty simultaneous local clients with private and shared session roots against the current policy-off build (AC-60).
 
 ### Integration prerequisite for C: one decision per request generation (can start after A)
 
