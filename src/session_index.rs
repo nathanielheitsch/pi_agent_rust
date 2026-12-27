@@ -137,8 +137,12 @@ impl SessionIndex {
         self.upsert_meta(meta, Some(generation))
     }
 
-    /// Called under the session lock, after rename or append. Start the normal
-    /// per-save connection while the writer finishes its durability barrier.
+    pub(crate) fn needs_initial_open(&self) -> bool {
+        fs::symlink_metadata(&self.db_path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// Called under the session lock. Start the normal per-save connection
+    /// while the writer finishes publication and its durability barriers.
     /// Only the writer can supply the row, and only after the barrier succeeds.
     pub(crate) fn sync_and_index_jsonl(
         &self,
@@ -1013,17 +1017,41 @@ fn open_session_namespace_generation_for_lock(path: &Path) -> std::io::Result<st
 }
 
 fn note_session_namespace_change(sessions_root: &Path) -> Result<u64> {
-    let _generation = PersistenceTimer::start("session_index_generation");
-    fs::create_dir_all(sessions_root)?;
-    let path = session_namespace_generation_path(sessions_root);
-    let mut generation = open_session_namespace_generation_for_lock(&path)?;
-    fs4::FileExt::lock(&generation)?;
-    generation.write_all(b"\n")?;
-    generation.sync_data()?;
-    generation
-        .metadata()
-        .map(|metadata| metadata.len())
-        .map_err(Into::into)
+    PendingGeneration::reserve(sessions_root)?.sync()
+}
+
+/// Reserve the next byte under the namespace lock. The writer must finish
+/// syncing it before publishing the corresponding session mutation.
+#[must_use]
+pub(crate) struct PendingGeneration {
+    file: File,
+    number: u64,
+    _timer: Option<PersistenceTimer>,
+}
+
+impl PendingGeneration {
+    pub(crate) fn reserve(sessions_root: &Path) -> Result<Self> {
+        let timer = PersistenceTimer::start("session_index_generation");
+        fs::create_dir_all(sessions_root)?;
+        let path = session_namespace_generation_path(sessions_root);
+        let mut file = open_session_namespace_generation_for_lock(&path)?;
+        fs4::FileExt::lock(&file)?;
+        file.write_all(b"\n")?;
+        Ok(Self {
+            number: file.metadata()?.len(),
+            file,
+            _timer: timer,
+        })
+    }
+
+    pub(crate) const fn number(&self) -> u64 {
+        self.number
+    }
+
+    pub(crate) fn sync(self) -> Result<u64> {
+        self.file.sync_data()?;
+        Ok(self.number)
+    }
 }
 
 fn sqlite_i64_from_u64(field: &str, value: u64) -> Result<i64> {

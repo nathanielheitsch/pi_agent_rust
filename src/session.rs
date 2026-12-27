@@ -19,8 +19,9 @@ use crate::model::{
     UserContent, UserMessage,
 };
 use crate::session_index::{
-    SessionIndex, SessionIndexRefreshSummary, begin_session_index_namespace_change,
-    enqueue_session_index_snapshot_update, is_session_file_path, session_file_stats,
+    PendingGeneration, SessionIndex, SessionIndexRefreshSummary,
+    begin_session_index_namespace_change, enqueue_session_index_snapshot_update,
+    is_session_file_path, session_file_stats,
 };
 use crate::session_store_v2::{self, SessionStoreV2};
 use crate::tui::PiConsole;
@@ -1488,7 +1489,10 @@ pub(crate) const fn persistence_test_failpoint(
 /// A fresh text transcript has no published state yet. Sync its private
 /// staging file concurrently with the write-ahead index generation. Both
 /// must succeed under the session lock before dirtying a sidecar or renaming.
-fn sync_new_jsonl_snapshot(file: &std::fs::File, sessions_root: &Path) -> Result<u64> {
+fn sync_new_jsonl_snapshot(
+    file: &std::fs::File,
+    sync_generation: impl FnOnce() -> Result<u64>,
+) -> Result<u64> {
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     thread::scope(|scope| {
         let sync_file = || {
@@ -1498,7 +1502,7 @@ fn sync_new_jsonl_snapshot(file: &std::fs::File, sessions_root: &Path) -> Result
         let sync = thread::Builder::new().spawn_scoped(scope, move || {
             tracing::dispatcher::with_default(&dispatch, sync_file)
         });
-        let generation = begin_session_index_namespace_change(sessions_root)?;
+        let generation = sync_generation()?;
         match sync {
             Ok(handle) => handle
                 .join()
@@ -1557,34 +1561,49 @@ fn persist_jsonl_snapshot_locked(
             .set_permissions(perms)
             .map_err(|e| crate::Error::Io(Box::new(e)))?;
     }
+    let index = SessionIndex::for_sessions_root(sessions_root);
+    let publish = |temp_file: tempfile::NamedTempFile| -> Result<_> {
+        // Invalidate the V2 sidecar immediately before the atomic replacement.
+        attachments.validate()?;
+        mark_v2_sidecar_dirty_before_jsonl_mutation(path)?;
+        let rename = PersistenceTimer::start("jsonl_rewrite_rename_parent_sync");
+        temp_file
+            .persist(path)
+            .map_err(|e| crate::Error::Io(Box::new(e.error)))?;
+        persistence_test_failpoint("jsonl_after_rename_before_parent_sync", None)?;
+        Ok(rename)
+    };
+    let sync_parent = |rename| {
+        let witness = sync_jsonl_parent_dir_with_witness(path)?;
+        drop(rename);
+        persistence_test_failpoint("jsonl_after_parent_sync", Some(witness))
+    };
+    // Creating a database is much slower than reopening one. Only overlap
+    // it for a private, newly staged transcript. Take the generation lock
+    // before starting the index worker and release it before joining.
+    if stage_first
+        && path.extension().is_some_and(|ext| ext == "jsonl")
+        && index.needs_initial_open()
+    {
+        let pending = PendingGeneration::reserve(sessions_root)?;
+        return index.sync_and_index_jsonl(path, header, entries, stats, pending.number(), || {
+            sync_new_jsonl_snapshot(temp_file.as_file(), || pending.sync())?;
+            sync_parent(publish(temp_file)?)
+        });
+    }
     let generation = if let Some(generation) = generation {
         let _sync = PersistenceTimer::start("jsonl_rewrite_sync");
         temp_file.as_file().sync_all()?;
         generation
     } else {
-        sync_new_jsonl_snapshot(temp_file.as_file(), sessions_root)?
+        sync_new_jsonl_snapshot(temp_file.as_file(), || {
+            begin_session_index_namespace_change(sessions_root)
+        })?
     };
-    // The authoritative JSONL has not changed yet. Mark any current V2
-    // sidecar dirty immediately before the atomic source replacement.
-    attachments.validate()?;
-    mark_v2_sidecar_dirty_before_jsonl_mutation(path)?;
-    let rename = PersistenceTimer::start("jsonl_rewrite_rename_parent_sync");
-    temp_file
-        .persist(path)
-        .map_err(|e| crate::Error::Io(Box::new(e.error)))?;
-    persistence_test_failpoint("jsonl_after_rename_before_parent_sync", None)?;
-    SessionIndex::for_sessions_root(sessions_root).sync_and_index_jsonl(
-        path,
-        header,
-        entries,
-        stats,
-        generation,
-        move || {
-            let witness = sync_jsonl_parent_dir_with_witness(path)?;
-            drop(rename);
-            persistence_test_failpoint("jsonl_after_parent_sync", Some(witness))
-        },
-    )
+    let rename = publish(temp_file)?;
+    index.sync_and_index_jsonl(path, header, entries, stats, generation, || {
+        sync_parent(rename)
+    })
 }
 
 fn save_jsonl_full_rewrite_blocking(
@@ -10025,6 +10044,38 @@ mod tests {
         std::assert_eq!(rows.len(), 1);
         std::assert_eq!(rows[0].id, session.header.id);
         std::assert_eq!(rows[0].message_count, 1);
+    }
+
+    #[test]
+    fn failed_first_publication_releases_index_without_a_row() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let index = SessionIndex::for_sessions_root(root);
+        let path = root.join("first.jsonl");
+        let mut session = Session::in_memory();
+        session.append_message(make_test_message("hello"));
+        // Force sidecar invalidation to fail after staging and generation
+        // sync, while SQLite may still be opening the new database.
+        let sidecar = session_store_v2::v2_sidecar_path(&path);
+        std::fs::create_dir_all(v2_source_state_path(&sidecar))?;
+        std::fs::write(sidecar.join("manifest.json"), b"{}")?;
+        assert!(index.needs_initial_open());
+        let result = save_jsonl_full_rewrite_blocking(
+            &path,
+            root,
+            &session.header,
+            session.entries.clone(),
+            false,
+        );
+        assert!(
+            matches!(result, Err(Error::Session(msg)) if msg.contains("invalid V2 source state"))
+        );
+        assert!(!path.exists());
+        assert!(!root.join("session-index.lock").exists());
+        std::assert_eq!(std::fs::read(root.join("session-index.generation"))?, b"\n");
+        assert!(index.list_sessions(None)?.is_empty());
+        assert!(index.should_reindex(Duration::from_secs(3600)));
+        Ok(())
     }
 
     #[test]

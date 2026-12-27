@@ -1731,3 +1731,74 @@ cost.py, baseline, compact, finalcost, diagnostic.patch, handoff.py,
 analyze.py, compare, compile.py, paired.py, real8.py, twenty, daily.py,
 rerun.py, final-replay, final). Synthetic fixture roots are identified in
 the corresponding process records. No daemon or shared writable cache added.
+
+## Saved RPC: overlap first index creation — bd-6vdag
+
+**Small improvement on a new sessions root, not a general turn speedup.**
+For a new, staged text transcript with no existing index, the writer now
+reserves the generation under lock before starting the existing SQLite worker.
+The worker can create the database while the writer syncs the generation and
+staging file. Both syncs must still succeed before sidecar invalidation and
+rename. The worker receives no row until parent-directory sync succeeds.
+A failure can leave an empty database, not a new row or scan-completeness
+claim. Appends still open the index during file sync and wait for FULL commit.
+
+### Optimized Rust pairs
+
+Same arm64 Mac, default features, pinned nightly, `--offline --locked
+--release --bin pi`. Baseline `f8d209f9f` inputs matched the saved packed
+binary above. Candidate SHA-256
+`366e1e1a7a40a87e4df6b94940a87adf941af07d67aa65564acece7937257090`.
+Only `src/session.rs` and `src/session_index.rs` differed among build inputs.
+The failure test fixture was made platform-independent after timing.
+Alternating order, loopback provider, 0.6 s post-turn idle sampling, fresh
+processes and profiles. Medians in ms; paired differences are computed
+before taking the median. No tracing in these comparisons.
+
+| Fresh index, 14 pairs | Before | After | Paired change | After lower |
+| --- | ---: | ---: | ---: | ---: |
+| Prompt to first read event | 47.19 | 43.93 | −4.04 | 12/14 |
+| Prompt to first reply text | 70.55 | 67.14 | −3.73 | 11/14 |
+| Prompt to idle | 85.70 | 81.56 | −3.10 | 11/14 |
+| Last tool end to agent end | 16.18 | 16.19 | +0.00 | 7/14 |
+| Resumed prompt to idle | 34.88 | 34.88 | +0.10 | 6/14 |
+
+With an already populated index, edit-to-idle was 59.09 vs 58.16 ms
+(six pairs). With 20 simultaneous writers on a new shared index it was
+763 vs 717 ms (four pairs of wave medians, lower in three). Neither small
+control series establishes a speedup. Across 220 workflows including seeds
+and diagnostics, verified both edits, restored conversation, final bytes,
+session identity, SQLite quick_check, row counts and sizes, generation
+increments, no false complete scan, no remaining index lock and clean exits.
+
+Four separate traced pairs put median initial flush at 41.28 vs 38.56 ms.
+The connection itself took longer (25.6 vs 31.0 ms) but overlapped more
+of the save. At turn end, reopening took 0.60 ms on the candidate, already
+overlapped by the append sync. Generation, append sync and index commit took
+4.03, 3.81 and 4.49 ms respectively, against 14.55 ms for saving turn
+artifacts. These are medians, not additive totals. No durability barrier
+was removed or shifted past the RPC acknowledgment.
+
+### Separate direct RPC comparison
+
+[Daily offline protocol](headless-rpc-benchmark.md), frozen TypeScript Pi
+1.8.0, fresh caches, five seconds idle, one qualification, one discarded
+warm-up and ten alternating measured pairs. All 48 clients passed the raw
+event, edit, history, process identity and exit audit. Medians in ms:
+
+| RPC wait | Rust | TypeScript |
+| --- | ---: | ---: |
+| Ready | 40.5 | 1547.7 |
+| Prompt to first read | 48.2 | 27.5 |
+| Edit to idle | 87.5 | 50.4 |
+| Restart to restored history | 36.4 | 279.7 |
+| Resumed prompt to first text | 22.3 | 23.5 |
+| Resumed prompt to idle | 37.1 | 25.3 |
+
+Rust returned resumed text sooner but reached idle later on both turns in
+all ten pairs. Do not compare absolute times across the two series to infer
+a patch effect. The frozen TS writer does not request equivalent disk syncs.
+This is not live inference, an Orca measurement or a crash-equivalence test.
+
+Private evidence: `~/orca/archives/pi_agent_rust/saved-turn-uFbauPOa/`
+(`compile.py`, `candidate`, `paired.py`, `trial`, `cross.py`, `cross`).
