@@ -1081,6 +1081,405 @@ mod tests {
         }]
     }
 
+    // B-1: exercise the live Agent and real Session writers without installing a
+    // reader or changing turn persistence. Only this fixture knows that the
+    // direct, unmodified read covered the generated file. That knowledge is
+    // NOT recoverable from the tool name or absence of truncation metadata.
+    mod observation_binding {
+        use super::*;
+        use crate::compaction::shadow::Evidence;
+        use crate::session::{SessionEntry, SessionMessage, SessionStoreKind};
+        use anyhow::{Context as _, Result, bail, ensure};
+        use sha2::{Digest, Sha256};
+
+        // Independent of the ordinal-based Phase A audit: no history scan,
+        // body copy or provider token counting to derive this locator.
+        fn locator(session: &str, entry: &str, text: &str) -> String {
+            let mut hash = Sha256::new();
+            hash.update(b"pi.observation.v1\0");
+            for field in [session, entry, text] {
+                hash.update((field.len() as u64).to_be_bytes());
+                hash.update(field.as_bytes());
+            }
+            format!("obs_{}", crate::package_manager::hex_encode(&hash.finalize()))
+        }
+
+        fn text_of(content: &[ContentBlock]) -> Option<&str> {
+            let [ContentBlock::Text(text)] = content else { return None };
+            (!text.text.is_empty()
+                && text.text_signature.is_none()
+                && !text.text.contains("<pi-secret:")
+                && !crate::secrets::contains_secret(&text.text, &[]))
+                .then_some(text.text.as_str())
+        }
+
+        fn call_witness(message: &AssistantMessage) -> Option<[u8; 32]> {
+            Some(Sha256::digest(serde_json::to_vec(message).ok()?).into())
+        }
+
+        struct Reservation {
+            session: String,
+            entry: String,
+            stamp: String,
+            handle: String,
+            call: [u8; 32],
+            live: Weak<ToolResultMessage>,
+            prompt: String,
+            ordered_parent: OnceLock<String>,
+        }
+
+        impl Reservation {
+            fn reserve(
+                session: &Session,
+                pair: &[Message],
+                screened: &[Message],
+                origin: Evidence,
+            ) -> Option<Self> {
+                let [Message::Assistant(request), Message::ToolResult(result)] = pair else {
+                    return None;
+                };
+                let [ContentBlock::ToolCall(call)] = request.content.as_slice() else {
+                    return None;
+                };
+                if !session.fold_capability() || session.header.id.is_empty()
+                    || !matches!(origin, Evidence::FullRead(_))
+                    || request.stop_reason != StopReason::ToolUse
+                    || call.thought_signature.is_some() || call.id.is_empty()
+                    || call.name != "read" || call.id != result.tool_call_id
+                    || call.name != result.tool_name || result.is_error || result.details.is_some()
+                    || serde_json::to_vec(pair).ok()? != serde_json::to_vec(screened).ok()?
+                {
+                    return None;
+                }
+                let body = text_of(&result.content)?;
+                let entry = uuid::Uuid::new_v4().to_string();
+                if session.get_entry(&entry).is_some() { return None; }
+                Some(Self {
+                    session: session.header.id.clone(),
+                    handle: locator(&session.header.id, &entry, body),
+                    entry,
+                    stamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    call: call_witness(request)?,
+                    live: Arc::downgrade(result),
+                    prompt: session.leaf_id()?.to_owned(),
+                    ordered_parent: OnceLock::new(),
+                })
+            }
+
+            // Bind the parent only when the assistant has actually been appended.
+            // A truncated live tail cannot be rescued by another Arc with the same bytes.
+            fn order(&self, session: &Session, pair: &[Message]) -> Option<Binding> {
+                let [Message::Assistant(request), Message::ToolResult(result)] = pair else {
+                    return None;
+                };
+                if session.header.id != self.session || !session.fold_capability()
+                    || !self.live.ptr_eq(&Arc::downgrade(result))
+                    || call_witness(request)? != self.call
+                    || locator(&self.session, &self.entry, text_of(&result.content)?) != self.handle
+                {
+                    return None;
+                }
+                let binding = Binding {
+                    session: self.session.clone(),
+                    entry: self.entry.clone(),
+                    stamp: self.stamp.clone(),
+                    parent: session.leaf_id()?.to_owned(),
+                    prompt: self.prompt.clone(),
+                    call: self.call,
+                    result_time: result.timestamp,
+                };
+                binding.check_call(session)?;
+                let parent = self.ordered_parent.get_or_init(|| binding.parent.clone());
+                (*parent == binding.parent).then_some(binding)
+            }
+        }
+
+        // Metadata supplied by the test after restart, not a new durable row.
+        // In particular the entry ID is an independent lookup hint (B-2),
+        // and the original handle is NOT stored here.
+        struct Binding {
+            session: String,
+            entry: String,
+            stamp: String,
+            parent: String,
+            call: [u8; 32],
+            result_time: i64,
+            prompt: String,
+        }
+
+        impl Binding {
+            fn check_call<'a>(&self, session: &'a Session) -> Option<&'a ToolCall> {
+                let SessionEntry::Message(parent) = session.get_entry(&self.parent)? else {
+                    return None;
+                };
+                let SessionMessage::Assistant { message } = &parent.message else { return None };
+                let [ContentBlock::ToolCall(call)] = message.content.as_slice() else { return None };
+                (session.header.id == self.session && session.fold_capability()
+                    && parent.base.id.as_ref() == Some(&self.parent)
+                    && parent.base.parent_id.as_ref() == Some(&self.prompt)
+                    && call_witness(message)? == self.call).then_some(call)
+            }
+
+            fn resolve<'a>(&self, session: &'a Session, handle: &str, permitted: bool) -> Option<&'a str> {
+                if !permitted { return None; }
+                let call = self.check_call(session)?;
+                // Follow actual parents, not a cached linearity flag. Only plain
+                // message paths are supported by this single-pair experiment.
+                let mut id = session.leaf_id()?;
+                for _ in 0..session.entries.len() {
+                    let SessionEntry::Message(row) = session.get_entry(id)? else { return None };
+                    if row.base.id.as_deref()? != id { return None; }
+                    if id == self.entry {
+                        let SessionMessage::ToolResult {
+                            tool_call_id, tool_name, content, details: None,
+                            is_error: false, timestamp: Some(time),
+                        } = &row.message else { return None };
+                        let text = text_of(content)?;
+                        return (row.base.parent_id.as_ref() == Some(&self.parent)
+                            && row.base.timestamp == self.stamp && *time == self.result_time
+                            && *tool_call_id == call.id && *tool_name == call.name
+                            && locator(&session.header.id, id, text) == handle).then_some(text);
+                    }
+                    id = row.base.parent_id.as_deref()?;
+                }
+                None
+            }
+
+            fn append(&self, session: &mut Session, reservation: &Reservation, pair: &[Message]) -> Result<()> {
+                let [Message::Assistant(request), Message::ToolResult(result)] = pair else {
+                    bail!("missing live pair");
+                };
+                let call = self.check_call(session).context("stale parent")?;
+                let text = text_of(&result.content).context("ineligible body")?;
+                ensure!(self.entry == reservation.entry && self.session == reservation.session
+                    && self.stamp == reservation.stamp && self.call == reservation.call
+                    && reservation.ordered_parent.get() == Some(&self.parent)
+                    && reservation.prompt == self.prompt
+                    && call_witness(request) == Some(self.call)
+                    && reservation.live.ptr_eq(&Arc::downgrade(result))
+                    && result.timestamp == self.result_time && call.id == result.tool_call_id
+                    && call.name == result.tool_name && !result.is_error && result.details.is_none()
+                    && locator(&self.session, &self.entry, text) == reservation.handle);
+                if session.get_entry(&self.entry).is_some() {
+                    // The RPC helper navigates on duplicate. Never call it for a retry.
+                    ensure!(self.resolve(session, &reservation.handle, true) == Some(text));
+                    return Ok(());
+                }
+                ensure!(session.leaf_id() == Some(self.parent.as_str()));
+                session.append_model_message_with_identity(
+                    Message::ToolResult(Arc::clone(result)), &self.entry, &self.stamp, Some(&self.parent),
+                )?;
+                Ok(())
+            }
+        }
+
+        fn snapshot(session: &Session) -> Result<Vec<u8>> {
+            Ok(serde_json::to_vec(&(
+                &session.header, &session.entries, session.leaf_id(), format!("{:?}", session.autosave_metrics()),
+            ))?)
+        }
+
+        fn check_retries(
+            session: &Session, reservation: &Reservation, binding: &Binding, pair: &[Message],
+        ) -> Result<()> {
+            let mut copy = session.clone();
+            let tip = copy.append_model_message(user_message("later descendant"));
+            let before = snapshot(&copy)?;
+            binding.append(&mut copy, reservation, pair)?;
+            ensure!(snapshot(&copy)? == before);
+            let mut fork = Session::create();
+            fork.init_from_fork_plan(copy.plan_fork_from_user_message(&tip)?);
+            ensure!(fork.get_entry(&binding.entry).is_some());
+            ensure!(fork.fold_capability());
+            let refuse = |changed: &mut Session| -> Result<()> {
+                let before = snapshot(changed)?;
+                ensure!(binding.resolve(changed, &reservation.handle, true).is_none());
+                ensure!(binding.append(changed, reservation, pair).is_err());
+                ensure!(snapshot(changed)? == before);
+                Ok(())
+            };
+            refuse(&mut fork)?;
+            ensure!(copy.navigate_to(&binding.parent));
+            copy.append_model_message(user_message("different branch"));
+            refuse(&mut copy)?;
+
+            // Isolate each fault. An unchanged entry ID or length must not
+            // conceal an in-place edit to the saved source or its call.
+            let tamper = |id: &str, edit: fn(&mut crate::session::MessageEntry) -> Result<()>| {
+                let mut changed = session.clone();
+                let Some(SessionEntry::Message(row)) = changed.get_entry_mut(id) else {
+                    bail!("fixture missing row");
+                };
+                edit(row)?;
+                refuse(&mut changed)
+            };
+            tamper(&binding.entry, |row| {
+                row.base.parent_id = None;
+                Ok(())
+            })?;
+            tamper(&binding.entry, |row| {
+                row.base.timestamp = "2001-01-01T00:00:00Z".into();
+                Ok(())
+            })?;
+            tamper(&binding.entry, |row| {
+                row.base.id.clone_from(&row.base.parent_id);
+                Ok(())
+            })?;
+            tamper(&binding.entry, |row| {
+                let SessionMessage::ToolResult { content, .. } = &mut row.message else { bail!("result") };
+                let [ContentBlock::Text(text)] = content.as_mut_slice() else { bail!("text") };
+                text.text.replace_range(..1, "X");
+                Ok(())
+            })?;
+            tamper(&binding.parent, |row| {
+                let SessionMessage::Assistant { message } = &mut row.message else { bail!("call") };
+                let [ContentBlock::ToolCall(call)] = message.content.as_mut_slice() else { bail!("tool") };
+                call.arguments = json!({"path":"other.txt"});
+                Ok(())
+            })?;
+            Ok(())
+        }
+
+        async fn check_failed_save(session: &Session, store: SessionStoreKind) -> Result<()> {
+            let mut rejected = session.clone();
+            rejected.header.version = None;
+            let gate = ProviderAdmissionGate::default();
+            let result = persist_session_mutations(
+                &mut rejected, &gate, AutosaveFlushTrigger::Periodic,
+            ).await;
+            ensure!(result.is_err_and(|err| err.is_session_persistence()));
+            ensure!(gate.ensure_allowed().is_err());
+
+            if store == SessionStoreKind::Jsonl {
+                // The incremental JSONL fingerprint pass yields before handing
+                // work to a writer. Drop the actual future at this boundary;
+                // SQLite's synchronous transaction has no equivalent await.
+                let mut pending = session.clone();
+                let gate = ProviderAdmissionGate::default();
+                let flush = persist_session_mutations(
+                    &mut pending, &gate, AutosaveFlushTrigger::Periodic,
+                );
+                ensure!(flush.now_or_never().is_none());
+                ensure!(gate.ensure_allowed().is_err());
+                ensure!(pending.autosave_metrics().pending_mutations > 0);
+            }
+            Ok(())
+        }
+
+        async fn exercise(store: SessionStoreKind, root: &tempfile::TempDir) -> Result<()> {
+            // The reference is to the admitted rendering, not the raw file.
+            let expected = "    1→early measurement: 173 ms 🦀\n    2→second line";
+            let mut request = assistant_message("");
+            request.content = vec![ContentBlock::ToolCall(ToolCall {
+                id: "same-call".into(), name: "read".into(),
+                arguments: json!({"path":"source.txt", "hashline":false}), thought_signature: None,
+            })];
+            request.stop_reason = StopReason::ToolUse;
+            let provider = Arc::new(RuleScriptProvider::new(vec![
+                vec![StreamEvent::Done { reason: StopReason::ToolUse, message: request }],
+                rule_done("done"),
+            ]));
+            let mut agent = Agent::new(provider.clone(),
+                ToolRegistry::new(&["read"], root.path(), None), AgentConfig::default());
+            agent.run("read the fixture", |_| {}).await?;
+            let attempts = provider.trace.take()?;
+            let [_, screened] = attempts.as_slice() else { bail!("expected two requests") };
+            let [prompt, call, result, reply] = agent.messages() else { bail!("expected one tool") };
+            let pair = agent.messages().get(1..3).context("live pair")?;
+            let admitted = screened.messages.get(1..3).context("screened pair")?;
+            let policy = crate::config::Config {
+                compaction: Some(crate::config::CompactionSettings {
+                    policy: Some(compaction::ReductionPolicy::LosslessFold), ..Default::default()
+                }), ..Default::default()
+            };
+            let mut session = Session::create_with_dir_and_store(Some(root.path().join("saved")), store);
+            session.configure_fold_policy(&policy, true);
+            session.append_model_message(prompt.clone());
+            session.save().await?;
+            let path = session.path.as_ref().context("saved path")?.to_string_lossy().into_owned();
+            let Message::ToolResult(native) = result else { bail!("missing native result") };
+            ensure!(text_of(&native.content) == Some(expected));
+            let changed = [call.clone(), user_message("not the native result")];
+            ensure!(Reservation::reserve(&session, pair, &changed, Evidence::FullRead(1)).is_none());
+            ensure!(Reservation::reserve(&session, pair, admitted, Evidence::Protected).is_none());
+            let reservation = Reservation::reserve(&session, pair, admitted, Evidence::FullRead(1))
+                .context("screened native read")?;
+            ensure!(reservation.order(&session, pair).is_none());
+            session.append_model_message(call.clone());
+            ensure!(reservation.order(&session, std::slice::from_ref(call)).is_none());
+            let replacement = Message::ToolResult(Arc::new((**native).clone()));
+            ensure!(reservation.order(&session, &[call.clone(), replacement]).is_none());
+            let binding = reservation.order(&session, pair).context("ordered binding")?;
+            let mut sibling = session.clone();
+            ensure!(sibling.navigate_to(&binding.prompt));
+            sibling.append_model_message(call.clone());
+            ensure!(reservation.order(&sibling, pair).is_none());
+            let unchanged = snapshot(&sibling)?;
+            ensure!(binding.append(&mut sibling, &reservation, pair).is_err());
+            ensure!(snapshot(&sibling)? == unchanged);
+            binding.append(&mut session, &reservation, pair)?;
+            session.append_model_message(reply.clone());
+            check_retries(&session, &reservation, &binding, pair)?;
+
+            check_failed_save(&session, store).await?;
+            let mut before = Session::open(&path).await?;
+            before.configure_fold_policy(&policy, false);
+            ensure!(binding.resolve(&before, &reservation.handle, true).is_none());
+
+            ensure!(before.entries.len() == 1);
+            // Lose the successful writer's acknowledgement. Retry from the
+            // unadvanced handle, exercising the store's own reconciliation.
+            let mut writer = session.clone();
+            let admission = ProviderAdmissionGate::default();
+            let interrupted = TurnPersistenceGuard { admission: &admission, completed: false };
+            writer.flush_autosave(AutosaveFlushTrigger::Periodic).await?;
+            drop(interrupted);
+            ensure!(admission.ensure_allowed().is_err());
+            drop(writer);
+            let mut committed = Session::open(&path).await?;
+            committed.configure_fold_policy(&policy, false);
+            ensure!(binding.resolve(&committed, &reservation.handle, true) == Some(expected));
+            binding.append(&mut session, &reservation, pair)?;
+            session.save().await?;
+            ensure!(binding.resolve(&session, &reservation.handle, true) == Some(expected));
+            let handle = reservation.handle;
+            drop(session);
+            drop(agent);
+            drop(provider);
+            let mut reopened = Session::open(&path).await?;
+            reopened.configure_fold_policy(&policy, false);
+            ensure!(reopened.entries.len() == 4);
+            ensure!(binding.resolve(&reopened, &handle, true) == Some(expected));
+            ensure!(binding.resolve(&reopened, &handle, false).is_none());
+            ensure!(binding.resolve(&reopened, "obs_unknown", true).is_none());
+            let restored = reopened.try_to_messages_for_current_path()?;
+            let prefix = restored.get(..3).context("reopened pair")?;
+            ensure!(serde_json::to_vec(prefix)? == serde_json::to_vec(&screened.messages)?);
+            ensure!(screened.tools.iter().all(|tool| tool.name != "observation"));
+            Ok(())
+        }
+
+        fn run(store: SessionStoreKind) -> Result<()> {
+            use std::io::Write as _;
+            let root = tempfile::tempdir()?;
+            std::fs::File::create_new(root.path().join("source.txt"))?
+                .write_all("early measurement: 173 ms 🦀\nsecond line".as_bytes())?;
+            RuntimeBuilder::current_thread().build().map_err(|err| anyhow::anyhow!("{err}"))?
+                .block_on(Box::pin(exercise(store, &root)))
+        }
+
+        #[test]
+        fn live_read_survives_jsonl_retry_and_reopen() -> Result<()> {
+            run(SessionStoreKind::Jsonl)
+        }
+
+        #[cfg(feature = "sqlite-sessions")]
+        #[test]
+        fn live_read_survives_sqlite_retry_and_reopen() -> Result<()> {
+            run(SessionStoreKind::Sqlite)
+        }
+    }
+
     // Native shape control, independent of the frozen opportunity corpus.
     // The fixture supplies provenance and pins; never reconstruct either by
     // looking at tool names or assuming details == None means a complete read.

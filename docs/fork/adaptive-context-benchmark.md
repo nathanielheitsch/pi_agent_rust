@@ -366,7 +366,39 @@ that its reference survives save/reopen and fails closed on authority changes.
 Do not relax eligibility to improve the score or infer coding quality from
 successful replays.
 
+## B-1: live result identity
+
+The two [`observation_binding` tests](../../src/agent_tests.rs) (`bd-rfn3v`)
+ran a scripted agent against a generated file using the native `read` tool.
+The test compared the live pair with the next provider request, reserved a
+session-scoped entry ID before saving the result, then bound its parent at
+ordered append. The reference covers the exact rendered UTF-8, including
+line numbers, not the original file. No reader, projection or additional
+durable record was installed.
+
+| Experiment | JSONL | SQLite |
+|---|---|---|
+| Failed save, reopen before commit | Only the prompt | Only the prompt |
+| Drop a pending flush before writer handoff | Admission blocked | Not exercised: synchronous transaction |
+| Commit, simulate lost acknowledgement, retry and reopen | Exact text, four entries | Exact text, four entries |
+| Retry after a later descendant | No change to leaf, entries or autosave metrics | Same |
+| Sibling, fork, conflicting parent, changed call or altered result | Refused without navigation | Same |
+
+**Limit:** the test retained a small binding witness across reopen, including
+the entry ID and original call digest. It supplied the native coverage and
+permission decisions. This proves identity survives the real stores, not
+that a reference alone recovers trusted evidence after process restart.
+The resolver walks the test branch; it is not a bounded production lookup.
+B-2 (`bd-38kmj`) must drop the witness, bound cold hits and misses, and
+refuse sources whose origin cannot be validated. Keep folding and leave
+all bodies visible. No task-quality or resource gain was measured here.
+
 ## Verification
+
+**B-1.** Shared `scripts/verify_local.sh --json` run `pi-verify-local.ycwc8du2`
+on `d1e0d2738` plus these tests and concurrent session-save changes passed
+all seven lanes (45,495 passed, zero failed, 41 ignored), including both
+store cases and the partial-read control.
 
 **Additional controls.** `scripts/verify_local.sh` run `pi-verify-local.3ypg1ms8`
 passed all seven lanes on `b425a04f9` plus the replay tests (45,484 passed,

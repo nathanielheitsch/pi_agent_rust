@@ -27,7 +27,7 @@ Example acceptance story: the owner prohibits relaxing durability, then changes 
 
 ### B. Build safe retrieval before hiding anything (depends on A)
 
-**Next: offline B-1 only (`bd-rfn3v`).** Follow the [multi-agent contract](adaptive-context-spec.md#67-multi-agent-resource-contract) and [acceptance cases](adaptive-context-spec.md#multi-agent-retrieval-b). Prove identity through the existing save path without registering a reader, changing requests or hiding text. An identical retry after later messages must not move the leaf.
+**[B-1 result](adaptive-context-benchmark.md#b-1-live-result-identity):** a known native read retained its identity across retry and reopen on both stores. The fixture still supplied the lookup key and proof of origin. Next: offline B-2 (`bd-38kmj`), without a reader or masking. Follow the [multi-agent contract](adaptive-context-spec.md#67-multi-agent-resource-contract) and [acceptance cases](adaptive-context-spec.md#multi-agent-retrieval-b).
 
 1. Define opaque, non-reusable evidence handles bound to session, authorized path, stable source identity and content version. Support live uncommitted results as well as durable entries; specify promotion at save, crash boundaries and invalidation on branch/rewind. Tool call IDs or paths alone are insufficient.
 2. Design one bounded native context tool: `status`, `search`, `peek`, `pin`, `unpin`. Start with metadata search and paginated text; include continuation, truncation, not-found, permission and budget semantics. No filesystem path input. The tool must be available before a handle replaces content, including after a tool-set change. Never hide evidence in restricted runs without a reader.
