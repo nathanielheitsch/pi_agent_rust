@@ -5868,6 +5868,7 @@ dependencies = [
  "ctrlc",
  "dirs",
  "enable-ansi-support",
+ "fancy-regex 0.19.2",
  "filetime",
  "flate2",
  "fs4",

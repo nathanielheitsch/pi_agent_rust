@@ -373,7 +373,8 @@ similar = "3"
 sysinfo = "0.39.6"
 # BPE token counting tables (bd-cv653.7.2.1); enabled via the `bpe-tokens`
 # feature.
-tiktoken-rs = { version = "0.12.0", optional = true }
+tiktoken-rs = { version = "=0.12.1", optional = true }
+fancy-regex = { version = "=0.19.2", optional = true }
 rquickjs = { version = "0.12.2", features = ["futures", "loader"] }
 # Sampling profiler (bd-cv653.7.12.1); opt-in via the `profiler` feature —
 # internal signal handling is wrapped by the crate, keeping this crate's
@@ -403,6 +404,7 @@ image = { version = "0.25", optional = true, default-features = false, features 
 ] }
 
 [build-dependencies]
+tiktoken-rs = { version = "=0.12.1", optional = true }
 crc32c = "0.6.8"
 flate2 = "1.1.9"
 vergen-gix = { version = "10.0.1", features = ["build", "cargo", "rustc"] }
@@ -512,6 +514,8 @@ full = [
 # BPE token counting (bd-cv653.7.2.1): real O200k/Cl100k tables replace the
 # chars/4 heuristic; default-on, disable for size-critical minimal builds.
 bpe-tokens = ["dep:tiktoken-rs"]
+# Experimental count-only backend. Keep the reference available to differential tests.
+packed-bpe = ["bpe-tokens", "dep:fancy-regex"]
 # PDF extraction for URL reads (bd-cv653.2.2) — opt-in to keep the default
 # release binary inside the 22 MiB size budget.
 url-pdf = ["dep:pdf-extract"]
