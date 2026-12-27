@@ -974,6 +974,7 @@ mod tests {
         scripts: Vec<Vec<StreamEvent>>,
         calls: std::sync::atomic::AtomicUsize,
         requests: StdMutex<Vec<Vec<Message>>>,
+        trace: crate::compaction::shadow::replay::Trace,
         active_streams: Arc<std::sync::atomic::AtomicUsize>,
         polls: Vec<Arc<std::sync::atomic::AtomicUsize>>,
     }
@@ -988,6 +989,7 @@ mod tests {
                 scripts,
                 calls: std::sync::atomic::AtomicUsize::new(0),
                 requests: StdMutex::new(Vec::new()),
+                trace: crate::compaction::shadow::replay::Trace::default(),
                 active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 polls,
             }
@@ -1039,6 +1041,7 @@ mod tests {
             context: &Context<'_>,
             _: &StreamOptions,
         ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
+            self.trace.capture(context)?;
             self.requests
                 .lock()
                 .expect("request capture")
@@ -1078,9 +1081,113 @@ mod tests {
         }]
     }
 
+    // Native shape control, independent of the frozen opportunity corpus.
+    // The fixture supplies provenance and pins; never reconstruct either by
+    // looking at tool names or assuming details == None means a complete read.
+    #[test]
+    fn native_lookup_replay_checks_pins_partial_reads_and_media() -> anyhow::Result<()> {
+        use crate::compaction::shadow::{Evidence, Shadow, replay::verify};
+        use anyhow::{Context as _, ensure};
+
+        let workspace = tempfile::tempdir()?;
+        let files = workspace.path().join("files");
+        std::fs::create_dir(&files)?;
+        (0..80).try_for_each(|i| {
+            std::fs::write(files.join(format!("module_{i:03}_revision_test_fixture.rs")), "")
+        })?;
+        std::fs::write(
+            workspace.path().join("source.txt"),
+            "needle in a moderately sized native text result with an edit anchor\n".repeat(96),
+        )?;
+        let full = json!({"path": "source.txt", "hashline": true});
+        let listing = json!({"path": "files"});
+        let partial = json!({"path": "source.txt", "limit": 60});
+        let grep = json!({"pattern": "needle", "path": "source.txt"});
+        let limited = json!({"pattern": "needle", "path": "source.txt", "limit": 60});
+        let find = json!({"pattern": "*.rs", "path": "files"});
+        let cases = [
+            ("original", "read", full.clone(), Evidence::FullRead(1)),
+            ("partial", "read", partial, Evidence::Protected),
+            ("current", "read", full, Evidence::FullRead(1)),
+            ("matches", "grep", grep, Evidence::Lookup),
+            ("paths", "find", find, Evidence::Lookup),
+            ("pinned", "ls", listing.clone(), Evidence::Protected),
+            ("limited", "grep", limited, Evidence::Lookup),
+            ("mixed", "ls", listing.clone(), Evidence::Lookup),
+            ("plain", "ls", listing, Evidence::Lookup),
+        ];
+        let provenance = cases.each_ref().map(|(id, _, _, evidence)| (*id, *evidence));
+        let mut scripts = Vec::new();
+        for (id, name, arguments, _) in cases {
+            let mut message = assistant_message("Keep this decision visible");
+            if id != "mixed" {
+                message.content.clear();
+            }
+            message.content.push(ContentBlock::ToolCall(ToolCall {
+                name: name.into(),
+                arguments,
+                id: id.into(),
+                thought_signature: None,
+            }));
+            message.stop_reason = StopReason::ToolUse;
+            scripts.push(vec![StreamEvent::Done { reason: StopReason::ToolUse, message }]);
+        }
+        scripts.push(rule_done("done"));
+        let provider = Arc::new(RuleScriptProvider::new(scripts));
+        let agent = Agent::new(
+            provider.clone(),
+            ToolRegistry::new(&["read", "grep", "find", "ls"], workspace.path(), None),
+            AgentConfig { model_accepts_images: true, block_images: false, ..Default::default() },
+        );
+        let saved = Arc::new(Mutex::new(Session::create_with_dir(Some(workspace.path().join("saved")))));
+        let mut session = AgentSession::new(
+            agent, Arc::clone(&saved), true,
+            ResolvedCompactionSettings { enabled: false, ..Default::default() },
+        );
+        let runtime = RuntimeBuilder::current_thread().build().map_err(|err| anyhow::anyhow!("{err}"))?;
+        let history = runtime.block_on(Box::pin(async {
+            session.run_with_content(vec![sample_image_block()], |_| {}).await?;
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let path = saved.lock(cx.cx()).await.map_err(|err| anyhow::anyhow!("{err:?}"))?
+                .path.clone().context("saved path")?;
+            let reopened = Session::open(path.to_str().context("path")?).await?;
+            anyhow::Ok(reopened.try_to_messages_for_current_path()?)
+        }))?;
+        let attempts = provider.trace.take()?;
+        ensure!(attempts.len() == provenance.len() + 1 && history.len() == attempts.len() * 2);
+        let (first, rest) = attempts.split_first().context("initial request")?;
+        let input = history.first().context("input")?;
+        ensure!(image_count_in_message(input) == 1);
+        verify(first, std::slice::from_ref(input))?;
+        // Force pressure with no recent floor to isolate shape/provenance.
+        let mut shadow = Shadow::new(first, "openai-codex", 2048, 1024, 0, true).context("budget")?;
+        shadow.append(std::slice::from_ref(input), Evidence::Protected);
+        let mut selected = Vec::new();
+        for (index, ((id, evidence), attempt)) in provenance.into_iter().zip(rest).enumerate() {
+            let end = 3 + index * 2;
+            let prefix = history.get(..end).context("saved attempt")?;
+            let pair = prefix.get(end - 2..).context("tool pair")?;
+            let [Message::Assistant(_), Message::ToolResult(result)] = pair else {
+                anyhow::bail!("missing native pair {index}");
+            };
+            ensure!(!result.is_error && result.tool_call_id == id, "native call {id} failed");
+            ensure!(result.details.is_some() == (id == "limited"), "unexpected metadata: {id}");
+            shadow.append(pair, evidence);
+            let decision = shadow.evaluate();
+            ensure!(decision.projected_tokens >= decision.threshold);
+            ensure!(decision.repeat_reads == u64::from(index >= 2));
+            selected.extend_from_slice(shadow.selected());
+            verify(attempt, prefix)?;
+        }
+        ensure!(selected == [2, 8, 10, 18], "unexpected ordinals: {selected:?}");
+        Ok(())
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn stream_rules_discard_tool_drafts_before_execution_and_persist_the_directive() {
+    fn stream_rules_discard_tool_drafts_before_execution_and_persist_the_directive() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use crate::compaction::shadow::replay::verify;
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         runtime.block_on(async {
             let temp = tempfile::tempdir().expect("workspace");
@@ -1184,13 +1291,20 @@ mod tests {
             let reopened = Session::open(path.to_string_lossy().as_ref()).await.expect("reopen");
             let history = reopened.to_messages_for_current_path();
             assert_eq!(history.len(), 3);
+            let requests = provider.trace.take()?;
+            let [initial, corrected] = requests.as_slice() else {
+                anyhow::bail!("expected exactly one stream-rule retry");
+            };
+            verify(initial, history.get(..1).context("accepted input")?)?;
+            verify(corrected, history.get(..2).context("retry")?)?;
             let Message::Custom(reminder) = &history[1] else {
                 panic!("durable stream-rule directive missing");
             };
             assert_eq!(reminder.custom_type, crate::stream_rules::TTSR_CUSTOM_ENTRY_TYPE);
             assert_eq!(reminder.details.as_ref().expect("provenance")["ruleId"], "native-api");
             assert!(!serde_json::to_string(&history).expect("history").contains("FORB"));
-        });
+            Ok(())
+        })
     }
 
     #[test]

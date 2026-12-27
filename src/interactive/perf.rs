@@ -2099,11 +2099,13 @@ mod tests {
     /// fold/unfold in the classic stack is observed at the provider boundary.
     struct FoldReplayProvider {
         requests: std::sync::Mutex<Vec<String>>,
+        trace: crate::compaction::shadow::replay::Trace,
     }
     impl FoldReplayProvider {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 requests: std::sync::Mutex::new(Vec::new()),
+                trace: crate::compaction::shadow::replay::Trace::default(),
             })
         }
         fn last_capture(&self) -> Vec<serde_json::Value> {
@@ -2140,6 +2142,7 @@ mod tests {
                 >,
             >,
         > {
+            self.trace.capture(context)?;
             let captured = serde_json::to_string(&context.messages)
                 .expect("serialize captured classic context");
             self.requests
@@ -2923,6 +2926,27 @@ mod tests {
                 .is_some()
         );
     }
+    #[test]
+    fn classic_manual_reductions_replay_saved_provider_attempts() -> anyhow::Result<()> {
+        use crate::compaction::shadow::replay::manual_prompt;
+        use anyhow::{Context as _, ensure};
+
+        let (_dir, provider, mut app, mut events) = folded_authority_app();
+        for folded in [true, false] {
+            if !folded {
+                app.handle_slash_unfold("");
+                ensure!(deliver_classic_terminal(&mut app, &mut events).starts_with("reset:"));
+            }
+            let mut agent = app.agent.try_lock().context("agent busy")?;
+            runtime().block_on(Box::pin(manual_prompt(
+                &mut agent.handle,
+                folded,
+                &provider.trace,
+            )))?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn classic_fold_then_unfold_moves_the_provider_context_and_back_byte_exactly() {
         let temp = TempDir::new().expect("tempdir");

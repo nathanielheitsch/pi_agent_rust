@@ -10,8 +10,9 @@ quality gain, a live trial, or a change to the default.
 tool-heavy pressure events reached the simulated target. Eager counting
 missed the resource budgets. Deferred counting passed the native startup
 and RSS checks, and a synthetic recovery audit restored all 142 selected
-results. **Hold before B/C integration:** cross-surface traces (`bd-97nmy`)
-remain incomplete. The audit is not a live reader or a quality trial.
+results. [Additional replay controls](adaptive-context-benchmark.md#additional-controls-saved-histories-and-native-output-shapes-bd-97nmy)
+cover interruptions, SDK overflow, manual reductions and native lookups.
+**Go for isolated B-1 testing only.** No live reader, paging or quality trial.
 
 Inputs of record, verified against `fa49a78d6`:
 
@@ -1327,12 +1328,13 @@ reduction; never fall through to a lossy path over an active fold.
 
 ## 18. Review and next milestone
 
-The design review closed the seven choices in §14. No empirical gate has
-passed yet. A-1 through A-4 must produce the frozen corpus manifest, a
-per-scenario opportunity table, request-equivalence results, privacy negatives
-and overhead measurements. Record a go/hold decision before undertaking B.
-Treat `bd-wiw80` as unresolved and keep fold restoration independent of any
-future memoization.
+The design review closed the seven choices in §14. The [offline evidence](adaptive-context-benchmark.md)
+supports testing the B-1 binding lifecycle against the real save boundary,
+without installing a tool or changing requests. In particular, a partial
+native read can lack truncation metadata: require positive evidence of full
+coverage before retiring anchors. Neither a tool name nor a clean-looking
+result establishes provenance. Keep fold restoration independent of any
+future memoization (`bd-wiw80`).
 
 ---
 

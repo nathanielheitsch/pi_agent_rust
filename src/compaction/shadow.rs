@@ -450,6 +450,130 @@ impl Shadow {
     }
 }
 
+/// Test-only provider snapshots. Replay at the captured instant, so neither
+/// timestamps nor generated fold IDs have to be normalized away. Never use
+/// this content-bearing trace as a pressure record or write it to a log.
+#[cfg(test)]
+pub(crate) mod replay {
+    use super::{Context, Evidence, Message, Shadow};
+    use anyhow::{Context as _, Result, ensure};
+
+    #[derive(Default)]
+    pub struct Trace(std::sync::Mutex<Vec<Context<'static>>>);
+
+    impl Trace {
+        pub fn capture(&self, context: &Context<'_>) -> crate::error::Result<()> {
+            let snapshot = Context::owned(
+                context.system_prompt.as_deref().map(str::to_owned),
+                context.messages.to_vec(),
+                context.tools.to_vec(),
+            );
+            self.0
+                .lock()
+                .map_err(|_| crate::Error::session("fixture trace poisoned"))?
+                .push(snapshot);
+            Ok(())
+        }
+
+        pub fn take(&self) -> Result<Vec<Context<'static>>> {
+            let mut attempts = self
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("trace poisoned"))?;
+            Ok(std::mem::take(&mut *attempts))
+        }
+    }
+
+    fn encode(context: &Context<'_>) -> serde_json::Result<Vec<u8>> {
+        let tools: Vec<_> = context
+            .tools
+            .iter()
+            .map(|tool| (&tool.name, &tool.description, &tool.parameters))
+            .collect();
+        serde_json::to_vec(&(&context.system_prompt, tools, &context.messages))
+    }
+
+    /// The off arm is the actual request. Replay its framing against an
+    /// independently reopened projection, not the agent's in-memory history.
+    /// Each snapshot is a fresh segment; no live provenance is inferred.
+    pub fn verify(off: &Context<'_>, saved: &[Message]) -> Result<()> {
+        ensure!(off.tools.iter().all(|tool| tool.name != "observation"));
+        let replay = Context {
+            system_prompt: off.system_prompt.as_deref().map(std::borrow::Cow::Borrowed),
+            messages: std::borrow::Cow::Borrowed(saved),
+            tools: std::borrow::Cow::Borrowed(&off.tools),
+        };
+        let mut shadow = Shadow::new(&replay, "openai-codex", 24_576, 4096, 4096, true)
+            .context("fixture budget")?;
+        shadow.append(&replay.messages, Evidence::Protected);
+        let decision = shadow.evaluate();
+        ensure!(!decision.would_reduce && shadow.selected().is_empty());
+        ensure!(encode(off)? == encode(&replay)?, "provider replay drift");
+        Ok(())
+    }
+
+    /// A summary request isn't itself a transcript row. Recreate the default
+    /// single-cut prompt from the two old rows, retaining only its request clock.
+    pub fn verify_summary(
+        off: &Context<'_>,
+        prefix: &[crate::session::SessionMessage],
+    ) -> Result<()> {
+        use crate::compaction::{SummaryPrompts, summary_prompt_text};
+        use crate::model::{ContentBlock, TextContent, UserContent, UserMessage};
+
+        let [Message::User(input)] = off.messages.as_ref() else {
+            anyhow::bail!("expected one summary instruction");
+        };
+        let prompts = SummaryPrompts::default();
+        ensure!(off.system_prompt.as_deref() == Some(prompts.system.as_str()));
+        ensure!(off.tools.is_empty());
+        let prompt = summary_prompt_text(prefix, None, None, &prompts);
+        let expected = Message::User(UserMessage {
+            content: UserContent::Blocks(vec![ContentBlock::Text(TextContent::new(prompt))]),
+            timestamp: input.timestamp,
+        });
+        verify(off, &[expected])
+    }
+
+    /// After an explicit UI reduction, submit a real SDK turn. The reopened
+    /// transcript minus its terminal reply must be exactly the provider input.
+    #[cfg(feature = "tui")]
+    pub async fn manual_prompt(
+        handle: &mut crate::sdk::AgentSessionHandle,
+        folded: bool,
+        trace: &Trace,
+    ) -> Result<()> {
+        ensure!(trace.take()?.is_empty(), "reduction called the provider");
+        let path = handle
+            .with_session(|session| session.path.clone())
+            .await?
+            .context("manual reduction did not persist")?;
+        let path = path.to_str().context("fixture path")?;
+        let before = crate::session::Session::open(path).await?;
+        ensure!(before.has_active_fold() == folded);
+        let prior = before.try_to_messages_for_current_path()?;
+        let reply = handle
+            .prompt("follow up after manual reduction", |_| {})
+            .await?;
+        let after = crate::session::Session::open(path).await?;
+        ensure!(after.has_active_fold() == folded);
+        let mut saved = after.try_to_messages_for_current_path()?;
+        let Some(Message::Assistant(last)) = saved.pop() else {
+            anyhow::bail!("missing saved reply");
+        };
+        ensure!(serde_json::to_vec(&last)? == serde_json::to_vec(&reply)?);
+        let Some((Message::User(_), prefix)) = saved.split_last() else {
+            anyhow::bail!("missing follow-up");
+        };
+        ensure!(serde_json::to_vec(prefix)? == serde_json::to_vec(&prior)?);
+        let attempts = trace.take()?;
+        let [request] = attempts.as_slice() else {
+            anyhow::bail!("expected a single follow-up");
+        };
+        verify(request, &saved)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

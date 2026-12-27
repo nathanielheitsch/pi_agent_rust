@@ -2404,6 +2404,7 @@ struct OverflowRecoveryProvider {
     summaries: AtomicUsize,
     large_read: std::sync::atomic::AtomicBool,
     observed: Mutex<Vec<Vec<Message>>>,
+    trace: crate::compaction::shadow::replay::Trace,
     write_first: bool,
     repeat_overflow: bool,
     summary: String,
@@ -2432,6 +2433,7 @@ impl Provider for OverflowRecoveryProvider {
         context: &crate::provider::Context<'_>,
         _options: &StreamOptions,
     ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<StreamEvent>> + Send>>> {
+        self.trace.capture(context)?;
         let is_summary = context
             .system_prompt
             .as_deref()
@@ -2521,6 +2523,7 @@ fn overflow_recovery_handle(
         summaries: AtomicUsize::new(0),
         large_read: std::sync::atomic::AtomicBool::new(false),
         observed: Mutex::new(Vec::new()),
+        trace: crate::compaction::shadow::replay::Trace::default(),
         write_first,
         repeat_overflow,
         summary,
@@ -2666,7 +2669,8 @@ fn overflow_compaction_preserves_native_input_tools_and_durable_order_without_re
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn overflow_keeps_native_request_and_large_completed_tool_tail_or_stops_without_history() {
+fn overflow_keeps_native_request_and_large_completed_tool_tail_or_stops_without_history()
+-> anyhow::Result<()> {
     for older_history in [false, true] {
         let dir = tempdir().unwrap();
         std::fs::write(
@@ -2764,11 +2768,56 @@ fn overflow_keeps_native_request_and_large_completed_tool_tail_or_stops_without_
             .clone()
             .unwrap();
         let reopened = run_async(Session::open(&path.display().to_string())).unwrap();
+        verify_overflow_replay(&provider.trace.take()?, &reopened, older_history)?;
         assert_eq!(
             serde_json::to_value(reopened.to_messages_for_current_path()).unwrap(),
             serde_json::to_value(messages).unwrap(),
         );
     }
+    Ok(())
+}
+
+fn verify_overflow_replay(
+    attempts: &[crate::provider::Context<'_>],
+    reopened: &Session,
+    older_history: bool,
+) -> anyhow::Result<()> {
+    use crate::compaction::shadow::replay::{verify, verify_summary};
+    use anyhow::{Context as _, ensure};
+
+    // One branch: raw rows preserve the pre-cut attempts; the active path
+    // supplies the post-cut retry. The failed provider call still counts.
+    let [initial, after_write, overflow, recovery @ ..] = attempts else {
+        anyhow::bail!("incomplete tool loop");
+    };
+    let raw = reopened.to_messages();
+    let old = if older_history { 2 } else { 0 };
+    let input = old + 1;
+    verify(initial, raw.get(..input).context("native input")?)?;
+    verify(after_write, raw.get(..input + 2).context("write pair")?)?;
+    verify(overflow, raw.get(..input + 4).context("read pair")?)?;
+    if !older_history {
+        ensure!(recovery.is_empty(), "no older prefix to compact");
+        return Ok(());
+    }
+    let [summary, resumed] = recovery else {
+        anyhow::bail!("expected one auxiliary summary and one retry");
+    };
+    let prefix: Vec<_> = reopened
+        .entries_for_current_path()
+        .into_iter()
+        .filter_map(|entry| match entry {
+            crate::session::SessionEntry::Message(row) => Some(row.message.clone()),
+            _ => None,
+        })
+        .take(old)
+        .collect();
+    verify_summary(summary, &prefix)?;
+    let projected = reopened.try_to_messages_for_current_path()?;
+    let Some((Message::Assistant(_), retry)) = projected.split_last() else {
+        anyhow::bail!("missing saved continuation");
+    };
+    verify(resumed, retry)
 }
 
 #[test]

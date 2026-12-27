@@ -19121,6 +19121,7 @@ mod tests {
     #[derive(Default)]
     struct NativePromptProbe {
         calls: Mutex<Vec<NativePromptCall>>,
+        trace: crate::compaction::shadow::replay::Trace,
     }
 
     #[async_trait::async_trait]
@@ -19150,6 +19151,7 @@ mod tests {
                 >,
             >,
         > {
+            self.trace.capture(context)?;
             let content = context
                 .messages
                 .iter()
@@ -19203,6 +19205,77 @@ mod tests {
             session,
             crate::sdk::EventListeners::default(),
         )
+    }
+
+    #[test]
+    fn ftui_manual_reductions_replay_saved_provider_attempts() -> anyhow::Result<()> {
+        use crate::compaction::shadow::replay::manual_prompt;
+        use crate::compaction::{ReductionPolicy, ResolvedCompactionSettings};
+        use crate::session::{Session, SessionMessage};
+        use anyhow::ensure;
+
+        let dir = tempfile::tempdir()?;
+        let mut stored = Session::create_with_dir(Some(dir.path().to_owned()));
+        stored.configure_fold_policy(
+            &crate::config::Config {
+                compaction: Some(crate::config::CompactionSettings {
+                    policy: Some(ReductionPolicy::LosslessFold),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            true,
+        );
+        let turns = [
+            (0, String::from("archived input")),
+            (1, String::from("recent input")),
+        ];
+        for (turn, text) in turns {
+            stored.append_message(SessionMessage::User {
+                content: crate::model::UserContent::Text(text),
+                timestamp: Some(1),
+            });
+            stored.append_message(status_test_assistant(turn, &"filler ".repeat(200)));
+        }
+        let provider = Arc::new(NativePromptProbe::default());
+        let agent = crate::agent::Agent::new(
+            provider.clone(),
+            crate::tools::ToolRegistry::from_tools(Vec::new()),
+            crate::agent::AgentConfig::default(),
+        );
+        let session = crate::agent::AgentSession::new(
+            agent,
+            Arc::new(asupersync::sync::Mutex::new(stored)),
+            true,
+            ResolvedCompactionSettings {
+                enabled: true,
+                keep_recent_tokens: 120,
+                ..Default::default()
+            },
+        );
+        let mut handle = crate::sdk::AgentSessionHandle::from_session_with_listeners(
+            session,
+            crate::sdk::EventListeners::default(),
+        );
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        runtime.block_on(Box::pin(async {
+            let (tx, rx) = mpsc::channel();
+            for folded in [true, false] {
+                if folded {
+                    run_compact_command(&mut handle, false, &tx).await;
+                } else {
+                    run_unfold_command(&mut handle, "", &tx).await;
+                }
+                ensure!(
+                    rx.try_iter()
+                        .any(|msg| matches!(msg, PiMsg::ConversationReset { .. }))
+                );
+                manual_prompt(&mut handle, folded, &provider.trace).await?;
+            }
+            Ok(())
+        }))
     }
 
     #[test]

@@ -307,9 +307,9 @@ Tests also reopen JSONL and SQLite before and after source save with external
 fixture provenance. These are normal save boundaries, not crash injection.
 Remaining before exposure: native origin and live-ID reservation, transactional
 screening and authority changes, bounded indexing, per-turn budgets and pins,
-full reader registration, and the cross-surface traces in `bd-97nmy`. Neither
-this replay nor the latency results show that a model will notice, retrieve
-or use the right evidence. No live provider or default change.
+and full reader registration. Neither this replay nor the latency results show
+that a model will notice, retrieve or use the right evidence. No live provider
+or default change.
 
 ## Review and validation boundary
 
@@ -330,16 +330,48 @@ Review traced the production paths against [the source map](adaptive-context-spe
 the incomplete tail before compaction; RPC can reduce again after persistence.
 FTUI `run_compact_command` and classic `handle_slash_compact` are explicit
 operator paths, not per-attempt pressure checks. None invokes the experiment.
-The synthetic retry probes are identical continuations, not induced stream-rule
-interruptions, SDK overflow or both TUIs' manual-command captures.
+The 15 retries above are identical continuations.
 
-**Decision:** the frozen opportunity and native RPC resource checks support
-continuing the offline evaluation. `bd-97nmy` still tracks paired surface
-traces and more varied workloads. Keep paging off and retain folding. No
-quality claim or default change without those checks and the later model-
-specific trial. Do not relax eligibility to improve the score.
+### Additional controls: saved histories and native output shapes (`bd-97nmy`)
+
+Separate from the frozen corpus, [test-only snapshots](../../src/compaction/shadow.rs)
+check **24 provider attempts** against reopened sessions. The tests retain
+each request's system prompt and tool definitions, rebuild its messages, run
+read-only shadow accounting and compare the serialized context byte for byte.
+This tests the message projection, not independent regeneration of the schema
+or two live provider runs. Payloads are in memory only in the fixture harness;
+they are not pressure records. Unknown provenance stays protected on reopen.
+
+| Scripted path | Attempts | What has to match |
+|---|---:|---|
+| [Stream interruption](../../src/agent_tests.rs) | 2 | Original input, then input plus durable directive. No discarded draft or attempted write. |
+| [SDK overflow](../../src/sdk/tests/recovery.rs), no older history | 3 | Input, write pair, then read pair on the failed request. Stop without retry. |
+| SDK overflow with older history | 5 | Same three stages plus a summary reconstructed from the old prefix and a retry from the new projection. Neither tool runs twice. |
+| [Classic](../../src/interactive/perf.rs) and [FTUI](../../src/interactive_ftui.rs) | 4 | Each manual fold and unfold calls no provider. The next SDK prompt uses the reopened view, and the reply is saved. |
+| [Native lookups](../../src/agent_tests.rs) | 10 | Image input and each successive prefix of nine real tool calls in a generated workspace. |
+
+The native control separately forces pressure (2,048 window, 1,024 reserve,
+zero recent floor). Only four results are selected: a superseded full read,
+complete grep, find and plain ls. A partial read, current full read, fixture-
+pinned ls, limited grep and ls with assistant text stay visible. The pin is
+a fixture annotation, not a live pin implementation. **The partial read has
+no result metadata.** Absence of truncation metadata cannot establish complete
+coverage: carry trusted coverage from native execution or leave the earlier
+anchors protected. No message is actually hidden. Do not pool this one
+deliberately pressured case with the opportunity rate above.
+
+**Decision:** proceed to an isolated source-identity and retrieval experiment
+(B-1, `bd-rfn3v`). Keep paging off and retain folding. Before hiding a body, prove
+that its reference survives save/reopen and fails closed on authority changes.
+Do not relax eligibility to improve the score or infer coding quality from
+successful replays.
 
 ## Verification
+
+**Additional controls.** `scripts/verify_local.sh` run `pi-verify-local.3ypg1ms8`
+passed all seven lanes on `b425a04f9` plus the replay tests (45,484 passed,
+zero failed, 41 ignored). The 24 attempts are assertions inside five tests,
+not 24 independent trials.
 
 **Eligibility and recovery.** Shared `scripts/verify_local.sh` run
 `pi-verify-local.s9dh44rp` passed all seven lanes on `7887af22f` plus this
