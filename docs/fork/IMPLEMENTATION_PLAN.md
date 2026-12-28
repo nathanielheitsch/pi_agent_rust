@@ -51,12 +51,12 @@ justify extra caches or state tracking.
 The Rust build now reads only the licensed catalog in `vendor/pi-models/`
 (`bd-3e57p`). The handoff and HTML export tests use temporary directories.
 
-- **Proposed removal (`bd-tlx2j`):** the 626-file `legacy_pi_mono_code/`
-  snapshot, 139 malformed run artifacts under `tests/e2e_results/_legacy_malformed/`
-  and the empty root file `bead`. Before removal, check for local additions
-  and get approval. The opt-in legacy capture tool, slash differential and
-  extension oracles still assume the old layout. Retire or decouple those
-  consumers rather than substituting an old checkout in new comparisons.
+- **Removed (`bd-tlx2j`):** the 626-file `legacy_pi_mono_code/` snapshot,
+  139 malformed run artifacts under `tests/e2e_results/_legacy_malformed/`
+  and the empty root file `bead`. The catalog and license match the originals
+  byte for byte. Historical opt-in capture, slash differential and extension
+  tests that expect the old checkout cannot run as-is. They are not sources
+  for new performance comparisons.
 - **Review separately:** `tests/ext_conformance/artifacts/` has 18,294 tracked
   files. The Rust scenario runner and evidence tests read this corpus. Identify
   their required fixtures before trimming it; do not treat it as a cache.
