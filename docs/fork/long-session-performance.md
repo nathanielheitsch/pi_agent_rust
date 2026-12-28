@@ -2039,3 +2039,70 @@ mutable ID rebuild dropped the proof. Those runs are excluded. Private archive:
 run `python3 -IB "$archive/pairs.py" validated NEW_PAIR_DIR` and
 `python3 -IB "$archive/boundaries.py" NEW_BOUNDARY_DIR` with that directory
 as `archive` and fresh output names.
+
+## Resumed RPC: history checks and request preparation — bd-i0156
+
+**With 20,000 extra messages, median prompt-to-first-text fell from 327 to
+125 ms.** These are local saved RPC turns using an offline Chat replay, not
+model inference or time to open a session. Compare the two builds in this
+section, not medians across runs.
+
+### Where the time went
+
+Temporary timers in a separate optimized control build located the main
+costs. At 20,000 messages the first RPC transcript comparison took 49 ms,
+request-wide secret screening took 77 ms (including 26 ms discovery), and
+the Chat request build, JSON value conversion and encoding took about 9 ms
+combined. The context copy took under 1 ms. There was another comparison at
+shutdown, **outside** prompt-to-idle. These are three-run diagnostic medians,
+not additive components of the paired results. Instrumentation was removed
+before comparison. The Chat serializer and request hooks were left alone.
+
+- RPC now proves equality directly for matching text turns. All other cases
+  still use the original JSON comparison, including synthetic timestamps.
+  Delivery matching ignores entries before the earliest lease baseline and
+  does no history work when no deliveries are pending.
+- Outbound discovery still scans the entire screenable request. Only when
+  the staged vault is empty can unsigned user and assistant text skip the
+  second scan and rewrite. Signed, structured and remembered-secret cases
+  retain the normal checks, including signature removal on provider changes.
+- Before saving, check the incremental ID map, membership, parent chain,
+  tip, message count and name against the public rows. Rebuild on mismatch.
+  An exact linear JSONL append without a header leaf override keeps these
+  indexes. Validation still scales with history; disk locking, byte checks,
+  sync, reconciliation and index publication are unchanged.
+
+### Matched results
+
+Medians of six untraced runs per build per case, in ms except peak RSS in
+MiB. Headers, first text and idle start at the resumed prompt. The new build
+reached idle sooner in all 24 long-history pairs, three of six short pairs
+and four of six tool-result pairs. The latter two are not consistent wins.
+
+| Added history | Headers | First text | Idle | CPU through idle | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 21.7 → 21.3 | 22.4 → 22.1 | 36.8 → 36.2 | 63.6 → 63.4 | 57.3 → 57.2 |
+| 2,000 messages | 51.9 → 31.6 | 53.9 → 33.6 | 72.2 → 49.0 | 133.1 → 108.7 | 67.0 → 65.6 |
+| 5,000 messages | 95.9 → 44.8 | 99.6 → 48.4 | 123.1 → 66.1 | 224.7 → 163.9 | 87.6 → 87.1 |
+| 10,000 messages | 169.6 → 66.5 | 176.1 → 74.7 | 209.3 → 95.0 | 385.3 → 270.3 | 121.4 → 119.6 |
+| 20,000 messages | 313.8 → 111.3 | 326.7 → 124.8 | 377.8 → 151.7 | 700.5 → 468.2 | 188.0 → 185.6 |
+| 1 MiB tool results | 42.8 → 39.5 | 45.6 → 42.3 | 60.9 → 57.3 | 92.9 → 89.8 | 65.0 → 65.0 |
+
+At 20,000 messages launch-to-ready was 116.9 → 114.6 ms and launch-to-history
+312.8 → 311.1 ms. Opening and reporting history is still expensive. In three
+additional traced pairs per case, prompt-to-headers excluding the manual save
+fell from 272.6 to 88.0 ms at 20,000. The two save spans together fell from
+78.4 to 44.8 ms, including a drop from 40.7 to 7.1 ms outside the writers.
+
+### Evidence
+
+Same seeded, uncompacted workload and history, edit, identity, durability and
+index checks as bd-0ogcc. All 108 paired workflows used unique sessions. The
+resumed request body matched byte-for-byte within each case after replacing
+the working directory, call ID prefix, session ID and unique prompt sentinel.
+Shuffled cases, alternating build order. Optimized macOS binaries `d2a91e63…`
+and `c384fcb3…`; diagnostic binary `f2c30c71…` (18 additional workflows).
+Private archive: `~/orca/archives/pi_agent_rust/request-perf-5vuLawaV/`
+(`spans/report.json`, `pairs/report.json`, `candidate/`, `replay_turn.py`).
+With that directory as `archive`, run from the checkout with a fresh name:
+`python3 -IB "$archive/replay_turn.py" NEW_OUTPUT_NAME candidate`.

@@ -2967,6 +2967,13 @@ impl Agent {
         }
 
         for message in context.messages.to_mut().iter_mut() {
+            // Discovery already screened every text field, including errors.
+            // With no detected or remembered values there's nothing to rewrite.
+            // Keep signed blocks on the normal path: a provider switch can
+            // require stripping signatures even on completely clean input.
+            if staged_vault.is_empty() && Self::unsigned_text_message(message) {
+                continue;
+            }
             match message {
                 Message::User(user) => Self::secrets_transform_user_content(
                     &mut user.content,
@@ -3126,6 +3133,20 @@ impl Agent {
             );
         }
         Ok(context)
+    }
+
+    fn unsigned_text_message(message: &Message) -> bool {
+        let blocks = match message {
+            Message::User(user) => match &user.content {
+                UserContent::Text(_) => return true,
+                UserContent::Blocks(blocks) => blocks,
+            },
+            Message::Assistant(assistant) => &assistant.content,
+            Message::ToolResult(_) | Message::Custom(_) => return false,
+        };
+        blocks
+            .iter()
+            .all(|block| matches!(block, ContentBlock::Text(text) if text.text_signature.is_none()))
     }
 
     fn secrets_discovery_projection(context: &Context<'_>) -> Value {

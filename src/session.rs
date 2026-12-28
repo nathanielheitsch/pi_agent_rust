@@ -5543,8 +5543,18 @@ impl Session {
             })
             .await?;
             if let Some((header, prefix)) = saved {
-                let entries = std::mem::take(&mut *self.entries);
-                self.accept_persisted_state(header, entries);
+                // save_inner validated the in-memory indexes. An exact append
+                // didn't replace or reorder any rows. A branch or explicit
+                // header selection still needs full leaf resolution.
+                if self.is_linear && header.current_leaf.is_none() {
+                    self.header = header;
+                    self.fold_cache = context_fold::ProjectionCache::default();
+                    self.persisted_entry_count
+                        .store(self.entries.len(), Ordering::SeqCst);
+                } else {
+                    let entries = std::mem::take(&mut *self.entries);
+                    self.accept_persisted_state(header, entries);
+                }
                 self.entries.attest(prefix);
                 return Ok(());
             }
@@ -6116,9 +6126,44 @@ impl Session {
     }
 
     pub fn ensure_entry_ids(&mut self) {
-        // `rebuild_all_caches()` runs `finalize_loaded_entries()`, which already
-        // fills missing entry IDs and rebuilds all derived caches in one pass.
-        self.rebuild_all_caches();
+        if !self.linear_caches_match() {
+            self.rebuild_all_caches();
+        }
+    }
+
+    // The public entries vector can be swapped or mutated independently of
+    // these private caches. Prove a one-to-one match, not just equal lengths.
+    // A contiguous parent chain of unique IDs needs no separate graph walk.
+    fn linear_caches_match(&self) -> bool {
+        if !self.is_linear
+            || self.entry_ids.len() != self.entries.len()
+            || self.entry_index.len() != self.entries.len()
+        {
+            return false;
+        }
+        let mut previous = None;
+        let mut messages = 0_u64;
+        let mut name = None;
+        for (index, entry) in self.entries.iter().enumerate() {
+            let Some(id) = entry.base_id() else {
+                return false;
+            };
+            if entry.base().parent_id.as_ref() != previous
+                || self.entry_index.get(id) != Some(&index)
+                || !self.entry_ids.contains(id)
+            {
+                return false;
+            }
+            previous = Some(id);
+            match entry {
+                SessionEntry::Message(_) => messages += 1,
+                SessionEntry::SessionInfo(info) if info.name.is_some() => name = info.name.as_ref(),
+                _ => {}
+            }
+        }
+        previous == self.leaf_id.as_ref()
+            && name == self.cached_name.as_ref()
+            && messages.saturating_add(self.v2_message_count_offset) == self.cached_message_count
     }
 
     /// Rebuild all derived caches from `self.entries`.
@@ -17683,6 +17728,25 @@ mod tests {
         let (mut loaded, _) = open_jsonl_blocking(&path)?;
         loaded.session_dir = Some(root.to_owned());
         Ok((path, loaded))
+    }
+
+    #[test]
+    fn linear_cache_validation_rejects_same_length_edits() {
+        let mut session = Session::in_memory();
+        let first = session.append_message(make_test_message("one"));
+        session.append_message(make_test_message("two"));
+        assert!(session.linear_caches_match());
+        session.entries[0].base_mut().id = Some("replacement".into());
+        session.entries[1].base_mut().parent_id = Some("replacement".into());
+        assert!(!session.linear_caches_match());
+        session.ensure_entry_ids();
+        assert!(session.linear_caches_match());
+        assert!(!session.entry_ids.contains(&first));
+        assert_eq!(session.entry_index.get("replacement"), Some(&0));
+
+        session.entries[1].base_mut().parent_id = None;
+        session.ensure_entry_ids();
+        assert!(!session.is_linear);
     }
 
     #[test]

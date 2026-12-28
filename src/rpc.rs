@@ -5363,6 +5363,16 @@ fn completed_live_tool_effect_suffix(
     for (index, ((persisted, timestamp_is_synthetic), live)) in
         persisted_messages.iter().zip(live_messages).enumerate()
     {
+        // The same durable row supplies provenance for both sides. Only skip
+        // the JSON comparison on a positive, field-exact text match.
+        if crate::session::context_fold::exact_projection_equal(
+            persisted,
+            *timestamp_is_synthetic,
+            live,
+            *timestamp_is_synthetic,
+        ) {
+            continue;
+        }
         if rpc_recovery_message_fingerprint(persisted, *timestamp_is_synthetic)?
             != rpc_recovery_message_fingerprint(live, *timestamp_is_synthetic)?
         {
@@ -5698,13 +5708,20 @@ fn find_represented_rpc_deliveries(
     session: &Session,
     deliveries: &[&RpcInFlightMessage],
 ) -> Result<Vec<bool>> {
+    let Some(first) = deliveries
+        .iter()
+        .map(|item| item.session_entry_baseline)
+        .min()
+    else {
+        return Ok(Vec::new());
+    };
     let current_path_ids: HashSet<&str> = session
         .entries_for_current_path()
         .into_iter()
         .filter_map(|entry| entry.base_id().map(String::as_str))
         .collect();
     let mut candidates = Vec::new();
-    for (index, entry) in session.entries.iter().enumerate() {
+    for (index, entry) in session.entries.iter().enumerate().skip(first) {
         if !entry
             .base_id()
             .is_some_and(|id| current_path_ids.contains(id.as_str()))
@@ -23859,6 +23876,19 @@ export default function init(pi) {
             serde_json::to_value(live).expect("serialize expected transcript"),
             "server-managed PauseTurn calls must not hide a later completed local tool effect"
         );
+    }
+
+    #[test]
+    fn terminal_recovery_checks_assistant_metadata_even_for_identical_text() {
+        let mut session = Session::in_memory();
+        session.append_model_message(Message::Assistant(rpc_test_assistant_message("same")));
+        let mut live = session.to_messages_for_current_path();
+        assert!(completed_live_tool_effect_suffix(&session, &live).is_ok());
+        let Message::Assistant(assistant) = &mut live[0] else {
+            panic!("expected projected assistant");
+        };
+        Arc::make_mut(assistant).model.push_str("-different");
+        assert!(completed_live_tool_effect_suffix(&session, &live).is_err());
     }
 
     #[test]

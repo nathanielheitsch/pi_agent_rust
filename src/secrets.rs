@@ -560,6 +560,10 @@ impl SecretVault {
         self.mask_literal_text(text, &replacements)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_value.is_empty()
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.by_value.len()

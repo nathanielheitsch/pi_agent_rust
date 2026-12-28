@@ -485,7 +485,7 @@ fn projections_equal(live: &[(Message, bool)], archived: &[(Message, bool)]) -> 
 /// Prove equality for text turns without building two JSON trees. Destructure
 /// exhaustively so new fields cannot silently escape validation. A miss is not
 /// a rejection: e.g. different non-finite costs both serialize to JSON null.
-fn exact_projection_equal(
+pub fn exact_projection_equal(
     live: &Message,
     live_synthetic: bool,
     archived: &Message,

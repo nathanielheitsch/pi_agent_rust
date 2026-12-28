@@ -4473,6 +4473,31 @@ mod tests {
     }
 
     #[test]
+    fn screened_history_shares_clean_text_but_strips_foreign_signatures() {
+        let mut agent = Agent::new(
+            Arc::new(SilentProvider),
+            ToolRegistry::from_tools(Vec::new()),
+            AgentConfig::default(),
+        );
+        let clean = Arc::new(assistant_message("ordinary reply"));
+        let mut foreign = assistant_message("foreign reply");
+        foreign.content = vec![ContentBlock::Text(TextContent {
+            text: "foreign reply".into(),
+            text_signature: Some("foreign signature".into()),
+        })];
+        let messages = vec![
+            Message::Assistant(Arc::clone(&clean)),
+            Message::Assistant(Arc::new(foreign)),
+        ];
+        let screened = agent
+            .apply_secrets_outbound(Context::owned(None, messages, Vec::new()))
+            .expect("clean request");
+        assert!(matches!(&screened.messages[0], Message::Assistant(a) if Arc::ptr_eq(a, &clean)));
+        assert!(matches!(&screened.messages[1], Message::Assistant(a)
+            if matches!(&a.content[0], ContentBlock::Text(t) if t.text_signature.is_none())));
+    }
+
+    #[test]
     fn image_policy_keeps_image_free_history_shared() {
         let assistant = Arc::new(assistant_message("unchanged assistant"));
         let tool = Arc::new(ToolResultMessage {
