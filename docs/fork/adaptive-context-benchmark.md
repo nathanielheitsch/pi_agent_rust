@@ -393,7 +393,83 @@ B-2 (`bd-38kmj`) must drop the witness, bound cold hits and misses, and
 refuse sources whose origin cannot be validated. Keep folding and leave
 all bodies visible. No task-quality or resource gain was measured here.
 
+## B-2: cold lookup
+
+**Decision (`bd-38kmj`): keep folding; do not expose a reader or hide
+results.** Finding the right bytes worked. Establishing that the bytes
+came from a complete, direct, unmodified native read did not. The proposed
+lookup also stops working once the branch exceeds its ancestry budget.
+
+### What survived a cold reopen
+
+The [`observation_binding::cold` tests](../../src/agent_tests.rs) persisted
+an early read, folded the prefix twice, saved, appended 512 more call/result
+pairs and saved again. Only the ordinary session path and a trial token
+crossed the function boundary. No B-1 witness, second archive, observation
+cache or picker lookup was needed. A zero-entry cache models total eviction.
+
+The 68-character trial token uses `obs_` and unpadded base64url of a random
+16-byte entry UUID plus a 32-byte digest. The UUID is a **reversible routing
+hint**, not a secret or a grant. The digest covers the B-1 locator (session,
+entry and exact text) and ordered pair metadata including the call, parent
+and timestamps. This is a separate test encoding, not a published handle.
+
+| Check after reopening | JSONL and SQLite |
+|---|---|
+| Early reference under two folds, repeated lookup | Structural match, 1,033 ancestry rows, one result body per lookup, zero additional archive decodes |
+| Absent UUID or malformed token | No ancestry walk or source hashing |
+| Wrong digest for an existing UUID | One candidate body checked; no match |
+| Sibling branch, altered same-length path or body | No match |
+| Body over 64 KiB | Rejected before screening or hashing |
+| 2,048 vs. 2,049 ancestry rows | Match at the cap; refusal at the next row before touching the body |
+
+The probe checks canonical rows through the existing session index in memory,
+not the shared session picker. It walks parent links to the root on each hit
+and admits only a narrow flat call shape with at most 4 KiB of serialized
+metadata. Native fold validation at session open is unchanged; only the
+additional lookup work was counted. No startup, fleet or quality claim.
+
+### Why a match is insufficient
+
+With the same read arguments and a fixed clock, the agent recorded identical
+serialized result rows for a direct two-line read, a forwarded nested eval-host
+read, and a three-line file read limited to two lines **after a simulated hook
+removed the continuation notice**. The unmodified partial output differed,
+but had no `details`. The test explicitly forwards the nested output to the
+recorder; nested execution by itself did not append a direct result. This is
+an ambiguity at the recording boundary, not evidence of a live bypass.
+Neither a digest nor the absence of `details` proves how the result was made.
+The probe reports only internal work and match status, never evidence.
+
+### Cost and limits
+
+One fixed 8,192-byte read descriptor, in tokens (not a corpus average):
+
+| Token table | Phase A ordinal | B-1 digest | B-2 routed |
+|---|---:|---:|---:|
+| O200k | 33 | 60 | 70 |
+| Cl100k | 34 | 60 | 74 |
+
+Reprice the corpus before using Phase A savings to predict a live result.
+Separate [offline controls](../../examples/adaptive_context/recovery.rs)
+searched only synthetic metadata (1,024 rows, 512 bytes per row, 256 KiB
+total, 20 hits), distinguishing truncation from a complete miss. Serialized
+pages including escaping and cursor fit 8 KiB and 2,048 tokens; without BPE
+the experiment charges one token per byte. No cold match feeds these controls.
+
+`bd-jtpnj` tracks the decision: retain folds alone or review trusted origin
+at execution and a durable, bounded way to validate ancestry. Do not infer
+authority for old transcripts, silently add a sidecar, or proceed to B-3.
+
 ## Verification
+
+**B-2.** `scripts/verify_local.sh --json` run `pi-verify-local.i2jabdop`
+on `c2a847394` plus the experiment passed all seven lanes (45,507 passed,
+zero failed, 41 ignored). The fixture loop and pricing allocations were
+adjusted during the check lane, before Clippy and tests. Supplemental
+`cargo test --locked --no-default-features --features sqlite-sessions --example adaptive_context recovery::tests::`
+passed all seven recovery tests without BPE. Omitting `sqlite-sessions`
+failed to compile unrelated memory and session-index imports (`bd-0c5lo`).
 
 **B-1.** Shared `scripts/verify_local.sh --json` run `pi-verify-local.ycwc8du2`
 on `d1e0d2738` plus these tests and concurrent session-save changes passed

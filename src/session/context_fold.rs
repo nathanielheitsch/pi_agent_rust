@@ -25,7 +25,7 @@ fn integrity() -> Error {
 
 #[cfg(test)]
 thread_local! {
-    static ARCHIVE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ARCHIVE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

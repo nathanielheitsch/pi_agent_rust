@@ -138,6 +138,15 @@ impl Reader<'_> {
         }
         self.used += 1;
         let (_, body) = self.resolve(request.handle).ok_or(UNAVAILABLE)?;
+        let table = cfg!(feature = "bpe-tokens").then_some(self.provider);
+        Self::encode_page(body, request, table)
+    }
+
+    fn encode_page(
+        body: &str,
+        request: &Peek<'_>,
+        table: Option<&str>,
+    ) -> Result<String, &'static str> {
         let tail = body
             .get(request.offset..)
             .filter(|tail| !tail.is_empty())
@@ -152,10 +161,24 @@ impl Reader<'_> {
                 next,
             };
             let encoded = serde_json::to_string(&page).map_err(|_| UNAVAILABLE)?;
-            if encoded.len() <= MAX_BYTES && count_tokens(&encoded, self.provider) <= MAX_TOKENS {
-                return Ok(encoded);
+            if encoded.len() <= MAX_BYTES {
+                // The heuristic counter is not an upper bound. With no BPE
+                // table, charge one token per serialized UTF-8 byte.
+                let cost = table.map_or_else(
+                    || encoded.len() as u64,
+                    |provider| count_tokens(&encoded, provider),
+                );
+                if cost <= MAX_TOKENS {
+                    return Ok(encoded);
+                }
             }
-            end = tail.floor_char_boundary(end / 2);
+            end = if table.is_none() {
+                // Shrink proportionally for the byte-only ceiling. Halving
+                // wastes almost half a page on lightly escaped ASCII.
+                tail.floor_char_boundary(end * 1980 / encoded.len())
+            } else {
+                tail.floor_char_boundary(end / 2)
+            };
         }
         Err("invalid_limit")
     }
@@ -334,6 +357,68 @@ mod tests {
             ensure!(page.len() <= MAX_BYTES && count_tokens(&page, probe.provider) <= MAX_TOKENS);
         }
         ensure!(probe.peek(&request) == Err("peek_budget_exhausted"));
+        Ok(())
+    }
+
+    #[test]
+    fn cold_page_caps_include_escaping_and_cursor() -> Result<()> {
+        let text = "λ🦀\n\t\"\\".repeat(1200);
+        for table in [Some("anthropic"), Some("openai-codex"), None] {
+            let mut request = Peek {
+                handle: "fixture",
+                offset: 0,
+                limit: usize::MAX,
+            };
+            let mut restored = String::new();
+            loop {
+                let wire =
+                    Reader::encode_page(&text, &request, table).map_err(anyhow::Error::msg)?;
+                ensure!(wire.len() <= MAX_BYTES);
+                if let Some(provider) = table {
+                    ensure!(count_tokens(&wire, provider) <= MAX_TOKENS);
+                } else {
+                    ensure!(wire.len() as u64 <= MAX_TOKENS);
+                }
+                let page: Page<'_> = serde_json::from_str(&wire)?;
+                ensure!(!page.text.is_empty());
+                restored.push_str(&page.text);
+                let Some(next) = page.next else { break };
+                ensure!(next == restored.len() && next > request.offset);
+                request.offset = next;
+            }
+            ensure!(restored == text);
+        }
+        Ok(())
+    }
+
+    // Screened synthetic descriptors only. A cold v4 structural match is
+    // not eligible input. No resolver or transcript access during search.
+    fn search<'a>(rows: &'a [&str], query: &str) -> Result<(Vec<&'a str>, bool)> {
+        ensure!(!query.is_empty() && query.len() <= 64);
+        let mut remaining = 256 * 1024_usize;
+        let mut hits = Vec::new();
+        for (index, &row) in rows.iter().enumerate() {
+            if index == 1024 || hits.len() == 20 || row.len() > 512 || row.len() > remaining {
+                return Ok((hits, true));
+            }
+            remaining -= row.len();
+            if row.contains(query) {
+                hits.push(row);
+            }
+        }
+        Ok((hits, false))
+    }
+
+    #[test]
+    fn metadata_search_distinguishes_exhaustion_from_misses() -> Result<()> {
+        let row = "x".repeat(512);
+        let rows = vec![row.as_str(); 513];
+        ensure!(search(&rows, "absent")? == (vec![], true));
+        ensure!(search(&rows[..512], "absent")? == (vec![], false));
+        ensure!(search(&[""; 1025], "absent")? == (vec![], true));
+        ensure!(search(&["read"; 21], "read")? == (vec!["read"; 20], true));
+        ensure!(search(&["read"; 20], "read")? == (vec!["read"; 20], false));
+        ensure!(search(&[], "").is_err());
         Ok(())
     }
 

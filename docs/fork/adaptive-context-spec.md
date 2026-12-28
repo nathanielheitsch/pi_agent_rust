@@ -1,6 +1,6 @@
 # Adaptive context — implementation specification
 
-**Offline experiment. B-1 tested one known read; cold recovery remains open.**
+**Offline experiment. B-2 found a provenance gap. Hold B-3 and paging.**
 The project lead resolved O-1 through O-7 in §14. Later stages depend on
 measured gates. This design is not evidence of a quality gain, a live
 trial, or a change to the default.
@@ -11,7 +11,8 @@ missed the resource budgets. Deferred counting passed the native startup
 and RSS checks, and a synthetic recovery audit restored all 142 selected
 results. [Additional replay controls](adaptive-context-benchmark.md#additional-controls-saved-histories-and-native-output-shapes-bd-97nmy)
 cover interruptions, SDK overflow, manual reductions and native lookups.
-[B-1](adaptive-context-benchmark.md#b-1-live-result-identity) verified identity with a test-supplied witness. Next: bounded offline lookup under the [multi-agent constraints](#67-multi-agent-resource-contract).
+[B-1](adaptive-context-benchmark.md#b-1-live-result-identity) verified identity with a test-supplied witness.
+[B-2](adaptive-context-benchmark.md#b-2-cold-lookup) found the pair without that witness but could not establish direct, complete native execution.
 No live reader, paging or quality trial.
 
 Inputs of record, verified against `fa49a78d6`:
@@ -1330,7 +1331,7 @@ gate on product changes. Nothing here ships enabled by default.
 | Ticket | Scope | Depends on | Exit |
 |---|---|---|---|
 | **B-1** | `bd-rfn3v`: offline live identity → ordered append → accepted save → reopen; no reader or request changes | A-3, A-4 | R-B4…R-B8, AC-57 |
-| **B-2** | `bd-38kmj`: session-local metadata, bounded cold resolution, origin checks, search and pagination | B-1 | R-B13, R-B21, AC-59 (index) |
+| **B-2** | `bd-38kmj`: offline experiment complete; **hold** on provenance and bounded long-path access (`bd-jtpnj`) | B-1 | R-B13, R-B21, AC-59 (index) |
 | **B-3** | `src/observation_reader.rs`: five-op tool, schema, no-path rule, historical-evidence marking | B-2 | R-B12, R-B14, R-F3…R-F5 |
 | **B-4** | Policy-gated native reader registry integration, inventory and selection tests | B-3 | O-3; AC-1, AC-52 |
 | **B-5** | Authorization re-check, direct invocation, shared turn budgets, pin lifetime, invalidation on branch/rewind/tool-set change | B-3 | AC-4, AC-9, AC-13, AC-61 |
@@ -1419,14 +1420,15 @@ reduction; never fall through to a lossy path over an active fold.
 
 ## 18. Review and next milestone
 
-The design review closed the seven choices in §14. The [B-1 experiment](adaptive-context-benchmark.md#b-1-live-result-identity)
-recovered the same admitted text on both stores with the original binding
-metadata supplied by the test. B-2 must discard that metadata and show
-how to find and validate the source from a cold session within fixed limits.
-A partial native read can lack truncation metadata: require positive evidence
-of full coverage before retiring anchors. If the transcript cannot distinguish
-direct execution from an untrusted source, leave the result visible. Keep fold
-restoration independent of any future memoization (`bd-wiw80`).
+The design review closed the seven choices in §14. The [B-2 test](adaptive-context-benchmark.md#b-2-cold-lookup)
+found the same pair on both stores but failed the R-B21 decision gate. The
+trial token is an experiment, not a change to §6.2 or a durable format.
+`bd-jtpnj` must resolve two independent issues before B-3: evidence that
+a direct, complete, unmodified read was admitted, and continued authorized
+access when the active path grows past the lookup budget. Neither a digest
+nor a new field supplied by the model proves execution. Do not infer trust
+for existing rows. Keep permitted text visible and preserve independent
+fold restoration (`bd-wiw80`).
 
 ---
 
