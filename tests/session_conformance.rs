@@ -276,7 +276,7 @@ proptest! {
             parent_session: None,
             additional_roots: None,
         };
-        session.entries = decoded_entries;
+        *session.entries = decoded_entries;
         session._test_set_leaf_id(leaf_id);
 
         if let Some(leaf_id) = session.leaf_id().map(str::to_string) {

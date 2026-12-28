@@ -477,6 +477,10 @@ impl StoredEntry {
         self.entry.base()
     }
 
+    pub(super) fn is_inline(&self) -> bool {
+        self.references.0.is_empty() && super::append::inline(&self.entry)
+    }
+
     pub(crate) const fn entry_type(&self) -> &'static str {
         session_store_v2::session_entry_type(&self.entry)
     }

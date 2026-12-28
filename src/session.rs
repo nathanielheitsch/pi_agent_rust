@@ -3,6 +3,8 @@
 //! Sessions are stored as JSONL files with a tree structure that enables
 //! branching and history navigation.
 
+mod append;
+pub use append::SessionEntries;
 pub(crate) mod attachments;
 pub(crate) mod context_fold;
 pub use context_fold::{ContextFoldEntry, FoldOperation};
@@ -1737,6 +1739,7 @@ enum JsonlPersistedEntry {
 #[derive(Debug)]
 struct JsonlAppendOutcome {
     header: SessionHeader,
+    prefix: Option<append::Prefix>,
     entries: Vec<JsonlPersistedEntry>,
 }
 
@@ -1810,10 +1813,8 @@ async fn jsonl_reusable_entries(
     Ok(reusable)
 }
 
-fn open_jsonl_for_append(path: &Path) -> Result<(SessionHeader, Vec<attachments::StoredEntry>)> {
-    let file = open_existing_session_file_for_read(path)?;
-    let mut reader = std::io::BufReader::new(file);
-    let header_line = read_capped_utf8_line(&mut reader)?
+fn read_append_header(reader: &mut impl std::io::BufRead) -> Result<SessionHeader> {
+    let header_line = read_capped_utf8_line(reader)?
         .filter(|line| !line.trim().is_empty())
         .ok_or_else(|| Error::session("Empty session file"))?;
     let header: SessionHeader = serde_json::from_str(&header_line)
@@ -1821,7 +1822,14 @@ fn open_jsonl_for_append(path: &Path) -> Result<(SessionHeader, Vec<attachments:
     header
         .validate()
         .map_err(|reason| Error::session(format!("Invalid session header: {reason}")))?;
-    let (header, _) = normalize_loaded_header(header);
+    Ok(normalize_loaded_header(header).0)
+}
+
+fn open_jsonl_for_append(
+    path: &Path,
+) -> Result<(SessionHeader, Vec<attachments::StoredEntry>, append::Source)> {
+    let mut reader = append::Source::open(path)?;
+    let header = read_append_header(&mut reader)?;
     let entries = read_jsonl_entries_for_v2(&mut reader, path).map_err(|error| {
         let invalid_source = matches!(&error, Error::Json(_) | Error::Session(_))
             || matches!(&error, Error::Io(io) if io.kind() == std::io::ErrorKind::InvalidData);
@@ -1834,7 +1842,67 @@ fn open_jsonl_for_append(path: &Path) -> Result<(SessionHeader, Vec<attachments:
             error
         }
     })?;
-    Ok((header, entries))
+    Ok((header, entries, reader.into_inner()))
+}
+
+/// Only extend a proof if reading the encoded suffix back gives exactly
+/// the native payload we'll retain. Deserializers may normalize metadata.
+fn encode_append(
+    encoder: &mut attachments::EntryEncoder<'_>,
+    rows: &[SessionEntry],
+    mut cacheable: bool,
+) -> Result<(Vec<u8>, bool)> {
+    let _serialize = PersistenceTimer::start("jsonl_append_serialize");
+    let mut bytes = Vec::new();
+    for row in rows {
+        let start = bytes.len();
+        serde_json::to_writer(&mut bytes, &encoder.encode(row)?)?;
+        if cacheable {
+            cacheable = append::inline(row)
+                && serde_json::from_slice::<SessionEntry>(&bytes[start..])
+                    .ok()
+                    .and_then(|decoded| attachments::native_entry_fingerprint(&decoded).ok())
+                    .is_some_and(|hash| {
+                        attachments::native_entry_fingerprint(row).ok() == Some(hash)
+                    });
+        }
+        bytes.push(b'\n');
+    }
+    Ok((bytes, cacheable))
+}
+
+fn publish_jsonl_append(
+    path: &Path,
+    sessions_root: &Path,
+    header: &SessionHeader,
+    bindings: &[SessionEntry],
+    stats: (u64, Option<String>),
+    encoder: &attachments::EntryEncoder<'_>,
+    bytes: &[u8],
+) -> Result<()> {
+    let generation = begin_session_index_namespace_change(sessions_root)?;
+    encoder.validate()?;
+    mark_v2_sidecar_dirty_before_jsonl_mutation(path)?;
+    let write = PersistenceTimer::start("jsonl_append_write");
+    let mut file = open_existing_session_file_for_append(path)?;
+    file.write_all(bytes)?;
+    drop(write);
+    persistence_test_failpoint("jsonl_append_after_write_before_sync", None)?;
+    SessionIndex::for_sessions_root(sessions_root).sync_and_index_jsonl(
+        path,
+        header,
+        bindings,
+        stats,
+        generation,
+        || {
+            let _sync = PersistenceTimer::start("jsonl_append_sync");
+            file.sync_all()?;
+            persistence_test_failpoint(
+                "jsonl_append_after_sync",
+                Some("append_sync_completed=true"),
+            )
+        },
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1852,7 +1920,7 @@ fn append_jsonl_entries_blocking(
     ensure_session_file_writable(path).map_err(|err| crate::Error::Io(Box::new(err)))?;
     let _lock = lock_session_persistence(path)?;
     let open = PersistenceTimer::start("jsonl_append_open_validate");
-    let (header, stored_entries) = open_jsonl_for_append(path)?;
+    let (header, stored_entries, source) = open_jsonl_for_append(path)?;
     if header.id != expected_session_id {
         return Err(Error::session(
             "persisted session header ID does not match the in-memory session ID",
@@ -1881,13 +1949,14 @@ fn append_jsonl_entries_blocking(
         .collect::<Vec<_>>();
 
     let mut attachments = attachments::EntryEncoder::new(path);
-    let serialize = PersistenceTimer::start("jsonl_append_serialize");
-    let mut serialized_entries = Vec::new();
-    for entry in &entries_appended {
-        serde_json::to_writer(&mut serialized_entries, &attachments.encode(entry)?)?;
-        serialized_entries.push(b'\n');
-    }
-    drop(serialize);
+    let (serialized_entries, cacheable) = encode_append(
+        &mut attachments,
+        &entries_appended,
+        header.version == Some(SESSION_VERSION)
+            && stored_entries
+                .iter()
+                .all(attachments::StoredEntry::is_inline),
+    )?;
 
     let rewrite_unterminated = !serialized_entries.is_empty() && !jsonl_ends_with_newline(path)?;
     let persisted_entries = if rewrite_unterminated {
@@ -1911,6 +1980,7 @@ fn append_jsonl_entries_blocking(
         )?;
         return Ok(JsonlAppendOutcome {
             header,
+            prefix: None,
             entries: entries
                 .into_iter()
                 .map(|entry| JsonlPersistedEntry::Hydrated(Box::new(entry)))
@@ -1955,28 +2025,14 @@ fn append_jsonl_entries_blocking(
                 None,
             );
         } else {
-            let generation = begin_session_index_namespace_change(sessions_root)?;
-            attachments.validate()?;
-            mark_v2_sidecar_dirty_before_jsonl_mutation(path)?;
-            let write = PersistenceTimer::start("jsonl_append_write");
-            let mut file = open_existing_session_file_for_append(path)?;
-            file.write_all(&serialized_entries)?;
-            drop(write);
-            persistence_test_failpoint("jsonl_append_after_write_before_sync", None)?;
-            SessionIndex::for_sessions_root(sessions_root).sync_and_index_jsonl(
+            publish_jsonl_append(
                 path,
+                sessions_root,
                 &header,
                 &binding_entries,
                 (message_count, session_name),
-                generation,
-                || {
-                    let _sync = PersistenceTimer::start("jsonl_append_sync");
-                    file.sync_all()?;
-                    persistence_test_failpoint(
-                        "jsonl_append_after_sync",
-                        Some("append_sync_completed=true"),
-                    )
-                },
+                &attachments,
+                &serialized_entries,
             )?;
         }
         entries
@@ -1984,6 +2040,11 @@ fn append_jsonl_entries_blocking(
 
     Ok(JsonlAppendOutcome {
         header,
+        prefix: if cacheable {
+            source.finish(persisted_entries.len(), &serialized_entries)
+        } else {
+            None
+        },
         entries: persisted_entries,
     })
 }
@@ -2193,7 +2254,7 @@ fn prepare_jsonl_full_rewrite(
             if !header_dirty {
                 header_to_write = disk_session.header;
             }
-            disk_session.entries
+            disk_session.entries.into_vec()
         } else {
             Vec::new()
         };
@@ -3105,7 +3166,7 @@ pub struct Session {
     /// Session header
     pub header: SessionHeader,
     /// Session entries (messages, changes, etc.)
-    pub entries: Vec<SessionEntry>,
+    pub entries: SessionEntries,
     /// Path to the session file (None for in-memory)
     pub path: Option<PathBuf>,
     /// RPC advertises the first-save destination before it exists. Keep this
@@ -3169,7 +3230,7 @@ impl Clone for Session {
     fn clone(&self) -> Self {
         Self {
             header: self.header.clone(),
-            entries: self.entries.clone(),
+            entries: self.entries.clone_for_session(),
             path: self.path.clone(),
             planned_path: self.planned_path.clone(),
             leaf_id: self.leaf_id.clone(),
@@ -4134,7 +4195,7 @@ impl Session {
     pub fn in_memory() -> Self {
         Self {
             header: SessionHeader::new(),
-            entries: Vec::new(),
+            entries: SessionEntries::default(),
             path: None,
             planned_path: None,
             leaf_id: None,
@@ -4178,7 +4239,7 @@ impl Session {
         let header = SessionHeader::new();
         Self {
             header,
-            entries: Vec::new(),
+            entries: SessionEntries::default(),
             path: None,
             planned_path: None,
             leaf_id: None,
@@ -4723,7 +4784,7 @@ impl Session {
             || !diagnostics.orphaned_parent_links.is_empty();
         let session = Self {
             header,
-            entries,
+            entries: entries.into(),
             path: None,
             planned_path: None,
             leaf_id: leaf_id.clone(),
@@ -4800,7 +4861,7 @@ impl Session {
 
         let session = Self {
             header,
-            entries,
+            entries: entries.into(),
             path: Some(path.to_path_buf()),
             planned_path: None,
             leaf_id: leaf_id.clone(),
@@ -5175,11 +5236,11 @@ impl Session {
 
         let persisted_entry_count = fully_hydrated.entries.len();
         let hydrated_leaf = fully_hydrated.leaf_id;
-        let mut merged_entries = fully_hydrated.entries;
+        let mut merged_entries = fully_hydrated.entries.into_vec();
         merged_entries.extend(pending_entries);
 
         let finalized = finalize_loaded_entries(&mut merged_entries);
-        self.entries = merged_entries;
+        self.entries = merged_entries.into();
         self.fold_cache = context_fold::ProjectionCache::default();
         self.leaf_id = if selected_root_before_rehydration {
             None
@@ -5401,34 +5462,8 @@ impl Session {
                     // === Incremental append path ===
                     let new_start = self.persisted_entry_count.load(Ordering::SeqCst);
                     if new_start < self.entries.len() {
-                        let new_entries = self.entries[new_start..].to_vec();
-                        let reusable_entries = jsonl_reusable_entries(&self.entries).await?;
-                        let expected_session_id = self.header.id.clone();
-
-                        let path_for_task = path_clone.clone();
-                        let sessions_root_for_task = sessions_root.clone();
-                        let saved = asupersync::runtime::spawn_blocking(move || {
-                            append_jsonl_entries_blocking(
-                                &path_for_task,
-                                &sessions_root_for_task,
-                                &expected_session_id,
-                                new_entries,
-                                &reusable_entries,
-                            )
-                        })
-                        .await?;
-                        let (saved_header, saved_entries) = saved.accept(&mut self.entries)?;
-
-                        // The accepted receipt represents the full authoritative
-                        // JSONL, even if this handle began as a partial V2 view.
-                        // Reset its hidden-message offset before rebuilding
-                        // caches over the now-complete entry set.
-                        if self.v2_partial_hydration {
-                            self.v2_partial_hydration = false;
-                            self.v2_resume_mode = Some(V2OpenMode::Full);
-                            self.v2_message_count_offset = 0;
-                        }
-                        self.accept_persisted_state(saved_header, saved_entries);
+                        self.append_jsonl(path_clone, sessions_root, new_start)
+                            .await?;
                         self.appends_since_checkpoint += 1;
                         self.v2_sidecar_stale = self.v2_sidecar_root.is_some();
                     }
@@ -5489,10 +5524,58 @@ impl Session {
         Ok(())
     }
 
+    async fn append_jsonl(
+        &mut self,
+        path: PathBuf,
+        sessions_root: PathBuf,
+        start: usize,
+    ) -> Result<()> {
+        if !self.v2_partial_hydration
+            && let Some(candidate) = self.entries.candidate(start)
+        {
+            let id = self.header.id.clone();
+            let target = path.clone();
+            let root = sessions_root.clone();
+            // Preserve the pre-writer cancellation point even without hashing.
+            asupersync::runtime::yield_now().await;
+            let saved = asupersync::runtime::spawn_blocking(move || {
+                candidate.try_append(&target, &root, &id)
+            })
+            .await?;
+            if let Some((header, prefix)) = saved {
+                let entries = std::mem::take(&mut *self.entries);
+                self.accept_persisted_state(header, entries);
+                self.entries.attest(prefix);
+                return Ok(());
+            }
+        }
+
+        // A miss never wrote bytes. Reacquire the lock and reconcile the
+        // latest authoritative file, including concurrent or replayed rows.
+        let rows = self.entries[start..].to_vec();
+        let reusable = jsonl_reusable_entries(&self.entries).await?;
+        let id = self.header.id.clone();
+        let saved = asupersync::runtime::spawn_blocking(move || {
+            append_jsonl_entries_blocking(&path, &sessions_root, &id, rows, &reusable)
+        })
+        .await?;
+        let prefix = saved.prefix;
+        let (header, entries) = saved.accept(&mut self.entries)?;
+        // The receipt includes the entire JSONL even for a partial V2 view.
+        if self.v2_partial_hydration {
+            self.v2_partial_hydration = false;
+            self.v2_resume_mode = Some(V2OpenMode::Full);
+            self.v2_message_count_offset = 0;
+        }
+        self.accept_persisted_state(header, entries);
+        self.entries.attest(prefix);
+        Ok(())
+    }
+
     fn accept_persisted_state(&mut self, header: SessionHeader, entries: Vec<SessionEntry>) {
         let previous_leaf = self.leaf_id.clone();
         self.header = header;
-        self.entries = entries;
+        self.entries = entries.into();
         self.fold_cache = context_fold::ProjectionCache::default();
         let finalized = finalize_loaded_entries(&mut self.entries);
         self.entry_ids = finalized.entry_ids;
@@ -6043,7 +6126,13 @@ impl Session {
     /// Called after bulk mutations (save round-trip, ensure_entry_ids) where
     /// incremental maintenance is impractical.
     fn rebuild_all_caches(&mut self) {
-        let finalized = finalize_loaded_entries(&mut self.entries);
+        // A read-only rebuild must not invalidate an attested JSONL prefix.
+        // Only legacy rows without IDs need normalization through DerefMut.
+        let finalized = if self.entries.iter().all(|entry| entry.base_id().is_some()) {
+            finalize_normalized_loaded_entries(&self.entries)
+        } else {
+            finalize_loaded_entries(&mut self.entries)
+        };
         self.entry_ids = finalized.entry_ids;
         self.entry_index = finalized.entry_index;
         self.cached_message_count = finalized
@@ -6480,7 +6569,7 @@ impl Session {
     /// separate metadata entry. It never becomes the selected conversation
     /// leaf, and its parent cannot point into an omitted source branch.
     pub fn init_from_fork_plan(&mut self, plan: ForkPlan) {
-        self.entries = plan.entries;
+        self.entries = plan.entries.into();
         self.leaf_id = plan.leaf_id;
         self.header.cwd = plan.original_cwd;
         self.header.additional_roots = plan.additional_roots;
@@ -8488,8 +8577,7 @@ fn open_jsonl_blocking_with_entry_limit(
     // Keep attachment resolution pinned to the same source as the JSONL file,
     // including callers of this blocking entrypoint that pass a terminal link.
     let path = path_buf.as_path();
-    let file = open_existing_session_file_for_read(path)?;
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = append::Source::open(path)?;
 
     let Some(header_line) =
         read_capped_utf8_line(&mut reader).map_err(|e| crate::Error::Io(Box::new(e)))?
@@ -8612,6 +8700,10 @@ fn open_jsonl_blocking_with_entry_limit(
         }
     }
 
+    let cacheable = header.version == Some(SESSION_VERSION)
+        && entries
+            .iter()
+            .all(|row| row.base_id().is_some() && append::inline(row));
     // Normalize legacy IDs before validation, but do not construct last-wins
     // indexes or replay caches until the authoritative graph is known-safe.
     normalize_loaded_entry_ids(&mut entries);
@@ -8634,6 +8726,10 @@ fn open_jsonl_blocking_with_entry_limit(
     let source_integrity_failed =
         !diagnostics.skipped_entries.is_empty() || !diagnostics.orphaned_parent_links.is_empty();
 
+    let mut entries = SessionEntries::from(entries);
+    if cacheable && !source_integrity_failed {
+        entries.attest(reader.into_inner().finish(entry_count, &[]));
+    }
     let session = Session {
         header,
         entries,
@@ -10625,7 +10721,7 @@ mod tests {
             &path,
             temp_dir.path(),
             &updated_header,
-            seed.entries,
+            seed.entries.into_vec(),
             true,
         )
         .expect("persist newer same-session header");
@@ -17577,12 +17673,127 @@ mod tests {
         );
     }
 
+    fn verified_append_fixture(root: &Path) -> Result<(PathBuf, Session)> {
+        let path = root.join("verified.jsonl");
+        let mut session = Session::create();
+        session.path = Some(path.clone());
+        session.session_dir = Some(root.to_owned());
+        session.append_message(make_test_message("old-text"));
+        run_async(session.save())?;
+        let (mut loaded, _) = open_jsonl_blocking(&path)?;
+        loaded.session_dir = Some(root.to_owned());
+        Ok((path, loaded))
+    }
+
+    #[test]
+    fn verified_append_extends_only_intact_rows_and_recovers_mutated_memory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (path, mut session) = verified_append_fixture(dir.path())?;
+        session.append_message(make_test_message("first"));
+        session.append_message(make_test_message("second"));
+        session.ensure_entry_ids();
+        assert!(session.entries.candidate(1).is_some());
+        run_async(session.save())?;
+        session.append_message(make_test_message("third"));
+        assert!(session.entries.candidate(3).is_some());
+        let SessionEntry::Message(row) = &mut session.entries[0] else {
+            return Err(Error::session("expected message"));
+        };
+        row.message = make_test_message("new-text");
+        assert!(session.entries.candidate(3).is_none());
+        run_async(session.save())?;
+        let (disk, _) = open_jsonl_blocking(&path)?;
+        assert_eq!(disk.entries.len(), 4);
+        assert!(std::fs::read_to_string(&path)?.contains("old-text"));
+        assert_eq!(
+            serde_json::to_vec(&session.entries)?,
+            serde_json::to_vec(&disk.entries)?
+        );
+        session.append_message(make_test_message("fourth"));
+        assert!(session.entries.candidate(4).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn verified_append_detects_equal_length_disk_changes_and_corruption() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (path, mut session) = verified_append_fixture(dir.path())?;
+        session.append_message(make_test_message("pending"));
+        let original = std::fs::read_to_string(&path)?;
+        let changed = original.replace("old-text", "new-text");
+        assert_eq!(original.len(), changed.len());
+        assert_ne!(original, changed);
+        std::fs::write(&path, &changed)?;
+        run_async(session.save())?;
+        assert!(serde_json::to_string(&session.entries)?.contains("new-text"));
+        let saved = std::fs::read_to_string(&path)?;
+        assert!(saved.starts_with(&changed));
+        session.append_message(make_test_message("not written"));
+        assert!(session.entries.candidate(2).is_some());
+        let corrupt = saved.replace("new-text", "bad\"text");
+        assert_eq!(saved.len(), corrupt.len());
+        std::fs::write(&path, &corrupt)?;
+        let error = run_async(session.save()).expect_err("invalid JSONL must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("PI_SESSION_SOURCE_INTEGRITY_FAILED")
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, corrupt);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_append_reconciles_a_lost_receipt_without_duplicating_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (path, mut session) = verified_append_fixture(dir.path())?;
+        session.append_message(make_test_message("lost receipt"));
+        let pending = session.entries.candidate(1).expect("eligible prefix");
+        assert!(
+            pending
+                .try_append(&path, dir.path(), &session.header.id)?
+                .is_some()
+        );
+        let committed = std::fs::read(&path)?;
+        assert_eq!(session.persisted_entry_count.load(Ordering::SeqCst), 1);
+        run_async(session.save())?;
+        assert_eq!(std::fs::read(&path)?, committed);
+        assert_eq!(session.persisted_entry_count.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_append_reconciles_independent_writers_and_rejects_reused_ids() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (path, mut a) = verified_append_fixture(dir.path())?;
+        let (mut b, _) = open_jsonl_blocking(&path)?;
+        b.session_dir = Some(dir.path().to_owned());
+        a.append_message(make_test_message("a"));
+        b.append_message(make_test_message("b"));
+        run_async(a.save())?;
+        run_async(b.save())?;
+        assert_eq!(b.entries.len(), 3);
+        let before = std::fs::read(&path)?;
+        let mut duplicate = b.entries[0].clone();
+        duplicate.base_mut().parent_id = b.entries[2].base_id().cloned();
+        // Select the pending tip as append_message would. Leaving the old leaf
+        // selected forces a header rewrite instead of an incremental append.
+        b.leaf_id = duplicate.base_id().cloned();
+        b.entries.push(duplicate);
+        assert!(b.entries.candidate(3).is_none());
+        let error = run_async(b.save()).expect_err("same ID with a different parent");
+        assert!(error.to_string().contains("conflicting"), "{error}");
+        assert_eq!(std::fs::read(&path)?, before);
+        Ok(())
+    }
+
     #[test]
     fn append_receipt_keeps_only_an_exact_identity_in_place() {
         let mut session = Session::create();
         session.append_message(make_test_message("first"));
         session.append_message(make_test_message("second"));
         let receipt = |positions: &[usize]| JsonlAppendOutcome {
+            prefix: None,
             header: session.header.clone(),
             entries: positions
                 .iter()
@@ -18284,7 +18495,7 @@ mod tests {
         let mut session = Session::in_memory();
         session.append_message(make_test_message("parent"));
         session.append_message(make_test_message("child"));
-        let mut rows = session.entries;
+        let mut rows = session.entries.into_vec();
         let parent = rows[0].base_id().cloned();
         rows.reverse();
         let mut ordered = stable_parent_topological_order(rows)?;

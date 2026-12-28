@@ -1847,7 +1847,7 @@ fn to_messages_for_current_path_inserts_compaction_summary_before_kept_region() 
     );
 
     let mut session = Session::in_memory();
-    session.entries = vec![
+    *session.entries = vec![
         message_entry("u0", None, user_text("old")),
         message_entry("a0", Some("u0"), assistant_text("old", 0)),
         message_entry("u1", Some("a0"), user_text("keep")),
@@ -1882,7 +1882,7 @@ fn to_messages_for_current_path_with_missing_first_kept_entry_id_keeps_only_summ
     );
 
     let mut session = Session::in_memory();
-    session.entries = vec![
+    *session.entries = vec![
         message_entry("u0", None, user_text("old")),
         message_entry("a0", Some("u0"), assistant_text("old", 0)),
         compaction_entry("c1", Some("a0"), "SUM", "does-not-exist", 123, None, None),
@@ -1906,7 +1906,7 @@ fn compaction_pipeline_save_and_open_round_trip_rehydrates_compaction_context() 
     session.header.timestamp = TS.to_string();
     session.header.cwd = "/data/projects/pi_agent_rust".to_string();
 
-    session.entries = vec![
+    *session.entries = vec![
         message_entry("u0", None, user_text("old")),
         message_entry(
             "a0",
@@ -2134,7 +2134,7 @@ fn compaction_pipeline_second_pass_seeds_previous_details_and_updates_summary() 
     session.header.id = "sess-bd-p2l-2".to_string();
     session.header.timestamp = TS.to_string();
     session.header.cwd = "/data/projects/pi_agent_rust".to_string();
-    session.entries = entries2;
+    *session.entries = entries2;
 
     let details2 = pi::compaction::compaction_details_to_value(&result2.details).expect("details2");
     session.entries.push(compaction_entry(

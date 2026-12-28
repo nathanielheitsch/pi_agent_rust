@@ -1940,3 +1940,102 @@ the edit, identity, prefix, parent, exit and index checks from bd-4uxk6.
 Private archive: `~/orca/archives/pi_agent_rust/scale-tools-iKYujTql/`
 (`replay.py`, `measured/`, `series.log`; rerun from the checkout with
 `WIDE=1 python3 -IB ~/orca/archives/pi_agent_rust/scale-tools-iKYujTql/replay.py NEW_OUTPUT_NAME`).
+
+## Saved RPC: verified JSONL appends — bd-0ogcc
+
+**At 20,000 extra messages the resumed turn reached idle in 387 ms instead
+of 730 ms.** This is a paired offline comparison, not a comparison against
+the previous section's 437 ms. The identical control executable ran slower
+in this series. No model inference, tool execution during the resumed turn,
+or automatic compaction is included.
+
+### What the writer checks
+
+A clean v3 JSONL load hashes the bytes being parsed, including the header and
+line endings. A subsequent linear message append checks the exact byte count
+and SHA-256 of the current file **under the existing persistence lock**.
+Size alone cannot authorize an append. A match lets the writer skip decoding
+and fingerprinting historical messages. New IDs must be unique and fresh,
+and the new parent chain must start at the old tip. An encoded suffix must
+round-trip to the same native payload before the proof can be extended.
+
+The proof belongs to the rows, not a path or an allocation. The public Rust
+field `Session.entries` is now `SessionEntries`, which serializes as the same
+array. Use `rows.into()` to assign a vector and `entries.into_vec()` to
+consume it. Mutable vector access invalidates the proof. Appending a message
+preserves the prefix; the suffix is checked separately. No file format change.
+
+A miss writes nothing before full reconciliation, including retry after a lost
+receipt, equal-length edits and other writers. Partial views, unterminated
+files, attachment-bearing histories and folds cannot use this shortcut.
+Both paths share generation, sidecar invalidation, write, sync and indexing.
+The optimization does **not** make saves constant-time: reading existing
+bytes, checking IDs and rebuilding session caches still scale with history.
+
+### Paired results
+
+Medians of six untraced single-writer runs per arm. Times in ms; RSS in MiB.
+First text and idle start at the resumed prompt, after history verification.
+All 24 message-scaling pairs and all six 1 MiB pairs reached idle sooner.
+The short control was essentially unchanged.
+
+| Added history | First text, old → new | Idle, old → new | CPU through idle, old → new | Peak RSS, old → new |
+| --- | ---: | ---: | ---: | ---: |
+| None | 24.6 → 24.6 | 39.2 → 39.3 | 66.2 → 64.1 | 57.5 → 57.3 |
+| 2,000 messages | 74.0 → 56.2 | 111.1 → 75.3 | 169.6 → 134.2 | 66.3 → 66.9 |
+| 5,000 messages | 145.9 → 103.3 | 214.9 → 129.2 | 313.2 → 231.0 | 90.4 → 89.2 |
+| 10,000 messages | 267.2 → 180.4 | 387.0 → 215.6 | 569.2 → 398.8 | 124.9 → 122.0 |
+| 20,000 messages | 504.4 → 331.6 | 729.9 → 387.1 | 1058.1 → 714.4 | 208.0 → 189.1 |
+| 6 KiB tool results | 27.4 → 26.4 | 43.0 → 41.0 | 68.5 → 66.8 | 57.7 → 57.6 |
+| 256 KiB tool results | 34.6 → 31.3 | 53.1 → 46.6 | 79.4 → 73.5 | 60.5 → 60.2 |
+| 1 MiB tool results | 57.3 → 48.6 | 83.9 → 65.3 | 112.9 → 94.6 | 65.0 → 65.1 |
+
+There is an up-front cost. At 20,000 messages launch-to-ready rose from
+116.1 to 120.9 ms and launch-to-history from 316.3 to 318.9 ms. Ready
+was slower in all six pairs at each of 5,000, 10,000 and 20,000 messages.
+
+Three separately traced pairs per case, summed across both saves before
+taking medians. Save spans are manual flush plus turn artifacts. They include
+work outside the writer; validation and fingerprinting are not additive to
+that total. All 24 traced controls fingerprinted the whole history twice;
+no traced candidate did. At 20,000 messages the combined generation, sync
+and commit spans remained 29.4 ms in both arms.
+
+| Added history | Open/validate, old → new | History fingerprints, old → new | Save spans, old → new |
+| --- | ---: | ---: | ---: |
+| 2,000 messages | 15.80 → 1.06 | 9.74 → 0 | 72.8 → 37.1 |
+| 5,000 messages | 38.29 → 2.44 | 23.81 → 0 | 133.9 → 46.0 |
+| 10,000 messages | 75.59 → 4.68 | 47.52 → 0 | 229.3 → 59.9 |
+| 20,000 messages | 149.46 → 9.07 | 95.06 → 0 | 424.7 → 83.4 |
+| 1 MiB tool results | 3.00 → 1.60 | 8.60 → 0 | 54.3 → 34.8 |
+
+### Remaining work
+
+In 15 additional candidate runs, the loopback handler recorded when it
+received request headers, before reading or validating the body. Prompt
+to headers **minus the manual flush span** took 7.3 ms with no extra rows,
+34.8 ms at 2,000, 142.8 ms at 10,000 and 275.3 ms at 20,000 (three-run
+medians). The 1 MiB tool case took 27.5 ms despite a similar request size
+(1.08 MB vs 1.37 MB at 20,000). At 20,000 the replay server separately
+spent 7.0 ms reading/decoding and 3.4 ms checking/sending. Client RSS was
+already 186.2 MiB at headers against 187.7 MiB peak.
+
+The pre-header interval includes history projection, request creation,
+transport and scheduling, **not just serialization**. Profile the owned
+context copy in `Agent::stream_assistant_attempt` and the Chat provider's
+intermediate JSON value before deciding which allocations to remove.
+Separately, 41.3 ms of the two save spans at 20,000 remained outside the
+blocking writers. Cache rebuilds are a candidate, not an attributed cost.
+
+### Evidence
+
+Same seeded workload and checks as bd-1rc7h, shuffled cases and alternating
+arm order, 144 distinct measured sessions. Optimized macOS binaries
+`d10016d6…` and `d2a91e63…`; the latter includes the session changes on
+`4da85e44c`. The first draft failed its performance check: an unnecessarily
+mutable ID rebuild dropped the proof. Those runs are excluded. Private archive:
+`~/orca/archives/pi_agent_rust/incremental-QLdJowtK/` (`validated/`,
+`results/all.json`, `repeat.log`, `boundary/`, `boundary.log`). From the checkout
+run `python3 -IB "$archive/pairs.py" validated NEW_PAIR_DIR` and
+`python3 -IB "$archive/boundaries.py" NEW_BOUNDARY_DIR` with that directory
+as `archive` and fresh output names.

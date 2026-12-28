@@ -83,7 +83,7 @@ fn migrate_jsonl_to_sqlite_round_trip_smoke() {
         SessionStoreKind::Sqlite,
     );
     sqlite.header = loaded.header.clone();
-    sqlite.entries = loaded.entries.clone();
+    *sqlite.entries = loaded.entries.clone();
     sqlite._test_set_leaf_id(loaded.leaf_id().map(String::from));
 
     run_async(async { sqlite.save().await }).expect("save sqlite");
