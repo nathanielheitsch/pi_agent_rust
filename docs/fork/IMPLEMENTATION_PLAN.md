@@ -8,9 +8,58 @@
 > The port-all-15 material below is historical reconnaissance, not a work order.
 > Every completion claim requires its named source and evidence; a build is not a speedup.
 
-## Current checkpoint and next steps — 2026-12-23
+## Performance maintenance and future priorities
 
-The [latest preview](README.md#current-development-checkpoint--2026-12-23)
+**Decision: end the Pi-Bolt optimization push.** Keep the benchmarks for
+regression checks. The next work is repository cleanup and rebranding, not
+another round of profiling. Inventory removal candidates and check their
+consumers before proposing deletions. Preserve the benchmarks, their fixtures
+and the evidence needed to reproduce them.
+
+### Why stop here?
+
+In the [offline daily replay](long-session-performance.md#saved-workflow-refresh--bd-dc2o0),
+Rust reached an editable prompt in 59 ms versus 295 ms for TypeScript Pi
+1.8.0 and used 41 versus 147 MiB at idle. Rust still took longer to signal
+idle over direct RPC. That acknowledgment is distinct from a visible reply.
+
+The [resumed-turn measurements](long-session-performance.md#resumed-rpc-history-checks-and-request-preparation--bd-i0156)
+showed 49 ms to idle with 2,000 extra messages. The 20,000-message case
+used a simulated two-million-token window to avoid compaction. Treat it as
+a stress test, not a typical conversation. Neither replay measures live
+model latency.
+
+### When to revisit performance
+
+| Deferred work | Evidence that would justify another look |
+| --- | --- |
+| RPC history retrieval (`bd-ch0cj`) | A client frequently fetches full histories and users wait for them. Separate Rust work from transport and client decoding before changing code. |
+| Session opening | Resuming a representative saved session noticeably delays the first usable prompt or visible history. |
+| Memory use | Normal concurrent workloads cause sustained memory pressure. Measure the combined physical footprint, not just one process's peak RSS. |
+| Persistence and serialization | A repeatable slowdown in ordinary edits or saves is traced to this code. Preserve durability, conflict detection, recovery and request contents. |
+
+After changes likely to affect these paths, repeat the same read, two edits,
+restart and resume workflow on matched optimized builds. Verify identical
+outcomes, then compare visible waits, CPU and memory. Periodically refresh
+the comparison with the owner's TypeScript setup. Stop if the gain appears
+only in a microbenchmark or does not justify extra caches or state tracking.
+
+### Product work to consider after cleanup
+
+Choose one recurring problem from daily use. Compare equivalent completed
+tasks, not just individual operations. These are candidates, not commitments.
+
+| Area | What would count as a useful improvement? |
+| --- | --- |
+| Context efficiency | Send fewer input tokens per successful task without losing access to relevant evidence. |
+| Agent effectiveness | Reach a correct, tested edit with fewer redundant reads, searches and tool calls. |
+| Concurrent agents | Finish the same parallel workload with less contention and fewer stalled sessions, keeping orchestration outside the CLI. |
+| Interactive experience | Make typing, scrolling, navigation and cancellation responsive while output streams. |
+| Reliability | Recover from interruptions and provider failures without lost work, duplicate actions or manual session repair. |
+
+## Historical checkpoint — 2026-12-23
+
+The [December 23 preview](README.md#previous-development-checkpoint--2026-12-23)
 passed the full gate. The FTUI picker honors `--session-dir` and otherwise
 follows the index root inferred by the active session. In five local traces,
 commit was the largest part of a repeat index update (5.40 ms of 12.71 ms);

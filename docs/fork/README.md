@@ -18,6 +18,10 @@
 >    tests together - never to weaken a safety mechanism or add shipped machinery to keep
 >    an inherited design alive.
 
+**Current focus: repository cleanup and rebranding.** The Pi-Bolt performance
+push is complete. See [performance maintenance and future priorities](IMPLEMENTATION_PLAN.md#performance-maintenance-and-future-priorities)
+for when to revisit optimization and what to consider after cleanup.
+
 ## Saved workflow checkpoint — 2026-12-27
 
 [Try the preview](#try-the-development-binary-without-changing-your-usual-pi).
