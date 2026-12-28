@@ -1,8 +1,9 @@
 # Extension Corpus Refresh Checklist
 
-Step-by-step procedure for refreshing the extension corpus: discovering new
-extensions, validating them, running conformance + perf, and updating all
-downstream artifacts. Executable by any engineer without extra context.
+> **Historical procedure.** This fork does not refresh the third-party plugin
+> collection. Preserve the fixtures needed by maintained tests and use the
+> [latest external Pi release](fork/headless-rpc-benchmark.md#select-the-external-pi-release)
+> for workflow comparisons.
 
 ---
 
@@ -62,16 +63,14 @@ Remove duplicates. Add genuinely new candidates to the candidate pool.
 
 ## Phase 2: Acquisition (download + organize)
 
-### 2.1 Download new extensions
+### 2.1 Existing fixture layout
 
-Place sources under the appropriate corpus directory:
-
-| Source tier | Directory |
-|---|---|
-| `official-pi-mono` | `tests/ext_conformance/artifacts/plugins-official/` |
-| `community` | `tests/ext_conformance/artifacts/community/` |
-| `npm-registry` | `tests/ext_conformance/artifacts/npm/` |
-| `third-party-github` | `tests/ext_conformance/artifacts/plugins-community/` |
+The conformance manifest uses top-level extension directories and the
+`community/`, `npm/`, `third-party/` and `agents-mikeastock/` tiers.
+Do not repopulate the excluded plugin, template or agent collections.
+The entry scan covers all tracked TypeScript fixtures, including files
+outside the manifest. After an approved removal, check tree completeness
+and regenerate that scan from the retained files before running the gate.
 
 ### 2.2 Record provenance
 

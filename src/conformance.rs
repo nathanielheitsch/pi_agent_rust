@@ -3754,26 +3754,40 @@ mod tests {
     }
 
     #[test]
-    fn completeness_all_six_env_fixtures_are_tracked_and_present() {
-        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let env_fixtures = [
-            "tests/ext_conformance/artifacts/npm/pi-super-curl/example.pi-super-curl/.env.example",
-            "tests/ext_conformance/artifacts/plugins-community/plugins/ai-ml/jeremy-adk-orchestrator/agent/.env.example",
-            "tests/ext_conformance/artifacts/plugins-community/plugins/packages/fullstack-starter-pack/skills/skill-adapter/assets/example_env_config.env",
-            "tests/ext_conformance/artifacts/templates-davila7/cli-tool/components/sandbox/e2b/.env.example",
-            "tests/ext_conformance/artifacts/templates-davila7/cli-tool/components/skills/analytics/google-analytics/.env.example",
-            "tests/ext_conformance/artifacts/templates-davila7/cli-tool/components/skills/scientific/perplexity-search/assets/.env.example",
-            "tests/ext_conformance/artifacts/templates-davila7/cloudflare-workers/docs-monitor/.env.example",
-        ];
+    fn completeness_keeps_real_env_control() -> Result<(), snapshot::CompletenessError> {
+        // The E2E script omits exactly this file from its truncated copy.
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let fixture =
+            "tests/ext_conformance/artifacts/npm/pi-super-curl/example.pi-super-curl/.env.example";
+        let report = snapshot::verify_tree_completeness(repo, fixture)?;
+        assert_eq!(
+            report.tracked_files_count, 1,
+            "untracked control: {fixture}"
+        );
+        Ok(())
+    }
 
-        for fixture in env_fixtures {
-            let path = repo_root.join(fixture);
-            assert!(
-                path.is_file(),
-                "tracked env fixture must exist on disk: {}",
-                path.display()
-            );
+    #[test]
+    fn completeness_requires_exact_nested_env_paths() -> std::io::Result<()> {
+        // Exercise both filename patterns without relying on third-party plugin trees.
+        let tmp = tempfile::tempdir()?;
+        let tracked = ["example/.env.example", "skills/assets/example_config.env"];
+        std::fs::create_dir_all(tmp.path().join("example"))?;
+        std::fs::create_dir_all(tmp.path().join("skills/assets"))?;
+        std::fs::write(tmp.path().join(".env.example"), b"UNTRACKED=1")?;
+
+        for (index, fixture) in tracked.iter().enumerate() {
+            let report = snapshot::compare_tracked_vs_present(tmp.path(), "fixtures", &tracked)?;
+            assert_eq!(report.missing_files, tracked[index..]);
+            assert!(!report.is_complete());
+            std::fs::write(tmp.path().join(fixture), b"TEST=1")?;
         }
+
+        let report = snapshot::compare_tracked_vs_present(tmp.path(), "fixtures", &tracked)?;
+        assert!(report.is_complete());
+        assert_eq!(report.tracked_files_count, 2);
+        assert_eq!(report.present_files_count, 3);
+        Ok(())
     }
 
     // ════════════════════════════════════════════════════════════════════

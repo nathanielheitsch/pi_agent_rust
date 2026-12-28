@@ -47,6 +47,11 @@ ROOT_WALKED="tests/ext_conformance/artifacts"
 OMITTED_REL="npm/pi-super-curl/example.pi-super-curl/.env.example"
 OMITTED_TRACKED="$ROOT_WALKED/$OMITTED_REL"
 
+if ! git ls-files --error-unmatch -- "$OMITTED_TRACKED" >/dev/null || [ ! -f "$OMITTED_TRACKED" ]; then
+    echo "ERROR: negative control requires tracked fixture $OMITTED_TRACKED on disk" >&2
+    exit 1
+fi
+
 TOTAL_TRACKED=$(git ls-files -- "$ROOT_WALKED" | wc -l)
 TOTAL_PRESENT=$(find "$PROJECT_ROOT/$ROOT_WALKED" -type f | wc -l)
 
@@ -269,24 +274,18 @@ for ext_id in sorted(master_checksums.keys()):
         "match": (m_sha == p_sha),
     })
 
-six_affected_fixtures = [
-    "tests/ext_conformance/artifacts/npm/pi-super-curl/example.pi-super-curl/.env.example",
-    "tests/ext_conformance/artifacts/plugins-community/plugins/ai-ml/jeremy-adk-orchestrator/agent/.env.example",
-    "tests/ext_conformance/artifacts/plugins-community/plugins/packages/fullstack-starter-pack/skills/skill-adapter/assets/example_env_config.env",
-    "tests/ext_conformance/artifacts/templates-davila7/cli-tool/components/sandbox/e2b/.env.example",
-    "tests/ext_conformance/artifacts/templates-davila7/cli-tool/components/skills/analytics/google-analytics/.env.example",
-    "tests/ext_conformance/artifacts/templates-davila7/cli-tool/components/skills/scientific/perplexity-search/assets/.env.example",
-    "tests/ext_conformance/artifacts/templates-davila7/cloudflare-workers/docs-monitor/.env.example",
-]
-
 import subprocess
 
-tracked_output = subprocess.check_output(["git", "ls-files", "--", root_walked], text=True)
-tracked_lines = [line.strip() for line in tracked_output.splitlines() if line.strip()]
+tracked_output = subprocess.check_output(["git", "ls-files", "-z", "--", root_walked], text=True)
+tracked_lines = [path for path in tracked_output.split("\0") if path]
 missing_in_repo = [rel for rel in tracked_lines if not (project_root / rel).is_file()]
+if missing_in_repo or omitted_file not in tracked_lines:
+    raise SystemExit(f"Corpus changed or incomplete: check {omitted_file} and {missing_in_repo}")
 
 fixture_checks = []
-for fix in six_affected_fixtures:
+for fix in tracked_lines:
+    if not fix.endswith(("/.env.example", ".env")):
+        continue
     p = project_root / fix
     fixture_checks.append({
         "path": fix,
@@ -295,7 +294,7 @@ for fix in six_affected_fixtures:
     })
 
 artifact = {
-    "$schema": "pi.provenance-completeness.v1",
+    "$schema": "pi.provenance-completeness.v2",
     "bead": "bd-s7hzz",
     "generated_at": stamp,
     "verdict": "PASS" if int(cases_failed) == 0 else "FAIL",
@@ -313,7 +312,7 @@ artifact = {
             "missing_tracked_files": missing_in_repo,
         }
     ],
-    "six_affected_env_fixtures": fixture_checks,
+    "tracked_env_fixtures": fixture_checks,
     "truncated_negative_control": {
         "deliberately_omitted_file": omitted_file,
         "refusal_behavior": "All generators hard-error and name the missing tracked file before writing",

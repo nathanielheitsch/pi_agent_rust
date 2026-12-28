@@ -57,12 +57,76 @@ The Rust build now reads only the licensed catalog in `vendor/pi-models/`
   byte for byte. Historical opt-in capture, slash differential and extension
   tests that expect the old checkout cannot run as-is. They are not sources
   for new performance comparisons.
-- **Review separately:** `tests/ext_conformance/artifacts/` has 18,294 tracked
-  files. The Rust scenario runner and evidence tests read this corpus. Identify
-  their required fixtures before trimming it; do not treat it as a cache.
+- **Pending approval (`bd-ermhq`):** the five excluded collections below
+  are not inputs to the validated manifest. They still affect the entry scan.
 - **Keep:** native regression tests, fuzz seeds, the catalog and license,
   and versioned benchmark fixtures and results. Verify the post-removal tree
   with `scripts/verify_local.sh` without a local TypeScript installation.
+
+### Extension fixture retirement plan (`bd-ermhq`)
+
+The executable does not host generic Pi plugins. Keep meaningful SDK and
+library tests without using third-party compatibility as a product goal.
+This audit at `83683f25a` measures the checkout, not binary size, Git history
+or runtime performance. No removal is authorized by this plan.
+
+**1. Prepare and verify.** Keep the missing-file regression for both nested
+`.env.example` and named `.env` files, plus the real tracked `npm/pi-super-curl`
+control. The maintenance report should enumerate tracked environment fixtures
+rather than require unrelated plugin trees. Use the same exclusion list in
+the manifest generator and the snapshot library. Preserve historical reports
+as dated observations, not proof for a new checkout.
+
+**2. Remove only after approval.** Recheck tracked, modified, ignored and
+untracked files in these directories under `tests/ext_conformance/artifacts/`:
+
+| Directory | Tracked files | TS/TSX in entry scan |
+| --- | ---: | ---: |
+| `plugins-community` | 9,531 | 64 |
+| `templates-davila7` | 5,352 | 33 |
+| `agents-wshobson` | 485 | 0 |
+| `plugins-official` | 189 | 0 |
+| `plugins-ariff` | 127 | 0 |
+
+Expected change: 15,684 of 18,294 files, about 128 MiB allocated locally
+(89 MiB of file contents). Stage the authorized removal **before** generating
+the scan: the completeness check compares disk with `git ls-files`, not HEAD.
+Use `PI_GENERATE_EXT_ENTRY_SCAN=1 cargo test --locked --test ext_entry_scan
+scan_extension_entry_points -- --exact` with the pinned toolchain and shared
+cache coordination. Review `docs/extension-entry-scan.json` and commit it
+**with** the removal. Expect 1,369 → 1,272 files, 392 → 382 entry points,
+794 submodules, 93 non-extensions and 3 unknowns. No threshold changes.
+
+**3. Validate the retained corpus.** Require an unchanged 227-entry validated
+manifest, 208-directory provenance catalog and embedded metadata. Verify
+the 430 entry/import files with `python3 scripts/vendor_ext_conformance_artifacts.py
+--verify` and run `scripts/verify_local.sh`. Investigate any mismatch; do not
+refresh unrelated digests to obtain a pass. Preserve `hello`, `pirate` and
+`diff` for lifecycle tests and `base_fixtures`, `negative-denied-caps` and
+`doom-overlay` for shape, policy and module-loading coverage.
+
+**4. Review the other 2,610 files separately.** These are not a cache.
+The default `tests/e2e_auto_repair.rs` iterates the manifest even without
+`ext-conformance`. Directory checksums cover non-code files too.
+
+- Of 31 npm PNG/GIF/MP4/SVG assets, 21 (30,368,567 bytes) fall under
+  directory digests and 10 (8,838,644 bytes) do not. Check package references
+  and historical sums before proposing any deletion. Some images are icons.
+  `npm/agentsbox/dist/pi.js` is a tested entry, not disposable build output.
+- Review the 27 files in `agents-mikeastock/{skills,tests}` independently
+  of its pinned `extensions/` subtree. Keep community and third-party trees
+  intact until each retained behavior has a replacement and its provenance
+  and licensing have been reviewed.
+
+**5. Replace by behavior, not by package.** For each remaining consumer, name
+the failure it detects, add a minimal local fixture and demonstrate the same
+positive and negative cases. Prioritize permission denial, module resolution,
+provider and tool registration, and failure recovery. Preserve SDK behavior,
+native skill loading and workflow benchmarks. Retire obsolete differential
+tests and reporting only after checking their callers; do not add a plugin
+host or fetch old Pi to make them pass. Review each batch independently,
+including any changes to manifest generation, checksums and embedded index
+data. Run the full local gate on each resulting tree.
 
 ### Product work to consider after cleanup
 

@@ -1497,14 +1497,6 @@ describe("test", () => { it("works", () => {}); });"#,
 // Validated extension manifest (bd-3ay7)
 // ---------------------------------------------------------------------------
 
-const EXCLUDED_DIRS: &[&str] = &[
-    "plugins-official",
-    "plugins-community",
-    "plugins-ariff",
-    "agents-wshobson",
-    "templates-davila7",
-];
-
 #[derive(Debug, Clone, Serialize)]
 struct ValidatedManifest {
     schema: &'static str,
@@ -1559,10 +1551,6 @@ fn determine_source_tier(rel_path: &str) -> &'static str {
     } else {
         "official-pi-mono"
     }
-}
-
-fn is_excluded_dir(name: &str) -> bool {
-    EXCLUDED_DIRS.contains(&name)
 }
 
 /// Return a substring window starting at `start` with up to `max_len` bytes,
@@ -1794,7 +1782,7 @@ fn discover_extension_dirs(artifacts_dir: &Path) -> Vec<(String, PathBuf)> {
         if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
-        if is_excluded_dir(&name) {
+        if pi::conformance::snapshot::EXCLUDED_DIRS.contains(&name.as_str()) {
             continue;
         }
 
