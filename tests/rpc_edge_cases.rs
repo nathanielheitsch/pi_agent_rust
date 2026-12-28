@@ -495,8 +495,10 @@ fn rpc_export_html_with_messages() {
             handle.spawn(async move { Box::pin(run(agent_session, options, in_rx, out_tx)).await });
         let cx = asupersync::Cx::for_testing();
 
+        let output = harness.temp_path("session.html");
+        let command = serde_json::json!({"id": "1", "type": "export_html", "outputPath": output});
         in_tx
-            .send(&cx, r#"{"id":"1","type":"export_html"}"#.to_string())
+            .send(&cx, command.to_string())
             .await
             .expect("send export_html");
         let line = recv_line(&out_rx, "export_html response")
@@ -508,7 +510,9 @@ fn rpc_export_html_with_messages() {
 
         let resp = assert_rpc_success(&line, "export_html");
         let path = resp["data"]["path"].as_str().expect("path field");
-        assert!(!path.is_empty(), "Expected non-empty path");
+        assert_eq!(Path::new(path), output);
+        let html = std::fs::read_to_string(output).expect("read exported session");
+        assert!(html.contains("test message"));
     });
 }
 

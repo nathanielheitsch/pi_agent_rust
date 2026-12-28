@@ -195,9 +195,14 @@ fn old_handoff_path_remains_provider_free() {
     let (mut handle, provider) = fixture("Document the unfinished task", vec![]);
     let before = history(&handle);
     let (sender, receiver) = std::sync::mpsc::channel();
+    // The local command splits arguments on whitespace. Use a relative output
+    // path so spaces in the checkout or system temp directory are harmless.
+    let directory = tempfile::tempdir_in(".").unwrap();
+    let relative = directory.path().file_name().unwrap().to_str().unwrap();
+    let args = format!("human {relative}/brief.md");
     runtime().block_on(super::super::run(
         super::super::WorkspaceCommand::Handoff,
-        "",
+        &args,
         &mut handle,
         Path::new("."),
         None,
@@ -207,6 +212,8 @@ fn old_handoff_path_remains_provider_free() {
         receiver.try_recv().unwrap(),
         crate::interactive::PiMsg::System(_)
     ));
+    assert!(directory.path().join("brief.md").is_file());
+    assert!(directory.path().join("brief.json").is_file());
     assert!(provider.calls.lock().unwrap().is_empty());
     assert_eq!(history(&handle), before);
 }
