@@ -2404,7 +2404,7 @@ struct OverflowRecoveryProvider {
     summaries: AtomicUsize,
     large_read: std::sync::atomic::AtomicBool,
     observed: Mutex<Vec<Vec<Message>>>,
-    trace: crate::compaction::shadow::replay::Trace,
+    trace: crate::compaction::replay::Trace,
     write_first: bool,
     repeat_overflow: bool,
     summary: String,
@@ -2523,7 +2523,7 @@ fn overflow_recovery_handle(
         summaries: AtomicUsize::new(0),
         large_read: std::sync::atomic::AtomicBool::new(false),
         observed: Mutex::new(Vec::new()),
-        trace: crate::compaction::shadow::replay::Trace::default(),
+        trace: crate::compaction::replay::Trace::default(),
         write_first,
         repeat_overflow,
         summary,
@@ -2782,7 +2782,7 @@ fn verify_overflow_replay(
     reopened: &Session,
     older_history: bool,
 ) -> anyhow::Result<()> {
-    use crate::compaction::shadow::replay::{verify, verify_summary};
+    use crate::compaction::replay::{verify, verify_summary};
     use anyhow::{Context as _, ensure};
 
     // One branch: raw rows preserve the pre-cut attempts; the active path
@@ -2793,9 +2793,15 @@ fn verify_overflow_replay(
     let raw = reopened.to_messages();
     let old = if older_history { 2 } else { 0 };
     let input = old + 1;
-    verify(initial, raw.get(..input).context("native input")?)?;
-    verify(after_write, raw.get(..input + 2).context("write pair")?)?;
-    verify(overflow, raw.get(..input + 4).context("read pair")?)?;
+    verify(&initial.messages, raw.get(..input).context("native input")?)?;
+    verify(
+        &after_write.messages,
+        raw.get(..input + 2).context("write pair")?,
+    )?;
+    verify(
+        &overflow.messages,
+        raw.get(..input + 4).context("read pair")?,
+    )?;
     if !older_history {
         ensure!(recovery.is_empty(), "no older prefix to compact");
         return Ok(());
@@ -2817,7 +2823,7 @@ fn verify_overflow_replay(
     let Some((Message::Assistant(_), retry)) = projected.split_last() else {
         anyhow::bail!("missing saved continuation");
     };
-    verify(resumed, retry)
+    verify(&resumed.messages, retry)
 }
 
 #[test]

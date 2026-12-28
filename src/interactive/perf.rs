@@ -2099,13 +2099,13 @@ mod tests {
     /// fold/unfold in the classic stack is observed at the provider boundary.
     struct FoldReplayProvider {
         requests: std::sync::Mutex<Vec<String>>,
-        trace: crate::compaction::shadow::replay::Trace,
+        trace: crate::compaction::replay::Trace,
     }
     impl FoldReplayProvider {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 requests: std::sync::Mutex::new(Vec::new()),
-                trace: crate::compaction::shadow::replay::Trace::default(),
+                trace: crate::compaction::replay::Trace::default(),
             })
         }
         fn last_capture(&self) -> Vec<serde_json::Value> {
@@ -2928,7 +2928,7 @@ mod tests {
     }
     #[test]
     fn classic_manual_reductions_replay_saved_provider_attempts() -> anyhow::Result<()> {
-        use crate::compaction::shadow::replay::manual_prompt;
+        use crate::compaction::replay::manual_prompt;
         use anyhow::{Context as _, ensure};
 
         let (_dir, provider, mut app, mut events) = folded_authority_app();

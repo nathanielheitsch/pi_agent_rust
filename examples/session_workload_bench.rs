@@ -488,8 +488,7 @@ fn fleet_corpus() -> String {
     corpus
 }
 
-// Fixed message boundaries shared by the real local planner, pressure shadow
-// and the IPC replay. Only synthetic text can reach the experiment.
+// Fixed synthetic message boundaries shared by the local planner and IPC replay.
 fn fleet_turn(corpus: &str, turn: usize) -> [String; 2] {
     let question = token_payload(&format!("question {turn}"), 0, 10);
     let reply = match turn % 32 {
@@ -517,27 +516,9 @@ fn fleet_history(corpus: &str, measured: bool) -> Session {
     session
 }
 
-fn fleet_plan(history: &Session, shadow: bool) -> Result<serde_json::Value> {
-    use pi::compaction::shadow::{Evidence, Shadow};
+fn fleet_plan(history: &Session) -> Result<serde_json::Value> {
     use pi::compaction::{ResolvedCompactionSettings, prepare_compaction};
 
-    if shadow {
-        let mut pressure = Shadow::new(
-            &pi::provider::Context::default(),
-            "openai",
-            32_000,
-            4096,
-            2048,
-            false,
-        )
-        .ok_or_else(|| pi::Error::session("invalid pressure settings"))?;
-        let messages = history.to_messages();
-        for group in messages.chunks(2) {
-            pressure.append(group, Evidence::Protected);
-        }
-        let record = pressure.evaluate();
-        return Ok(json!({"tokens": record.projected_tokens, "messages": messages.len()}));
-    }
     let settings = ResolvedCompactionSettings {
         context_window_tokens: 32_000,
         reserve_tokens: 4096,
@@ -639,14 +620,8 @@ fn run_fleet(root: &Path) -> Result<()> {
                 }
                 json!({"rows": rows})
             }
-            "compact" | "shadow" => fleet_plan(
-                history.get_or_insert_with(|| fleet_history(&corpus, false)),
-                command == "shadow",
-            )?,
-            "measured" => fleet_plan(
-                measured.get_or_insert_with(|| fleet_history(&corpus, true)),
-                false,
-            )?,
+            "compact" => fleet_plan(history.get_or_insert_with(|| fleet_history(&corpus, false)))?,
+            "measured" => fleet_plan(measured.get_or_insert_with(|| fleet_history(&corpus, true)))?,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             "batch" | "scalar" => {
                 let width = if command == "batch" { 32 } else { 1 };

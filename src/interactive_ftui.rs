@@ -19121,7 +19121,7 @@ mod tests {
     #[derive(Default)]
     struct NativePromptProbe {
         calls: Mutex<Vec<NativePromptCall>>,
-        trace: crate::compaction::shadow::replay::Trace,
+        trace: crate::compaction::replay::Trace,
     }
 
     #[async_trait::async_trait]
@@ -19209,7 +19209,7 @@ mod tests {
 
     #[test]
     fn ftui_manual_reductions_replay_saved_provider_attempts() -> anyhow::Result<()> {
-        use crate::compaction::shadow::replay::manual_prompt;
+        use crate::compaction::replay::manual_prompt;
         use crate::compaction::{ReductionPolicy, ResolvedCompactionSettings};
         use crate::session::{Session, SessionMessage};
         use anyhow::ensure;

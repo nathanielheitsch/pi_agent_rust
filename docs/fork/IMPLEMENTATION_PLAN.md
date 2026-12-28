@@ -57,6 +57,11 @@ tasks, not just individual operations. These are candidates, not commitments.
 | Interactive experience | Make typing, scrolling, navigation and cancellation responsive while output streams. |
 | Reliability | Recover from interruptions and provider failures without lost work, duplicate actions or manual session repair. |
 
+**Long conversations:** [adaptive paging was retired](adaptive-context-benchmark.md)
+(`bd-jtpnj`). Keep native lossless folding. Measure whether an agent still
+follows corrections, avoids rejected approaches and verifies the right patch
+after a fold and restart before adding fold briefs, task state or inspection.
+
 ## Historical checkpoint — 2026-12-23
 
 The [December 23 preview](README.md#previous-development-checkpoint--2026-12-23)

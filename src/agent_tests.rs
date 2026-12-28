@@ -974,7 +974,6 @@ mod tests {
         scripts: Vec<Vec<StreamEvent>>,
         calls: std::sync::atomic::AtomicUsize,
         requests: StdMutex<Vec<Vec<Message>>>,
-        trace: crate::compaction::shadow::replay::Trace,
         active_streams: Arc<std::sync::atomic::AtomicUsize>,
         polls: Vec<Arc<std::sync::atomic::AtomicUsize>>,
     }
@@ -989,10 +988,15 @@ mod tests {
                 scripts,
                 calls: std::sync::atomic::AtomicUsize::new(0),
                 requests: StdMutex::new(Vec::new()),
-                trace: crate::compaction::shadow::replay::Trace::default(),
                 active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 polls,
             }
+        }
+
+        fn take_requests(&self) -> anyhow::Result<Vec<Vec<Message>>> {
+            let mut requests = self.requests.lock()
+                .map_err(|_| anyhow::anyhow!("request capture poisoned"))?;
+            Ok(std::mem::take(&mut *requests))
         }
     }
 
@@ -1041,7 +1045,6 @@ mod tests {
             context: &Context<'_>,
             _: &StreamOptions,
         ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
-            self.trace.capture(context)?;
             self.requests
                 .lock()
                 .expect("request capture")
@@ -1081,264 +1084,11 @@ mod tests {
         }]
     }
 
-    // B-1: exercise the live Agent and real Session writers without installing a
-    // reader or changing turn persistence. Only this fixture knows that the
-    // direct, unmodified read covered the generated file. That knowledge is
-    // NOT recoverable from the tool name or absence of truncation metadata.
-    mod observation_binding {
+    mod native_read_persistence {
         use super::*;
-        use crate::compaction::shadow::Evidence;
-        use crate::session::{SessionEntry, SessionMessage, SessionStoreKind};
+        use crate::compaction::replay::verify;
+        use crate::session::SessionStoreKind;
         use anyhow::{Context as _, Result, bail, ensure};
-        use sha2::{Digest, Sha256};
-
-        // Independent of the ordinal-based Phase A audit: no history scan,
-        // body copy or provider token counting to derive this locator.
-        fn locator(session: &str, entry: &str, text: &str) -> String {
-            let mut hash = Sha256::new();
-            hash.update(b"pi.observation.v1\0");
-            for field in [session, entry, text] {
-                hash.update((field.len() as u64).to_be_bytes());
-                hash.update(field.as_bytes());
-            }
-            format!("obs_{}", crate::package_manager::hex_encode(&hash.finalize()))
-        }
-
-        fn text_of(content: &[ContentBlock]) -> Option<&str> {
-            let [ContentBlock::Text(text)] = content else { return None };
-            (!text.text.is_empty()
-                && text.text_signature.is_none()
-                && !text.text.contains("<pi-secret:")
-                && !crate::secrets::contains_secret(&text.text, &[]))
-                .then_some(text.text.as_str())
-        }
-
-        fn call_witness(message: &AssistantMessage) -> Option<[u8; 32]> {
-            Some(Sha256::digest(serde_json::to_vec(message).ok()?).into())
-        }
-
-        struct Reservation {
-            session: String,
-            entry: String,
-            stamp: String,
-            handle: String,
-            call: [u8; 32],
-            live: Weak<ToolResultMessage>,
-            prompt: String,
-            ordered_parent: OnceLock<String>,
-        }
-
-        impl Reservation {
-            fn reserve(
-                session: &Session,
-                pair: &[Message],
-                screened: &[Message],
-                origin: Evidence,
-            ) -> Option<Self> {
-                let [Message::Assistant(request), Message::ToolResult(result)] = pair else {
-                    return None;
-                };
-                let [ContentBlock::ToolCall(call)] = request.content.as_slice() else {
-                    return None;
-                };
-                if !session.fold_capability() || session.header.id.is_empty()
-                    || !matches!(origin, Evidence::FullRead(_))
-                    || request.stop_reason != StopReason::ToolUse
-                    || call.thought_signature.is_some() || call.id.is_empty()
-                    || call.name != "read" || call.id != result.tool_call_id
-                    || call.name != result.tool_name || result.is_error || result.details.is_some()
-                    || serde_json::to_vec(pair).ok()? != serde_json::to_vec(screened).ok()?
-                {
-                    return None;
-                }
-                let body = text_of(&result.content)?;
-                let entry = uuid::Uuid::new_v4().to_string();
-                if session.get_entry(&entry).is_some() { return None; }
-                Some(Self {
-                    session: session.header.id.clone(),
-                    handle: locator(&session.header.id, &entry, body),
-                    entry,
-                    stamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    call: call_witness(request)?,
-                    live: Arc::downgrade(result),
-                    prompt: session.leaf_id()?.to_owned(),
-                    ordered_parent: OnceLock::new(),
-                })
-            }
-
-            // Bind the parent only when the assistant has actually been appended.
-            // A truncated live tail cannot be rescued by another Arc with the same bytes.
-            fn order(&self, session: &Session, pair: &[Message]) -> Option<Binding> {
-                let [Message::Assistant(request), Message::ToolResult(result)] = pair else {
-                    return None;
-                };
-                if session.header.id != self.session || !session.fold_capability()
-                    || !self.live.ptr_eq(&Arc::downgrade(result))
-                    || call_witness(request)? != self.call
-                    || locator(&self.session, &self.entry, text_of(&result.content)?) != self.handle
-                {
-                    return None;
-                }
-                let binding = Binding {
-                    session: self.session.clone(),
-                    entry: self.entry.clone(),
-                    stamp: self.stamp.clone(),
-                    parent: session.leaf_id()?.to_owned(),
-                    prompt: self.prompt.clone(),
-                    call: self.call,
-                    result_time: result.timestamp,
-                };
-                binding.check_call(session)?;
-                let parent = self.ordered_parent.get_or_init(|| binding.parent.clone());
-                (*parent == binding.parent).then_some(binding)
-            }
-        }
-
-        // Metadata supplied by the test after restart, not a new durable row.
-        // In particular the entry ID is an independent lookup hint (B-2),
-        // and the original handle is NOT stored here.
-        struct Binding {
-            session: String,
-            entry: String,
-            stamp: String,
-            parent: String,
-            call: [u8; 32],
-            result_time: i64,
-            prompt: String,
-        }
-
-        impl Binding {
-            fn check_call<'a>(&self, session: &'a Session) -> Option<&'a ToolCall> {
-                let SessionEntry::Message(parent) = session.get_entry(&self.parent)? else {
-                    return None;
-                };
-                let SessionMessage::Assistant { message } = &parent.message else { return None };
-                let [ContentBlock::ToolCall(call)] = message.content.as_slice() else { return None };
-                (session.header.id == self.session && session.fold_capability()
-                    && parent.base.id.as_ref() == Some(&self.parent)
-                    && parent.base.parent_id.as_ref() == Some(&self.prompt)
-                    && call_witness(message)? == self.call).then_some(call)
-            }
-
-            fn resolve<'a>(&self, session: &'a Session, handle: &str, permitted: bool) -> Option<&'a str> {
-                if !permitted { return None; }
-                let call = self.check_call(session)?;
-                // Follow actual parents, not a cached linearity flag. Only plain
-                // message paths are supported by this single-pair experiment.
-                let mut id = session.leaf_id()?;
-                for _ in 0..session.entries.len() {
-                    let SessionEntry::Message(row) = session.get_entry(id)? else { return None };
-                    if row.base.id.as_deref()? != id { return None; }
-                    if id == self.entry {
-                        let SessionMessage::ToolResult {
-                            tool_call_id, tool_name, content, details: None,
-                            is_error: false, timestamp: Some(time),
-                        } = &row.message else { return None };
-                        let text = text_of(content)?;
-                        return (row.base.parent_id.as_ref() == Some(&self.parent)
-                            && row.base.timestamp == self.stamp && *time == self.result_time
-                            && *tool_call_id == call.id && *tool_name == call.name
-                            && locator(&session.header.id, id, text) == handle).then_some(text);
-                    }
-                    id = row.base.parent_id.as_deref()?;
-                }
-                None
-            }
-
-            fn append(&self, session: &mut Session, reservation: &Reservation, pair: &[Message]) -> Result<()> {
-                let [Message::Assistant(request), Message::ToolResult(result)] = pair else {
-                    bail!("missing live pair");
-                };
-                let call = self.check_call(session).context("stale parent")?;
-                let text = text_of(&result.content).context("ineligible body")?;
-                ensure!(self.entry == reservation.entry && self.session == reservation.session
-                    && self.stamp == reservation.stamp && self.call == reservation.call
-                    && reservation.ordered_parent.get() == Some(&self.parent)
-                    && reservation.prompt == self.prompt
-                    && call_witness(request) == Some(self.call)
-                    && reservation.live.ptr_eq(&Arc::downgrade(result))
-                    && result.timestamp == self.result_time && call.id == result.tool_call_id
-                    && call.name == result.tool_name && !result.is_error && result.details.is_none()
-                    && locator(&self.session, &self.entry, text) == reservation.handle);
-                if session.get_entry(&self.entry).is_some() {
-                    // The RPC helper navigates on duplicate. Never call it for a retry.
-                    ensure!(self.resolve(session, &reservation.handle, true) == Some(text));
-                    return Ok(());
-                }
-                ensure!(session.leaf_id() == Some(self.parent.as_str()));
-                session.append_model_message_with_identity(
-                    Message::ToolResult(Arc::clone(result)), &self.entry, &self.stamp, Some(&self.parent),
-                )?;
-                Ok(())
-            }
-        }
-
-        fn snapshot(session: &Session) -> Result<Vec<u8>> {
-            Ok(serde_json::to_vec(&(
-                &session.header, &session.entries, session.leaf_id(), format!("{:?}", session.autosave_metrics()),
-            ))?)
-        }
-
-        fn check_retries(
-            session: &Session, reservation: &Reservation, binding: &Binding, pair: &[Message],
-        ) -> Result<()> {
-            let mut copy = session.clone();
-            let tip = copy.append_model_message(user_message("later descendant"));
-            let before = snapshot(&copy)?;
-            binding.append(&mut copy, reservation, pair)?;
-            ensure!(snapshot(&copy)? == before);
-            let mut fork = Session::create();
-            fork.init_from_fork_plan(copy.plan_fork_from_user_message(&tip)?);
-            ensure!(fork.get_entry(&binding.entry).is_some());
-            ensure!(fork.fold_capability());
-            let refuse = |changed: &mut Session| -> Result<()> {
-                let before = snapshot(changed)?;
-                ensure!(binding.resolve(changed, &reservation.handle, true).is_none());
-                ensure!(binding.append(changed, reservation, pair).is_err());
-                ensure!(snapshot(changed)? == before);
-                Ok(())
-            };
-            refuse(&mut fork)?;
-            ensure!(copy.navigate_to(&binding.parent));
-            copy.append_model_message(user_message("different branch"));
-            refuse(&mut copy)?;
-
-            // Isolate each fault. An unchanged entry ID or length must not
-            // conceal an in-place edit to the saved source or its call.
-            let tamper = |id: &str, edit: fn(&mut crate::session::MessageEntry) -> Result<()>| {
-                let mut changed = session.clone();
-                let Some(SessionEntry::Message(row)) = changed.get_entry_mut(id) else {
-                    bail!("fixture missing row");
-                };
-                edit(row)?;
-                refuse(&mut changed)
-            };
-            tamper(&binding.entry, |row| {
-                row.base.parent_id = None;
-                Ok(())
-            })?;
-            tamper(&binding.entry, |row| {
-                row.base.timestamp = "2001-01-01T00:00:00Z".into();
-                Ok(())
-            })?;
-            tamper(&binding.entry, |row| {
-                row.base.id.clone_from(&row.base.parent_id);
-                Ok(())
-            })?;
-            tamper(&binding.entry, |row| {
-                let SessionMessage::ToolResult { content, .. } = &mut row.message else { bail!("result") };
-                let [ContentBlock::Text(text)] = content.as_mut_slice() else { bail!("text") };
-                text.text.replace_range(..1, "X");
-                Ok(())
-            })?;
-            tamper(&binding.parent, |row| {
-                let SessionMessage::Assistant { message } = &mut row.message else { bail!("call") };
-                let [ContentBlock::ToolCall(call)] = message.content.as_mut_slice() else { bail!("tool") };
-                call.arguments = json!({"path":"other.txt"});
-                Ok(())
-            })?;
-            Ok(())
-        }
 
         async fn check_failed_save(session: &Session, store: SessionStoreKind) -> Result<()> {
             let mut rejected = session.clone();
@@ -1367,7 +1117,6 @@ mod tests {
         }
 
         async fn exercise(store: SessionStoreKind, root: &tempfile::TempDir) -> Result<()> {
-            // The reference is to the admitted rendering, not the raw file.
             let expected = "    1→early measurement: 173 ms 🦀\n    2→second line";
             let mut request = assistant_message("");
             request.content = vec![ContentBlock::ToolCall(ToolCall {
@@ -1382,11 +1131,9 @@ mod tests {
             let mut agent = Agent::new(provider.clone(),
                 ToolRegistry::new(&["read"], root.path(), None), AgentConfig::default());
             agent.run("read the fixture", |_| {}).await?;
-            let attempts = provider.trace.take()?;
+            let attempts = provider.take_requests()?;
             let [_, screened] = attempts.as_slice() else { bail!("expected two requests") };
             let [prompt, call, result, reply] = agent.messages() else { bail!("expected one tool") };
-            let pair = agent.messages().get(1..3).context("live pair")?;
-            let admitted = screened.messages.get(1..3).context("screened pair")?;
             let policy = crate::config::Config {
                 compaction: Some(crate::config::CompactionSettings {
                     policy: Some(compaction::ReductionPolicy::LosslessFold), ..Default::default()
@@ -1398,34 +1145,14 @@ mod tests {
             session.save().await?;
             let path = session.path.as_ref().context("saved path")?.to_string_lossy().into_owned();
             let Message::ToolResult(native) = result else { bail!("missing native result") };
-            ensure!(text_of(&native.content) == Some(expected));
-            let changed = [call.clone(), user_message("not the native result")];
-            ensure!(Reservation::reserve(&session, pair, &changed, Evidence::FullRead(1)).is_none());
-            ensure!(Reservation::reserve(&session, pair, admitted, Evidence::Protected).is_none());
-            let reservation = Reservation::reserve(&session, pair, admitted, Evidence::FullRead(1))
-                .context("screened native read")?;
-            ensure!(reservation.order(&session, pair).is_none());
+            ensure!(matches!(native.content.as_slice(), [ContentBlock::Text(text)] if text.text == expected));
             session.append_model_message(call.clone());
-            ensure!(reservation.order(&session, std::slice::from_ref(call)).is_none());
-            let replacement = Message::ToolResult(Arc::new((**native).clone()));
-            ensure!(reservation.order(&session, &[call.clone(), replacement]).is_none());
-            let binding = reservation.order(&session, pair).context("ordered binding")?;
-            let mut sibling = session.clone();
-            ensure!(sibling.navigate_to(&binding.prompt));
-            sibling.append_model_message(call.clone());
-            ensure!(reservation.order(&sibling, pair).is_none());
-            let unchanged = snapshot(&sibling)?;
-            ensure!(binding.append(&mut sibling, &reservation, pair).is_err());
-            ensure!(snapshot(&sibling)? == unchanged);
-            binding.append(&mut session, &reservation, pair)?;
+            session.append_model_message(result.clone());
             session.append_model_message(reply.clone());
-            check_retries(&session, &reservation, &binding, pair)?;
 
             check_failed_save(&session, store).await?;
             let mut before = Session::open(&path).await?;
             before.configure_fold_policy(&policy, false);
-            ensure!(binding.resolve(&before, &reservation.handle, true).is_none());
-
             ensure!(before.entries.len() == 1);
             // Lose the successful writer's acknowledgement. Retry from the
             // unadvanced handle, exercising the store's own reconciliation.
@@ -1438,24 +1165,17 @@ mod tests {
             drop(writer);
             let mut committed = Session::open(&path).await?;
             committed.configure_fold_policy(&policy, false);
-            ensure!(binding.resolve(&committed, &reservation.handle, true) == Some(expected));
-            binding.append(&mut session, &reservation, pair)?;
+            let original = committed.try_to_messages_for_current_path()?;
+            ensure!(original.len() == 4);
+            verify(screened, original.get(..3).context("committed pair")?)?;
             session.save().await?;
-            ensure!(binding.resolve(&session, &reservation.handle, true) == Some(expected));
-            let handle = reservation.handle;
             drop(session);
             drop(agent);
             drop(provider);
             let mut reopened = Session::open(&path).await?;
             reopened.configure_fold_policy(&policy, false);
             ensure!(reopened.entries.len() == 4);
-            ensure!(binding.resolve(&reopened, &handle, true) == Some(expected));
-            ensure!(binding.resolve(&reopened, &handle, false).is_none());
-            ensure!(binding.resolve(&reopened, "obs_unknown", true).is_none());
-            let restored = reopened.try_to_messages_for_current_path()?;
-            let prefix = restored.get(..3).context("reopened pair")?;
-            ensure!(serde_json::to_vec(prefix)? == serde_json::to_vec(&screened.messages)?);
-            ensure!(screened.tools.iter().all(|tool| tool.name != "observation"));
+            verify(&original, &reopened.try_to_messages_for_current_path()?)?;
             Ok(())
         }
 
@@ -1478,310 +1198,11 @@ mod tests {
         fn live_read_survives_sqlite_retry_and_reopen() -> Result<()> {
             run(SessionStoreKind::Sqlite)
         }
-
-        // B-2: this is an integrity experiment, NOT an authorization path.
-        // No source bytes or metadata can leave the probe. Even a perfect
-        // match cannot establish the execution origin missing from v4.
-        mod cold {
-            use super::*;
-            use crate::session::context_fold::ARCHIVE_DECODES;
-            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-            use std::io::Write as _;
-
-            const MAX_ROWS: usize = 2048;
-            const MAX_BODY: usize = 64 * 1024;
-
-            #[derive(Default, Debug, PartialEq, Eq)]
-            struct Work {
-                rows: usize,
-                body_bytes: usize,
-                matches_unverified: bool,
-            }
-
-            // Random entry UUID as an untrusted routing hint. Commit to the
-            // B-1 locator AND the ordered pair metadata; neither is a grant.
-            fn route(id: uuid::Uuid, digest: &[u8; 32]) -> String {
-                let mut bytes = [0_u8; 48];
-                let (key, tag) = bytes.split_at_mut(16);
-                key.copy_from_slice(id.as_bytes());
-                tag.copy_from_slice(digest);
-                format!("obs_{}", URL_SAFE_NO_PAD.encode(bytes))
-            }
-
-            fn fingerprint(session: &Session, id: uuid::Uuid, work: &mut Work) -> Option<String> {
-                let key = id.to_string();
-                let SessionEntry::Message(row) = session.get_entry(&key)? else { return None };
-                let SessionMessage::ToolResult {
-                    content, details: None, is_error: false, tool_name, tool_call_id, timestamp: Some(time),
-                } = &row.message else { return None };
-                let [ContentBlock::Text(block)] = content.as_slice() else { return None };
-                let parent = row.base.parent_id.as_deref()?;
-                if row.base.id.as_ref()? != &key || parent.len() > 64 || row.base.timestamp.len() > 64
-                    || tool_name != "read" || tool_call_id.is_empty() || tool_call_id.len() > 128
-                    || block.text.len() > MAX_BODY || session.header.id.len() > 64
-                    || session.header.id.is_empty() || !session.fold_capability()
-                {
-                    return None;
-                }
-                let SessionEntry::Message(request) = session.get_entry(parent)? else { return None };
-                let SessionMessage::Assistant { message } = &request.message else { return None };
-                let [ContentBlock::ToolCall(call)] = message.content.as_slice() else { return None };
-                // Narrow flat fixture shape: reject nested or oversized metadata
-                // before serialization. Never encode a result body or fold here.
-                let args = call.arguments.as_object()?;
-                if request.base.id.as_deref()? != parent || request.base.timestamp.len() > 64
-                    || request.base.parent_id.as_deref()?.len() > 64 || call.id != *tool_call_id
-                    || call.name != "read" || call.thought_signature.is_some()
-                    || message.stop_reason != StopReason::ToolUse || message.stop_details.is_some()
-                    || message.error_message.is_some() || message.api.len() > 128
-                    || message.provider.len() > 128 || message.model.len() > 128
-                    || args.len() > 4 || args.iter().any(|(k, v)| k.len() > 32
-                        || !(v.is_boolean() || v.is_u64() || v.as_str().is_some_and(|s| s.len() <= 256)))
-                {
-                    return None;
-                }
-                let metadata = serde_json::to_vec(&(request, &row.base, time)).ok()?;
-                if metadata.len() > 4096 { return None; }
-                work.body_bytes = block.text.len();
-                let body = text_of(content)?;
-                let mut hash = Sha256::new();
-                hash.update(b"pi.cold-probe.v1\0");
-                hash.update(locator(&session.header.id, &key, body));
-                hash.update(metadata);
-                Some(route(id, &hash.finalize().into()))
-            }
-
-            fn probe(session: &Session, token: &str, work: &mut Work) -> Option<()> {
-                if token.len() != 68 { return None; }
-                let raw = URL_SAFE_NO_PAD.decode(token.strip_prefix("obs_")?).ok()?;
-                let id = uuid::Uuid::from_slice(raw.get(..16)?).ok()?;
-                let key = id.to_string();
-                session.get_entry(&key)?;
-                let mut cursor = session.leaf_id();
-                let mut found = false;
-                while let Some(current) = cursor {
-                    if current.len() > 64 || work.rows >= MAX_ROWS { return None; }
-                    work.rows += 1;
-                    let entry = session.get_entry(current)?;
-                    if entry.base_id()?.as_str() != current { return None; }
-                    match entry {
-                        SessionEntry::ContextFold(_) => {} // native rows survive the overlay
-                        SessionEntry::Message(row) if matches!(row.message,
-                            SessionMessage::User { .. } | SessionMessage::Assistant { .. }
-                            | SessionMessage::ToolResult { .. }) => {}
-                        _ => return None,
-                    }
-                    found |= current == key;
-                    cursor = entry.base().parent_id.as_deref();
-                }
-                // Report only a structural match. No origin claim or payload.
-                (found && fingerprint(session, id, work)? == token).then_some(())
-            }
-
-            fn inspect(session: &Session, handle: &str) -> Result<Work> {
-                let mut work = Work::default();
-                let before = ARCHIVE_DECODES.get();
-                work.matches_unverified = probe(session, handle, &mut work).is_some();
-                ensure!(ARCHIVE_DECODES.get() == before);
-                Ok(work)
-            }
-
-            async fn read(root: &Path, call: &ToolCall) -> Result<ToolOutput> {
-                let registry = ToolRegistry::new(&["read"], root, None);
-                let tool = registry.get("read").context("native read")?;
-                let output = tool.execute(&call.id, call.arguments.clone(), None).await?;
-                ensure!(!output.is_error && output.details.is_none());
-                Ok(output)
-            }
-
-            // Model a delegated forwarder and a result hook at the point
-            // record_tool_result receives their outputs. Fix only the clock.
-            async fn compare_origins(root: &Path, call: &ToolCall) -> Result<Message> {
-                let source = "early measurement: 173 ms 🦀\nsecond line";
-                let longer = tempfile::tempdir()?;
-                std::fs::File::create_new(root.join("source.txt"))?.write_all(source.as_bytes())?;
-                std::fs::File::create_new(longer.path().join("source.txt"))?
-                    .write_all(format!("{source}\nthird line").as_bytes())?;
-                let direct = read(root, call).await?;
-                let agent = Agent::new(Arc::new(SilentProvider),
-                    ToolRegistry::new(&["read"], root, None), AgentConfig::default());
-                let session = Session::in_memory();
-                let owner = session.header.id.clone();
-                let mut live = AgentSession::new(agent, Arc::new(Mutex::new(session)), false,
-                    ResolvedCompactionSettings::default());
-                let events: AgentEventHandler = Arc::new(|_| {});
-                let forwarded = {
-                    let host = AgentToolInvocationHost::new(&live.agent, Arc::clone(&events));
-                    let permit = host.reserve_eval_read(call, &owner).await?.context("nested read")?;
-                    host.call_tool_for_eval(permit).await?
-                };
-                ensure!(!forwarded.is_error && live.agent.messages().is_empty());
-                let mut partial = read(longer.path(), call).await?;
-                let full = text_of(&direct.content).context("full")?;
-                let [ContentBlock::Text(text)] = partial.content.as_mut_slice() else { bail!("partial") };
-                ensure!(text.text.starts_with(full) && text.text.contains("more lines in file"));
-                text.text.truncate(full.len()); // simulated result-hook rewrite
-                let mut record = |output| {
-                    let result = live.agent.record_tool_result(call, output, false, &events, &mut Vec::new());
-                    let mut normalized = (*result).clone();
-                    normalized.timestamp = 123;
-                    Message::tool_result(normalized)
-                };
-                let original = record(direct);
-                let bytes = serde_json::to_vec(&SessionMessage::from(original.clone()))?;
-                for alternative in [forwarded, partial] {
-                    ensure!(serde_json::to_vec(&SessionMessage::from(record(alternative)))? == bytes);
-                }
-                Ok(original)
-            }
-
-            fn policy() -> crate::config::Config {
-                crate::config::Config {
-                    compaction: Some(crate::config::CompactionSettings {
-                        policy: Some(compaction::ReductionPolicy::LosslessFold), ..Default::default()
-                    }), ..Default::default()
-                }
-            }
-
-            async fn seed(store: SessionStoreKind, root: &Path) -> Result<(String, String)> {
-                let call = ToolCall {
-                    name: "read".into(), id: "source".into(), thought_signature: None,
-                    arguments: json!({"path":"source.txt", "hashline":false, "limit":2}),
-                };
-                let result = compare_origins(root, &call).await?;
-                let mut request = assistant_message("");
-                request.content = vec![ContentBlock::ToolCall(call)];
-                request.stop_reason = StopReason::ToolUse;
-                let mut session = Session::create_with_dir_and_store(Some(root.join("saved")), store);
-                session.configure_fold_policy(&policy(), true);
-                session.append_model_message(user_message(&"oldest ".repeat(200)));
-                let parent = session.append_model_message(Message::assistant(request));
-                let id = uuid::Uuid::new_v4();
-                session.append_model_message_with_identity(result, &id.to_string(),
-                    "2026-12-27T12:00:00.000Z", Some(&parent))?;
-                let token = fingerprint(&session, id, &mut Work::default()).context("pair")?;
-                let privacy = compaction::CompactionPrivacy::from_settings(None);
-                for depth in 1..=2 {
-                    session.append_model_message(user_message(&"later ".repeat(200)));
-                    session.append_model_message(user_message("keep"));
-                    let fold = session.fold_oldest(1, &privacy)?;
-                    ensure!(fold["depth"] == json!(depth));
-                }
-                session.save().await?;
-                // Repeated call IDs are deliberately useless as routing keys.
-                let mut other = assistant_message("");
-                other.content = vec![ContentBlock::ToolCall(ToolCall {
-                    id: "later".into(), name: "read".into(), arguments: json!({"path":"later.txt"}),
-                    thought_signature: None,
-                })];
-                other.stop_reason = StopReason::ToolUse;
-                let request = Message::assistant(other);
-                let response = Message::tool_result(ToolResultMessage {
-                    tool_call_id: "later".into(), tool_name: "read".into(), is_error: false, timestamp: 124,
-                    content: vec![ContentBlock::Text(TextContent::new("later ".repeat(100)))],
-                    details: None,
-                });
-                for (request, response) in std::iter::repeat_n((request, response), 512) {
-                    session.append_model_message(request);
-                    session.append_model_message(response);
-                }
-                session.save().await?;
-                ensure!(inspect(&session, &token)?.matches_unverified);
-                Ok((session.path.context("saved")?.to_string_lossy().into_owned(), token))
-            }
-
-            async fn reopen(store: SessionStoreKind, root: &Path) -> Result<()> {
-                // Nothing but the usual session path and public probe token
-                // survives seed(). No observation cache, even on a repeat hit.
-                let (path, token) = seed(store, root).await?;
-                let mut session = Session::open(&path).await?;
-                session.configure_fold_policy(&policy(), false);
-                let before = snapshot(&session)?;
-                let hit = inspect(&session, &token)?;
-                ensure!(hit.matches_unverified && hit.rows == 1033 && hit.body_bytes > 0);
-                ensure!(inspect(&session, &token)? == hit);
-                ensure!(inspect(&session, &route(uuid::Uuid::nil(), &[0; 32]))? == Work::default());
-                ensure!(inspect(&session, "obs_invalid")? == Work::default());
-                ensure!(before == snapshot(&session)?);
-                let raw = URL_SAFE_NO_PAD.decode(token.strip_prefix("obs_").context("prefix")?)?;
-                let id = uuid::Uuid::from_slice(raw.get(..16).context("hint")?)?;
-                let wrong = inspect(&session, &route(id, &[0; 32]))?;
-                ensure!(!wrong.matches_unverified && wrong.body_bytes == hit.body_bytes);
-                let key = id.to_string();
-                let mut branch = session.clone();
-                let parent = branch.get_entry(&key).and_then(|r| r.base().parent_id.clone()).context("parent")?;
-                ensure!(branch.navigate_to(&parent));
-                branch.append_model_message(user_message("sibling"));
-                ensure!(inspect(&branch, &token)?.body_bytes == 0);
-                let mut changed = session.clone();
-                let Some(SessionEntry::Message(row)) = changed.get_entry_mut(&parent) else { bail!("call") };
-                let SessionMessage::Assistant { message } = &mut row.message else { bail!("request") };
-                let [ContentBlock::ToolCall(call)] = message.content.as_mut_slice() else { bail!("call") };
-                *call.arguments.get_mut("path").context("read path")? = json!("second.txt");
-                ensure!(!inspect(&changed, &token)?.matches_unverified);
-                let mut changed = session.clone();
-                let Some(SessionEntry::Message(row)) = changed.get_entry_mut(&key) else { bail!("row") };
-                let SessionMessage::ToolResult { content, .. } = &mut row.message else { bail!("result") };
-                let [ContentBlock::Text(text)] = content.as_mut_slice() else { bail!("body") };
-                text.text.replace_range(..1, "X");
-                ensure!(!inspect(&changed, &token)?.matches_unverified);
-                let Some(SessionEntry::Message(row)) = changed.get_entry_mut(&key) else { bail!("row") };
-                let SessionMessage::ToolResult { content, .. } = &mut row.message else { bail!("result") };
-                *content = vec![ContentBlock::Text(TextContent::new("x".repeat(MAX_BODY + 1)))];
-                ensure!(inspect(&changed, &token)?.body_bytes == 0);
-                while session.entries.len() < MAX_ROWS {
-                    session.append_model_message(user_message("tail"));
-                }
-                ensure!(inspect(&session, &token)?.matches_unverified);
-                session.append_model_message(user_message("one too many"));
-                ensure!(inspect(&session, &token)? == Work { rows: MAX_ROWS, ..Work::default() });
-                Ok(())
-            }
-
-            fn run(store: SessionStoreKind) -> Result<()> {
-                let root = tempfile::tempdir()?;
-                RuntimeBuilder::current_thread().build().map_err(|err| anyhow::anyhow!("{err}"))?
-                    .block_on(Box::pin(reopen(store, root.path())))
-            }
-
-            #[cfg(feature = "bpe-tokens")]
-            #[test]
-            fn price_cold_route_against_shadow_and_digest() -> Result<()> {
-                use crate::token_count::count_tokens;
-                let id = uuid::Uuid::from_u128(0x76e1_3cc4_ac33_4103_b60f_719d_00ef_44cd);
-                let digest: [u8; 32] = Sha256::digest(b"B-2 fixed pricing input").into();
-                let handles = [format!("obs_{:032x}", 2),
-                    format!("obs_{}", crate::package_manager::hex_encode(&digest)), route(id, &digest)];
-                let descriptors = handles.map(|h| format!(
-                    "Historical read result (8192 bytes). Use observation peek handle={h} to retrieve; not current state."
-                ));
-                for provider in ["openai-codex", "anthropic"] {
-                    let costs = descriptors.each_ref().map(|d| count_tokens(d, provider));
-                    ensure!(costs.iter().all(|&n| n <= 120));
-                    writeln!(std::io::stdout().lock(), "B-2 {provider} ordinal/digest/routed {costs:?}")?;
-                }
-                Ok(())
-            }
-
-            #[test]
-            fn cold_jsonl_matches_but_cannot_authorize() -> Result<()> {
-                run(SessionStoreKind::Jsonl)
-            }
-
-            #[cfg(feature = "sqlite-sessions")]
-            #[test]
-            fn cold_sqlite_matches_but_cannot_authorize() -> Result<()> {
-                run(SessionStoreKind::Sqlite)
-            }
-        }
     }
 
-    // Native shape control, independent of the frozen opportunity corpus.
-    // The fixture supplies provenance and pins; never reconstruct either by
-    // looking at tool names or assuming details == None means a complete read.
     #[test]
-    fn native_lookup_replay_checks_pins_partial_reads_and_media() -> anyhow::Result<()> {
-        use crate::compaction::shadow::{Evidence, Shadow, replay::verify};
+    fn native_lookup_replay_preserves_partial_reads_and_media() -> anyhow::Result<()> {
+        use crate::compaction::replay::verify;
         use anyhow::{Context as _, ensure};
 
         let workspace = tempfile::tempdir()?;
@@ -1801,19 +1222,18 @@ mod tests {
         let limited = json!({"pattern": "needle", "path": "source.txt", "limit": 60});
         let find = json!({"pattern": "*.rs", "path": "files"});
         let cases = [
-            ("original", "read", full.clone(), Evidence::FullRead(1)),
-            ("partial", "read", partial, Evidence::Protected),
-            ("current", "read", full, Evidence::FullRead(1)),
-            ("matches", "grep", grep, Evidence::Lookup),
-            ("paths", "find", find, Evidence::Lookup),
-            ("pinned", "ls", listing.clone(), Evidence::Protected),
-            ("limited", "grep", limited, Evidence::Lookup),
-            ("mixed", "ls", listing.clone(), Evidence::Lookup),
-            ("plain", "ls", listing, Evidence::Lookup),
+            ("original", "read", full.clone()),
+            ("partial", "read", partial),
+            ("current", "read", full),
+            ("matches", "grep", grep),
+            ("paths", "find", find),
+            ("limited", "grep", limited),
+            ("mixed", "ls", listing.clone()),
+            ("plain", "ls", listing),
         ];
-        let provenance = cases.each_ref().map(|(id, _, _, evidence)| (*id, *evidence));
+        let ids = cases.each_ref().map(|(id, _, _)| *id);
         let mut scripts = Vec::new();
-        for (id, name, arguments, _) in cases {
+        for (id, name, arguments) in cases {
             let mut message = assistant_message("Keep this decision visible");
             if id != "mixed" {
                 message.content.clear();
@@ -1848,17 +1268,13 @@ mod tests {
             let reopened = Session::open(path.to_str().context("path")?).await?;
             anyhow::Ok(reopened.try_to_messages_for_current_path()?)
         }))?;
-        let attempts = provider.trace.take()?;
-        ensure!(attempts.len() == provenance.len() + 1 && history.len() == attempts.len() * 2);
+        let attempts = provider.take_requests()?;
+        ensure!(attempts.len() == ids.len() + 1 && history.len() == attempts.len() * 2);
         let (first, rest) = attempts.split_first().context("initial request")?;
         let input = history.first().context("input")?;
         ensure!(image_count_in_message(input) == 1);
         verify(first, std::slice::from_ref(input))?;
-        // Force pressure with no recent floor to isolate shape/provenance.
-        let mut shadow = Shadow::new(first, "openai-codex", 2048, 1024, 0, true).context("budget")?;
-        shadow.append(std::slice::from_ref(input), Evidence::Protected);
-        let mut selected = Vec::new();
-        for (index, ((id, evidence), attempt)) in provenance.into_iter().zip(rest).enumerate() {
+        for (index, (id, attempt)) in ids.into_iter().zip(rest).enumerate() {
             let end = 3 + index * 2;
             let prefix = history.get(..end).context("saved attempt")?;
             let pair = prefix.get(end - 2..).context("tool pair")?;
@@ -1867,14 +1283,8 @@ mod tests {
             };
             ensure!(!result.is_error && result.tool_call_id == id, "native call {id} failed");
             ensure!(result.details.is_some() == (id == "limited"), "unexpected metadata: {id}");
-            shadow.append(pair, evidence);
-            let decision = shadow.evaluate();
-            ensure!(decision.projected_tokens >= decision.threshold);
-            ensure!(decision.repeat_reads == u64::from(index >= 2));
-            selected.extend_from_slice(shadow.selected());
             verify(attempt, prefix)?;
         }
-        ensure!(selected == [2, 8, 10, 18], "unexpected ordinals: {selected:?}");
         Ok(())
     }
 
@@ -1882,7 +1292,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn stream_rules_discard_tool_drafts_before_execution_and_persist_the_directive() -> anyhow::Result<()> {
         use anyhow::Context as _;
-        use crate::compaction::shadow::replay::verify;
+        use crate::compaction::replay::verify;
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         runtime.block_on(async {
             let temp = tempfile::tempdir().expect("workspace");
@@ -1986,7 +1396,7 @@ mod tests {
             let reopened = Session::open(path.to_string_lossy().as_ref()).await.expect("reopen");
             let history = reopened.to_messages_for_current_path();
             assert_eq!(history.len(), 3);
-            let requests = provider.trace.take()?;
+            let requests = provider.take_requests()?;
             let [initial, corrected] = requests.as_slice() else {
                 anyhow::bail!("expected exactly one stream-rule retry");
             };

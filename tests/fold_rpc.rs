@@ -3595,24 +3595,9 @@ fn rpc_automatic_fold_repeats_on_the_same_live_instance() -> anyhow::Result<()> 
         }
         let reopened = open_session(sessions_root, session_name.to_string(), policy).await;
         assert_eq!(reopened.fold_replay_failure(), None);
-        // Shadow receives only the already validated, visible path. A resume
-        // has no trusted source sidecar, even for native-looking tool names.
         let before = std::fs::read(&session_file)?;
-        let visible = reopened.to_messages_for_current_path();
-        let mut shadow = pi::compaction::shadow::Shadow::new(
-            &Context::default(),
-            "fold-replay",
-            100,
-            0,
-            0,
-            true,
-        )
-        .ok_or_else(|| anyhow::anyhow!("invalid shadow fixture budget"))?;
-        shadow.append(&visible, pi::compaction::shadow::Evidence::Protected);
-        let record = shadow.evaluate();
-        anyhow::ensure!(record.projected_tokens >= record.threshold);
-        anyhow::ensure!(record.eligible_tokens == 0);
-        anyhow::ensure!(!record.would_reduce);
+        let visible = reopened.try_to_messages_for_current_path()?;
+        anyhow::ensure!(reopened.has_active_fold() && !visible.is_empty());
         anyhow::ensure!(before == std::fs::read(&session_file)?);
         Ok(())
     })
