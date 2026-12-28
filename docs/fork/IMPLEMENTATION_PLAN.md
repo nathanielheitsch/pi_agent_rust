@@ -40,9 +40,29 @@ model latency.
 
 After changes likely to affect these paths, repeat the same read, two edits,
 restart and resume workflow on matched optimized builds. Verify identical
-outcomes, then compare visible waits, CPU and memory. Periodically refresh
-the comparison with the owner's TypeScript setup. Stop if the gain appears
-only in a microbenchmark or does not justify extra caches or state tracking.
+outcomes, then compare visible waits, CPU and memory. For every new series,
+use the [latest external Pi release](headless-rpc-benchmark.md#select-the-external-pi-release)
+with the owner's settings. Versions below identify past runs, not future
+baselines. Stop if the gain appears only in a microbenchmark or does not
+justify extra caches or state tracking.
+
+### Checkout cleanup — 2026-12-28
+
+The Rust build now reads only the licensed catalog in `vendor/pi-models/`
+(`bd-3e57p`). The handoff and HTML export tests use temporary directories.
+
+- **Proposed removal (`bd-tlx2j`):** the 626-file `legacy_pi_mono_code/`
+  snapshot, 139 malformed run artifacts under `tests/e2e_results/_legacy_malformed/`
+  and the empty root file `bead`. Before removal, check for local additions
+  and get approval. The opt-in legacy capture tool, slash differential and
+  extension oracles still assume the old layout. Retire or decouple those
+  consumers rather than substituting an old checkout in new comparisons.
+- **Review separately:** `tests/ext_conformance/artifacts/` has 18,294 tracked
+  files. The Rust scenario runner and evidence tests read this corpus. Identify
+  their required fixtures before trimming it; do not treat it as a cache.
+- **Keep:** native regression tests, fuzz seeds, the catalog and license,
+  and versioned benchmark fixtures and results. Verify the post-removal tree
+  with `scripts/verify_local.sh` without a local TypeScript installation.
 
 ### Product work to consider after cleanup
 
@@ -207,9 +227,9 @@ then compiled successfully and passed one bounded named calibration. Its exact
 source/artifact and raw results are retained below; this is not full-gate acceptance.
 
 The completed source audit (`bd-ll9he`) found `fuzz/` is about 300 KiB and feeds
-maintained regression tests. `legacy_pi_mono_code/` is about 11 MiB and its
-`models.generated.ts` is a live `build.rs` input. Neither folder is removable
-wholesale as-is; the legacy snapshot is not the installed TypeScript 1.8.0 payload.
+maintained regression tests. At that checkpoint `build.rs` still read the
+model catalog from the 11 MiB snapshot. That dependency was removed in
+`5ef6bc717`; the snapshot was never the installed TypeScript 1.8.0 payload.
 No source directory was deleted. Reports and raw evidence:
 `/Users/nathanielheitsch/orca/archives/pi_agent_rust/native-sandbox-reviews-20261214T190000Z/`.
 
@@ -358,8 +378,8 @@ untimed equivalence and performance remain blocked. No Rust code was integrated.
    with synthetic positive and negative canaries and an allowlisted environment.
    First obtain fresh approval for the native-window human readiness gate above;
    prior consumed submissions do not authorize another command or late GO.
-3. **Qualify untimed replay (`bd-99sqz`).** Explicitly select the approved installed
-   TypeScript Pi 1.8.0 payload with usual plugins, not the current 1.10.0 launcher.
+3. **Qualify untimed replay (`bd-99sqz`).** The original plan selected installed
+   Pi 1.8.0. For new runs use the latest external release with usual plugins.
    Compare it with the source-matched default-feature Rust release artifact in disposable
    profiles/workspaces. Use actual advertised schemas and returned anchors for both edits;
    prove exact final bytes and matching calls/results after resume before any timing.
