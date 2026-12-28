@@ -143,48 +143,13 @@ cargo test --test ext_conformance_fixture_schema
 cargo test --test ext_conformance_artifacts
 ```
 
-#### Full: Differential TS-Rust Oracle (requires Bun + pi-mono)
+#### TypeScript comparisons
 
-These tests run the same unmodified extension in both the legacy TypeScript runtime and the Rust QuickJS runtime, then compare registration snapshots.
-
-**Prerequisites:**
-- Bun 1.3.8 at `/home/ubuntu/.bun/bin/bun` (or on PATH)
-- pi-mono npm deps installed: `cd legacy_pi_mono_code/pi-mono && npm ci`
-
-```bash
-# Official extensions (60) - differential conformance
-cargo test --test ext_conformance_diff --features ext-conformance -- --nocapture
-
-# Limit to first N official extensions (faster iteration)
-PI_OFFICIAL_MAX=5 cargo test --test ext_conformance_diff --features ext-conformance -- --nocapture
-
-# Scenario execution (tool calls, commands, events)
-cargo test --test ext_conformance_scenarios --features ext-conformance -- --nocapture
-
-# Auto-generated per-extension tests
-cargo test --test ext_conformance_generated --features ext-conformance -- --nocapture
-
-# Community + npm + third-party (opt-in, slow; use --ignored)
-cargo test --test ext_conformance_diff --features ext-conformance -- --ignored --nocapture
-
-# Npm-registry differential lane (ignored opt-in, bounded to 5 by default)
-env PI_NPM_FILTER=aliou-pi-extension-dev PI_NPM_MAX=1 \
-  cargo test --test ext_conformance_diff --features ext-conformance diff_npm_manifest -- \
-  --include-ignored --nocapture
-```
-
-**Environment variables:**
-
-| Variable | Default | Purpose |
-|----------|---------|---------|
-| `PI_OFFICIAL_MAX` | (all) | Limit official extensions tested |
-| `PI_NPM_FILTER` | (none) | Filter npm-registry extensions by `dir/entry` substring |
-| `PI_NPM_MAX` | 5 | Limit the ignored npm-registry differential lane to a deterministic bounded sample |
-| `PI_TS_ORACLE_TIMEOUT_SECS` | 30 | TS oracle process timeout |
-| `PI_DETERMINISTIC_TIME_MS` | 1700000000000 | Fixed wall-clock for determinism |
-| `PI_DETERMINISTIC_RANDOM_SEED` | 1337 | Fixed random seed |
-
-**Reports:** Test results are written to `tests/ext_conformance/reports/` in JSONL and JSON formats.
+The inherited extension differential tests compare plugin registrations,
+not coding workflows. They are not a prerequisite for the Rust build or a
+source of performance baselines. For new terminal and RPC comparisons, use
+the [latest external Pi release](fork/headless-rpc-benchmark.md#select-the-external-pi-release).
+The local quality gate does not need a TypeScript Pi installation.
 
 #### Generating the Conformance Report
 
@@ -338,4 +303,7 @@ options (<https://doc.rust-lang.org/cargo/commands/cargo-clean.html>).
 - `src/`: Core Rust source
 - `tests/`: Integration and conformance tests
 - `docs/`: User and developer documentation
-- `legacy_pi_mono_code/`: Reference code from the original TypeScript implementation
+- `vendor/pi-models/`: Licensed model data embedded by `build.rs`, read as text
+  rather than executed. Preserved from the fork's pi-mono snapshot at Rust
+  commit `8707d95a3`, including local model overrides. Refreshing this data is
+  independent of choosing the TypeScript benchmark version.

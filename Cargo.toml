@@ -25,7 +25,8 @@ include = [
     "/docs/wit/extension.wit",
     "/docs/provider-upstream-model-ids-snapshot.json",
     "/docs/schema/extension_protocol.json",
-    "/legacy_pi_mono_code/pi-mono/packages/ai/src/models.generated.ts",
+    "/vendor/pi-models/models.generated.ts",
+    "/vendor/pi-models/LICENSE",
     # Compile-time unit-test fixture referenced by src/doctor.rs.
     "/tests/fixtures/agent_mail/schema_corrupt_health.json",
     "/Cargo.toml",

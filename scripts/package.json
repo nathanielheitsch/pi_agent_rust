@@ -6,8 +6,8 @@
   "description": "Generator that re-emits the @earendil-works/pi-ai model catalog as the TypeScript that src/models.rs parses, with a pi-local overlay (gh #117). Manual / CI use only; no runtime network and not invoked from build.rs.",
   "scripts": {
     "generate": "node gen-model-catalog.mjs",
-    "generate:vendored": "node gen-model-catalog.mjs --out ../legacy_pi_mono_code/pi-mono/packages/ai/src/models.generated.ts",
-    "check": "node gen-model-catalog.mjs --check ../legacy_pi_mono_code/pi-mono/packages/ai/src/models.generated.ts"
+    "generate:vendored": "node gen-model-catalog.mjs --out ../vendor/pi-models/models.generated.ts",
+    "check": "node gen-model-catalog.mjs --check ../vendor/pi-models/models.generated.ts"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.3.0"

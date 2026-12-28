@@ -18,6 +18,30 @@ It exercises command correlation, rejection of malformed frames, two tool
 dialects, stale anchors, missing/reordered/failed edits, restart and restored
 history, and invalid CPU/identity samples. It supplies no timing evidence.
 
+## Select the external Pi release
+
+For both terminal and RPC comparisons, use the latest published stable
+`@earendil-works/pi-coding-agent` outside this checkout, with the owner's
+usual settings and extensions. Never use vendored source, an extension
+fixture, or a previous run's frozen installation as a fallback.
+
+Before qualification, fetch the registry's latest release metadata on the
+host, **outside** the isolated clients and timing window:
+
+```sh
+curl -fsS --max-time 15 'https://registry.npmjs.org/@earendil-works%2fpi-coding-agent/latest' |
+  jq -er 'select(.name == "@earendil-works/pi-coding-agent") | .version'
+```
+
+Record that result as `LATEST_VERSION` and the lookup date. Supply the
+external package directory containing `package.json` as `TS_PACKAGE`.
+The host wrapper must obtain the version independently of the installation;
+the offline driver checks agreement, not registry freshness. If the lookup
+fails or the installation is behind, stop. Do not upgrade the user's tools
+automatically. Pin that release and the resolved Node and CLI digests for
+the entire series. Requalify if any input changes. Historical measurements
+remain labeled with their original versions.
+
 ## Running a real pair
 
 `scripts/perf/headless_rpc_benchmark.py` provides `Plan` and `paired` for a
@@ -26,7 +50,7 @@ unsandboxed client launch option or execution of an arbitrary adapter from the
 command line. A profile, a sandbox file and an approval are not interchangeable.
 The wrapper must establish the following before calling the driver:
 
-1. Bind the exact Rust build and source receipt, TypeScript **1.8.0** payload,
+1. Bind the exact Rust build and source receipt, external TypeScript release,
    Node binary, platform and dependency inventories, and review the command,
    effective settings, plugin payloads, tool surfaces and policy for each arm.
    Use the same quiet host and a single shared cache lease. Set umask `077`.
@@ -69,7 +93,9 @@ those checks. Upper-case values are the wrapper's reviewed inputs; paths are
 canonical `pathlib.Path` objects and hashes are lowercase SHA-256 hex.
 
 ```python
-from headless_rpc_benchmark import Plan, paired
+from headless_rpc_benchmark import Plan, external_pi_cli, paired
+
+CLI = external_pi_cli(TS_PACKAGE, LATEST_VERSION)
 
 pair = {
     "rust": Plan("rust", RUST_ROOT, ((PI, PI_SHA),), RUST_POLICY, RUST_POLICY_SHA,
@@ -78,7 +104,8 @@ pair = {
                        TS_POLICY, TS_POLICY_SHA, TS_SCHEMAS, PORT, FIXTURE_SHA,
                        TS_PROFILE_SHA),
 }
-qualification = paired([pair], NEW_PRIVATE_SUMMARY_PATH)
+qualification = paired([pair], NEW_PRIVATE_SUMMARY_PATH,
+                       typescript_package=TS_PACKAGE, latest_version=LATEST_VERSION)
 ```
 
 One qualification pair costs **four client lifetimes** (fresh + explicit

@@ -213,10 +213,10 @@ or permission to rerun consumed probes.
 
 ## Near-term priorities
 
-1. **Workflow benchmark** — compare optimized Rust Pi and the owner's TypeScript setup
-   on the same workspace and task. Verify equivalent results; report time to usable
-   prompt, idle and peak memory, and CPU time. Historical numbers are not evidence for
-   the current fork.
+1. **Workflow benchmark** — use the [latest external TypeScript Pi release](headless-rpc-benchmark.md#select-the-external-pi-release)
+   with the owner's usual configuration for both terminal and RPC comparisons.
+   Verify equivalent results on the same task; report time to usable prompt,
+   idle and peak memory, and CPU time. Never use a checkout copy as the baseline.
 2. **No plugin host** — the target binary neither discovers nor runs third-party Pi
    extensions, including through an explicit CLI flag. Native tools, MCP, skills, prompts,
    and themes must still work. The source cutover is landed in `7ce2a6b69`; its
@@ -263,8 +263,8 @@ Provenance and the exact build-only workaround:
 This is build maintenance, not a relative size/performance win or shipping-budget result.
 
 None of these receipts is release publication, live replay qualification,
-verified benchmark isolation, or relative-performance evidence. Pi 1.8.0 remains
-the approved comparison payload, not the current 1.10.0 launcher selection.
+verified benchmark isolation, or relative-performance evidence. Pi 1.8.0 was
+the comparison payload at that checkpoint only.
 
 ## Try the development binary without changing your usual Pi
 

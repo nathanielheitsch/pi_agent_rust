@@ -1119,7 +1119,7 @@ const MUST_PASS_SOURCE_PATHS: &[&str] = &[
     "docs/extension-artifact-provenance.json",
     "docs/provider-upstream-model-ids-snapshot.json",
     "docs/schema/extension_protocol.json",
-    "legacy_pi_mono_code/pi-mono/packages/ai/src/models.generated.ts",
+    "vendor/pi-models/models.generated.ts",
     "rust-toolchain.toml",
     "src",
     "tests/common",

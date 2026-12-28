@@ -16,6 +16,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -574,7 +575,24 @@ def run_arm(plan, record):
     record["ok"] = True
 
 
-def paired(plans, destination):
+def external_pi_cli(package: Path, latest_version: str) -> Path:
+    """Check a reviewed installation against the wrapper's fresh registry lookup."""
+    package = package.resolve(strict=True)
+    checkout = Path(__file__).resolve().parents[2]
+    require(not package.is_relative_to(checkout), "use an external Pi installation")
+    manifest = json.loads((package / "package.json").read_bytes())
+    require(manifest.get("name") == "@earendil-works/pi-coding-agent", "wrong Pi package")
+    require(isinstance(latest_version, str) and latest_version and
+            manifest.get("version") == latest_version, "installed Pi does not match latest release")
+    entry = manifest.get("bin", {}).get("pi")
+    require(isinstance(entry, str) and entry, "missing Pi CLI entry point")
+    cli = (package / entry).resolve(strict=True)
+    require(cli.is_file() and cli.is_relative_to(package) and not cli.is_relative_to(checkout),
+            "Pi CLI must belong to the external package")
+    return cli
+
+
+def paired(plans, destination, *, typescript_package: Path, latest_version: str):
     """One pair qualifies each plan shape before separate measurement authority.
 
     A caller must own the approved lease and evidence directory. Stop on first
@@ -584,6 +602,7 @@ def paired(plans, destination):
     seen, identities = set(), {}
     # Refuse mismatched or malformed plans before consuming any client slot.
     raw_paths = {}
+    cli = external_pi_cli(typescript_package, latest_version)
     for i, pair in enumerate(plans):
         require(set(pair) == set(ARMS), "missing or extra arm")
         require(pair["rust"].fixture_id == pair["typescript"].fixture_id, "fixture mismatch")
@@ -591,6 +610,8 @@ def paired(plans, destination):
         for arm, plan in pair.items():
             require(plan.arm == arm and plan.root not in seen, "wrong arm or reused workspace")
             plan.verify_fresh()
+            if arm == "typescript":
+                require(plan.binaries[1][0] == cli, "plan does not use the reviewed external Pi CLI")
             raw = destination.with_name(f"{destination.name}.{i:02}.{arm}.json")
             require(not os.path.lexists(raw), "existing raw evidence")
             raw_paths[i, arm] = raw
@@ -598,7 +619,7 @@ def paired(plans, destination):
             identity = (plan.binaries, plan.schema_sha256, plan.profile_id, plan.fixture_id, plan.port)
             require(identities.setdefault(arm, identity) == identity, "build or fixture changed")
     output = {"schema": "pi.headless-rpc.v1", "scope": SCOPE, "pairs": [], "complete": False,
-              "comparison_allowed": False}
+              "typescript_version": latest_version, "comparison_allowed": False}
     with destination.open("x") as result:
         try:
             for i, pair in enumerate(plans):
@@ -663,6 +684,20 @@ for line in sys.stdin:
         except (Invalid, replay.ReplayError):
             return
         raise AssertionError("accepted corrupt evidence")
+
+    reject(external_pi_cli, Path(__file__).resolve().parent, "1.0.0")
+    with tempfile.TemporaryDirectory() as tmp:
+        package = Path(tmp).resolve()
+        cli = package / "pi.js"
+        cli.touch()
+        metadata = {"name": "@earendil-works/pi-coding-agent", "version": "1.0.0",
+                    "bin": {"pi": cli.name}}
+        (package / "package.json").write_text(canonical(metadata))
+        require(external_pi_cli(package, "1.0.0") == cli, "external CLI selection")
+        reject(external_pi_cli, package, "1.1.0")
+        metadata["bin"]["pi"] = str(Path(__file__).resolve())
+        (package / "package.json").write_text(canonical(metadata))
+        reject(external_pi_cli, package, "1.0.0")
 
     def terminal(reply):
         return [{"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": reply}},
