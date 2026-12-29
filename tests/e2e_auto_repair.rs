@@ -119,7 +119,12 @@ struct TierStats {
 
 /// Load a single extension with the given repair mode and return the result.
 fn load_one(entry: &ManifestEntry, mode: RepairMode) -> ExtResult {
-    let entry_file = artifacts_dir().join(&entry.entry_path);
+    let cwd = std::env::temp_dir().join(format!("pi-e2e-repair-{}", entry.id.replace('/', "_")));
+    load_one_in(entry, mode, &artifacts_dir(), &cwd)
+}
+
+fn load_one_in(entry: &ManifestEntry, mode: RepairMode, root: &Path, cwd: &Path) -> ExtResult {
+    let entry_file = root.join(&entry.entry_path);
 
     if !entry_file.exists() {
         return ExtResult {
@@ -146,10 +151,9 @@ fn load_one(entry: &ManifestEntry, mode: RepairMode) -> ExtResult {
         }
     };
 
-    let cwd = std::env::temp_dir().join(format!("pi-e2e-repair-{}", entry.id.replace('/', "_")));
-    let _ = std::fs::create_dir_all(&cwd);
+    let _ = std::fs::create_dir_all(cwd);
 
-    let tools = Arc::new(ToolRegistry::new(&[], &cwd, None));
+    let tools = Arc::new(ToolRegistry::new(&[], cwd, None));
     let config = PiJsRuntimeConfig {
         cwd: cwd.display().to_string(),
         repair_mode: mode,
@@ -432,6 +436,95 @@ fn generate_markdown(summary: &AutoRepairSummary) -> String {
 // ═══════════════════════════════════════════════════════════════════════════════
 // Tests
 // ═══════════════════════════════════════════════════════════════════════════════
+
+// Use the corpus layout and tier, but keep both the package and runtime cwd temporary.
+fn load_synthetic_package(root: &Path, source: Option<&str>) -> ExtResult {
+    let package = root.join("npm/loader-fixture");
+    std::fs::create_dir_all(package.join("dist")).expect("create package dist");
+    std::fs::write(
+        package.join("package.json"),
+        r#"{
+            "name": "loader-fixture",
+            "type": "module",
+            "exports": { "./pi": { "import": "./dist/pi.js" } }
+        }"#,
+    )
+    .expect("write package manifest");
+    if let Some(source) = source {
+        std::fs::write(package.join("dist/pi.js"), source).expect("write entry");
+    }
+    let entry = ManifestEntry {
+        id: "npm/loader-fixture".to_string(),
+        entry_path: "npm/loader-fixture/dist/pi.js".to_string(),
+        source_tier: "npm-registry".to_string(),
+    };
+    load_one_in(&entry, RepairMode::AutoStrict, root, &root.join("work"))
+}
+
+#[test]
+fn synthetic_package_loads_cleanly() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let result = load_synthetic_package(root.path(), Some("export default function init() {}"));
+    assert!(result.loaded, "{result:?}");
+    assert_eq!(result.error, None);
+    assert!(result.repair_events.is_empty(), "{result:?}");
+    let summary = summarize(&[result]);
+    assert_eq!((summary.loaded, summary.clean_pass), (1, 1));
+    assert_eq!((summary.failed, summary.skipped), (0, 0));
+}
+
+#[test]
+fn synthetic_package_missing_entry_is_skipped() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let result = load_synthetic_package(root.path(), None);
+    let missing = root.path().join("npm/loader-fixture/dist/pi.js");
+    let expected = format!("artifact not found: {}", missing.display());
+    assert!(!result.loaded, "{result:?}");
+    assert_eq!(result.error.as_deref(), Some(expected.as_str()));
+    assert!(result.repair_events.is_empty(), "{result:?}");
+    assert!(!is_known_package_compat_failure(&result, &expected));
+    assert!(is_nonblocking_auto_repair_failure(&result));
+    let summary = summarize(&[result]);
+    assert_eq!((summary.loaded, summary.failed, summary.skipped), (0, 0, 1));
+}
+
+fn blocking_loader_error(result: &ExtResult) -> &str {
+    assert!(!result.loaded, "{result:?}");
+    assert!(result.repair_events.is_empty(), "{result:?}");
+    assert!(!is_nonblocking_auto_repair_failure(result), "{result:?}");
+    let summary = summarize(std::slice::from_ref(result));
+    assert_eq!((summary.loaded, summary.failed, summary.skipped), (0, 1, 0));
+    result.error.as_deref().expect("loader error")
+}
+
+#[test]
+fn synthetic_package_undefined_module_is_blocking() {
+    let root = tempfile::tempdir().expect("tempdir");
+    // A free reference, not module.exports (which would trigger the CommonJS shim).
+    let source = "export default function init() { return module.id; }";
+    let result = load_synthetic_package(root.path(), Some(source));
+    assert_eq!(
+        blocking_loader_error(&result).lines().next(),
+        Some("Extension error: module is not defined")
+    );
+}
+
+#[test]
+fn synthetic_package_missing_dist_manifest_is_blocking() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let source = r"
+        import { readFileSync } from 'node:fs';
+        readFileSync(__dirname + '/package.json', 'utf8');
+        export default function init() {}
+    ";
+    let result = load_synthetic_package(root.path(), Some(source));
+    let error = blocking_loader_error(&result).replace('\\', "/");
+    assert!(
+        error.starts_with("Extension error: ENOENT: no such file or directory, open '")
+            && error.contains("/loader-fixture/dist/package.json'"),
+        "{error}"
+    );
+}
 
 /// Load the full corpus with auto-repair enabled (AutoStrict) and generate
 /// a human-readable report + JSON summary.

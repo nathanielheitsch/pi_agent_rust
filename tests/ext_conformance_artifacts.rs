@@ -1422,20 +1422,59 @@ fn test_package_json_entry_point_detection() {
         entries.iter().any(|e| e.ends_with("index.ts")),
         "custom-provider-anthropic should declare index.ts, got: {entries:?}"
     );
+}
 
-    // agentsbox uses npm exports["./pi"] instead of pi.extensions and should
-    // still surface a declared extension entrypoint.
-    let agentsbox_key = pkg_entries
-        .keys()
-        .find(|k| k.contains("npm/agentsbox/package.json"))
-        .expect("npm/agentsbox package.json");
-    let agentsbox_entries = &pkg_entries[agentsbox_key];
-    assert!(
-        agentsbox_entries
-            .iter()
-            .any(|e| e.ends_with("npm/agentsbox/dist/pi.js")),
-        "agentsbox should declare dist/pi.js entrypoint, got: {agentsbox_entries:?}"
+fn write_package_with_pi_export(root: &Path) -> PathBuf {
+    let package = root.join("npm/example");
+    fs::create_dir_all(package.join("dist")).expect("create package dist");
+    fs::write(
+        package.join("package.json"),
+        r#"{
+            "main": "dist/index.js",
+            "module": "dist/index.js",
+            "exports": {
+                ".": { "import": "./dist/index.js", "default": "./dist/default.js" },
+                "./other": { "import": "./dist/other.js" },
+                "./pi": { "import": "./dist/pi.js" }
+            }
+        }"#,
+    )
+    .expect("write package.json");
+    // Only the positive case supplies the Pi target. JS cannot satisfy the TS scan fallback.
+    for file in ["dist/index.js", "dist/default.js", "dist/other.js"] {
+        fs::write(package.join(file), "export {};\n").expect("write competing entry");
+    }
+    package
+}
+
+#[test]
+fn test_package_pi_export_resolves_nested_import() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let package = write_package_with_pi_export(dir.path());
+    fs::write(package.join("dist/pi.js"), "export {};\n").expect("write Pi entry");
+
+    let entries = collect_package_json_entry_points(dir.path());
+    assert_eq!(
+        entries["npm/example/package.json"],
+        ["npm/example/dist/pi.js"]
     );
+    assert_eq!(
+        find_entry_point(&package, dir.path()).as_deref(),
+        Some("npm/example/dist/pi.js")
+    );
+}
+
+#[test]
+fn test_package_pi_export_missing_target_is_declared_but_unresolved() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let package = write_package_with_pi_export(dir.path());
+
+    let entries = collect_package_json_entry_points(dir.path());
+    assert_eq!(
+        entries["npm/example/package.json"],
+        ["npm/example/dist/pi.js"]
+    );
+    assert_eq!(find_entry_point(&package, dir.path()), None);
 }
 
 #[test]
@@ -2052,14 +2091,6 @@ fn test_manifest_spot_check_known_extensions() {
     assert!(
         has_npm_dependencies(&provider_dir),
         "custom-provider-anthropic should have npm deps"
-    );
-
-    let agentsbox_dir = artifacts_dir.join("npm/agentsbox");
-    let agentsbox_entry = find_entry_point(&agentsbox_dir, &artifacts_dir);
-    assert_eq!(
-        agentsbox_entry.as_deref(),
-        Some("npm/agentsbox/dist/pi.js"),
-        "agentsbox entry should resolve via package exports ./pi"
     );
 }
 
