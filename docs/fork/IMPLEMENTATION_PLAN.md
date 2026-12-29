@@ -57,8 +57,9 @@ The Rust build now reads only the licensed catalog in `vendor/pi-models/`
   byte for byte. Historical opt-in capture, slash differential and extension
   tests that expect the old checkout cannot run as-is. They are not sources
   for new performance comparisons.
-- **Pending approval (`bd-ermhq`):** the five excluded collections below
-  are not inputs to the validated manifest. They still affect the entry scan.
+- **Removed (`45a8c7094`):** the five collections excluded from the validated
+  manifest. The entry scan was refreshed in the same commit. Steps 1–3 below
+  record the original procedure, not pending work.
 - **Keep:** native regression tests, fuzz seeds, the catalog and license,
   and versioned benchmark fixtures and results. Verify the post-removal tree
   with `scripts/verify_local.sh` without a local TypeScript installation.
@@ -578,34 +579,33 @@ and other agents' changes untouched.
 
 ## Scope reset — what this plan now does
 
-### Priority order
+### Priority order at the scope reset
+
+For current status, see the [fork scope of record](README.md#near-term-priorities).
 
 1. **Workflow benchmark** — compare optimized Rust Pi with the owner's TypeScript setup on
    equivalent work. Use the workload and metrics in [Near-term priorities](README.md#near-term-priorities);
    do not claim a win from historical numbers or a Rust-only run.
-2. **No plugin host** — validate that neither normal discovery nor an explicit CLI option
-   can execute third-party Pi extensions, while selected built-ins and MCP still work.
-   This is a target, not the current runtime behavior.
+2. **No plugin host** — the executable cutover landed (`bd-t0nur`, `bd-s9d4g`).
+   Neither discovery nor an explicit CLI option loads third-party Pi extensions.
+   This restriction does not apply to separately instantiated Rust SDK sessions.
 3. **Anchored edits** — native already; validate against the real anchored read→edit→
    chained-anchor workflow rather than adding new machinery.
 4. **Lossless fold acceptance** — implementation landed: Session-format v4 fold work in
    `c66998b90` plus follow-up coverage/recovery and ACP/handoff commits through
-   `4b70ac8bc`. Acceptance is the remaining work: close the open follow-up beads
-   (bd-wbg2d stays open on coverage/validation; bd-wiw80, bd-fnr9n, bd-ypckp, bd-3ndcr,
-   bd-8ke1x) and run the authoritative `scripts/verify_local.sh` gate before any "done"
-   claim. The historical fold design below is not an outstanding work order.
+   `4b70ac8bc`. The recovery and UI follow-ups `bd-fnr9n`, `bd-ypckp`, `bd-3ndcr`
+   and `bd-8ke1x` closed. Keep `bd-wbg2d` open while `bd-wiw80` remains unresolved.
 5. **Freeze/retire generic plugin hosting** — a scope declaration plus beads, not deletion.
    Rule 1 requires written permission for any file removal, so this lane starts by freezing
    new work in `src/extensions*`, `src/extension_*`, `src/hostcall_*`, `src/pi_wasm.rs`,
    extension discovery in `src/resources.rs`/`src/package_manager.rs`, and the marketplace
-   subcommands in `src/cli.rs` (bd-t0nur, open). `src/mcp*`, skill/prompt/theme roots, and
+   subcommands in `src/cli.rs`. `src/mcp*`, skill/prompt/theme roots, and
    `src/eval` are explicitly **not** part of this lane.
-6. **Retire embedded jq/SQLite reads** per owner decision bd-9hsvm; preserve their sources and
-   fixtures as historical records. Completion still requires the main-checkout gate and landing.
-7. **Record accepted losses** one line each, so "not implemented" is a decision rather than an
-   unnoticed gap (bd-irs7t, open).
+6. **Retire embedded jq/SQLite reads** — landed in `fc1e1cb3a` (`bd-9hsvm`).
+7. **Record accepted losses** — see the [scope decisions](README.md#out-of-scope)
+   for what was deliberately left out (`bd-irs7t`).
 
-### Embedded jq/SQLite reads — owner-approved retirement, landing pending
+### Embedded jq/SQLite reads — retired
 
 Lineage: authored upstream by another author (`8d385764c` bounded native jq queries, `184b01548`
 SQLite snapshots), unrelated to hashline-edit/fold/ast-grep/MCP/subagents. The owner approved
@@ -621,8 +621,9 @@ are removed. `fsqlite` remains for SQLite sessions and other native consumers; t
 0.6.0 candidate pin is preserved, with resource/build-size impact still unmeasured.
 
 Plain files, JSON/JSONL as text, hash-anchored reads/edits and SSH reads remain supported.
-This is a source integration checkpoint, not a merged retirement, a full-gate pass or a
-performance result. The former query-platform issues remain open until cited landing evidence.
+`tests/tools_conformance.rs` checks that query selectors return `READ_QUERY_RETIRED`
+without modifying the source. The landing commit `fc1e1cb3a` records a seven-lane
+local gate pass on the reviewed working tree, not a performance result.
 
 **Do not** relax the former `RLIMIT_AS` guard or build a replacement launcher to resurrect
 this retired capability.

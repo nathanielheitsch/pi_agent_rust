@@ -1,6 +1,8 @@
 ## Legacy pi‑mono Extension Runner (Pinned)
 
-This document pins the **exact legacy environment** used for extension reference captures and lists the **commands** to reproduce runs.
+> **Historical capture environment.** These commands depend on
+> `legacy_pi_mono_code/pi-mono`, removed in `83683f25a`. For new workflow
+> comparisons, use the [external Pi release benchmark](fork/headless-rpc-benchmark.md).
 
 ---
 

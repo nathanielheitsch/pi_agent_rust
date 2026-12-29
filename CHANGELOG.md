@@ -1,6 +1,9 @@
 # Changelog
 
-All notable changes to **pi_agent_rust** are documented here.
+> **Upstream history.** The release labels and links below refer to upstream,
+> not this fork. This fork publishes no release feed. Distribution uses an
+> external Homebrew formula, and the local quality gate is
+> `scripts/verify_local.sh`. DSR, RCH and strict parity certification are retired.
 
 Versions marked **Release** have published binaries on
 [GitHub Releases](https://github.com/Dicklesworthstone/pi_agent_rust/releases).

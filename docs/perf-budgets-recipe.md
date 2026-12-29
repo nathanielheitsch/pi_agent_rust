@@ -1,5 +1,11 @@
 # Perf Budgets Recipe — DSR hidden contracts
 
+> **Historical upstream recipe.** Do not run these commands in this fork.
+> They assume the upstream RCH fleet and a vendored TypeScript checkout
+> removed in `83683f25a`. Use `scripts/verify_local.sh` for quality checks and
+> the [external Pi release benchmark](fork/headless-rpc-benchmark.md) for
+> current workflow comparisons.
+
 This document is the operator-facing reference for every hidden contract
 of the DSR perf recipe that produces
 `tests/perf/reports/budget_summary.json`. It exists because

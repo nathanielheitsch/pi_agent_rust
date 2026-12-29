@@ -7,28 +7,21 @@
 > repository. Quality work runs through `scripts/verify_local.sh`. Retained as a
 > record of the upstream contract; not instructions.
 
-This repo ships:
+The upstream distribution included:
 - A crates.io package: `pi_agent_rust` (Cargo `[package].name`)
 - A library crate: `pi` (Cargo `[lib].name`)
 - A binary: `pi` (Cargo `[[bin]].name`)
 
-## Binding release authority
+## Historical release authority
 
-As of 2026-08-26, Doodlestein Self-Releaser (DSR) is the **only** authorized
-quality, cross-platform build, packaging, signing, publication, and release
-verification path for this repository. GitHub Actions is permanently disabled
-and must never be enabled, dispatched, rerun, cancelled, or cited as evidence.
+On 2026-08-26 upstream designated Doodlestein Self-Releaser (DSR) as its
+only authorized path for quality checks, cross-platform builds, packaging,
+signing, publication and verification. The registered `pi_agent_rust` recipe
+below describes that process. It does not apply to this fork.
 
-Any later description of an automated `.github/workflows/*` lane is retained
-only as historical design context. It is non-authoritative and must not be
-executed. The canonical operational path is the DSR lane in this document,
-using the registered `pi_agent_rust` recipe.
-
-Repository enforcement: GitHub Actions was switched off at the repository
-level on 2026-09-01 (`gh api repos/Dicklesworthstone/pi_agent_rust/actions/permissions`
-now reports `"enabled": false`), so the retained workflow files cannot run on
-push, tag, schedule, or dispatch even though their `on:` triggers are still
-written. Do not re-enable it.
+Upstream disabled GitHub Actions on 2026-09-01. The retained workflow
+definitions are historical design records only. Do not enable, dispatch,
+rerun, cancel or cite those workflows as evidence.
 
 ### Registering the quality recipe on a new host
 

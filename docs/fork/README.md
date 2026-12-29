@@ -324,26 +324,33 @@ fold; a short session may have nothing to fold.
 
 ## Out of scope
 
-- **A generic third-party plugin system as a product.** QuickJS extension realm, extension
-  marketplace/index/license/scoring pipeline, `--extension`/`--extension-policy` plumbing,
-  extension auto-discovery, and hostcall capability surface. The owner wants only selected
-  plugin-inspired behaviors as native features, not this system. Executable-source
-  cutover is accepted on the cited source, default gate, named MCP probe, and
-  reconciled executable documentation (`bd-t0nur` / `bd-s9d4g` closed).
-  Independently instantiated SDK hosting is separate, not a hidden executable loader.
-- **A bundled TypeScript extension set.** Verdict "C" below (keep as bundled TS) is retired:
-  bundled TS hosting is not a product the owner wants.
-- **pi-crew and pi-cross-session.** Orchestration lives outside this repository; no peer
-  channel is wanted. Accepted losses on the record; reopenable by owner decision.
-- **Advisor council, i18n catalogs, tool-display protocol, distill renderer, model-request
-  wrapper, web-search provider breadth, browser doctor.** Accepted losses unless the owner later
-  names them.
-- **Embedded jq/SQLite query execution in `read`.** Retired by the owner under bd-9hsvm.
-  Its query-only source modules and historical fixtures remain in the tree but are not
-  compiled or dispatched. `read` keeps plain files, documents, hashline reads, and SQLite
-  session persistence; explicit structured-query selectors are rejected. See
-  `IMPLEMENTATION_PLAN.md` for the retirement record. The former query-platform bugs
-  bd-ryy6r and bd-50f9n retire with this capability and remain open until cited merged evidence.
+The 2026-11-28 scope reset selected native behaviors, not packages. An installed
+or configured package is not a requirement. These omissions are intentional
+(`bd-irs7t`); the historical porting plan below does not put them back in scope.
+
+| Not part of the executable | What that means |
+| --- | --- |
+| Generic third-party plugin hosting | No discovery, `--extension` flags, hostcalls for plugins or marketplace. Embedders can still opt in through the [Rust SDK](../sdk.md). |
+| Bundled TypeScript extensions | The earlier “C” option is retired. Skills, prompts and themes load as declarative resources. |
+| `pi-crew` | Team orchestration lives outside this repository. |
+| `pi-cross-session` | No peer messaging channel between Pi sessions. |
+| Advisor council | No bundled multi-model advisory workflow. |
+| `pi-extensions-i18n` | No extension translation catalogs. |
+| `pi-extensions-tool-display` | The native UI renders tool results without the extension display protocol. |
+| `pi-distill` | No extension-specific transcript renderer. |
+| `pi-model-request` | Native providers do not require the extension request wrapper. |
+| Web-search provider breadth | Native web search does not aim to reproduce the entire provider catalog. |
+| Browser doctor and Electron hosting | The native browser tool is separate from the extension’s diagnostics and Electron integration. |
+
+The executable cutover (`bd-t0nur`, `bd-s9d4g`) was verified with the local gate
+and a separate native MCP probe. It did not remove QuickJS from the `eval` tool.
+
+**Structured queries in `read`.** Commit `fc1e1cb3a` retired embedded jq and
+SQLite query execution (`bd-9hsvm`, `bd-ryy6r`, `bd-50f9n`). The old worker
+sources remain on disk but are not compiled. Explicit query selectors return
+`READ_QUERY_RETIRED`; ordinary file, document and hash-anchored reads still work.
+This change does not affect SQLite session persistence. See the
+[read documentation](../tools/read-documents.md).
 
 ## Method for everything below this line
 

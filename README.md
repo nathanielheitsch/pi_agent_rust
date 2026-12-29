@@ -25,19 +25,10 @@
   <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen" alt="No Unsafe Code">
 </p>
 
-```bash
-# Install: this fork is distributed through Homebrew.
-brew install <your-tap>/pi
-
-# Or build and install from source.
-cargo install --path .
-```
-
-> **Fork status.** This repository is a fork of the upstream Pi Rust port. It
-> publishes no release feed and runs no build pipeline: the in-tree `install.sh`,
-> `uninstall.sh`, and `pi self-update` resolve upstream artifacts that this fork
-> does not produce, so use Homebrew (or a source install) for upgrades. Quality
-> work runs through `scripts/verify_local.sh`. See [Installation](#installation).
+> **Installing this fork?** Use the owner's Homebrew formula or build from
+> source. The upstream installer does not install this fork. `pi self-update`
+> reports the package manager; it does not replace the binary. See
+> [Installation](#installation).
 
 ---
 
@@ -230,9 +221,9 @@ If you want full details, see:
 
 | Feature | Pi (Rust) | Typical TS/Python CLI |
 |---------|-----------|----------------------|
-| **Startup** | Native single-binary path (Fresh `v0.3.0` measurement pending; pre-v0.3.0 criterion: ~5-7ms p95 version, ~12-15ms help; see `tests/perf/reports/budget_summary.json` `startup_version_p95` and `startup_full_agent_p95`) | Runtime-dependent |
-| **Binary size** | Size-budgeted release profile (LTO, strip, `opt-level = "z"`); the `binary_size_release` budget and its latest stripped-artifact measurement are reported in [Current Evidence State](#current-evidence-state), never promoted here until claim readiness is `ready` | Runtime-dependent |
-| **Memory (idle)** | Bounded-resource design; the `idle_memory_rss` budget and its latest release-binary measurement are reported in [Current Evidence State](#current-evidence-state) (`docs/perf-budgets-recipe.md` defines the canonical 5-measurement taxonomy) | Runtime-dependent |
+| **Startup** | Single native executable. See [time to an editable prompt](docs/fork/README.md#saved-workflow-checkpoint--2026-12-27). | Runtime-dependent |
+| **Binary size** | The `release` profile uses LTO, stripping and `opt-level = "z"` to prioritize size. | Runtime-dependent |
+| **Memory (idle)** | See the [terminal and multi-session measurements](docs/fork/long-session-performance.md) for the workloads tested. | Runtime-dependent |
 | **Streaming** | Native SSE parser | Library-dependent |
 | **Tool execution** | Process tree management | Basic subprocess |
 | **Sessions** | JSONL with branching | Varies |
@@ -294,12 +285,10 @@ The terminal UI uses rich_rust for all output formatting, providing the same vis
 
 ### 1. Install
 
-```bash
-# From a Homebrew tap (the supported distribution route for this fork)
-brew install <your-tap>/pi
+For Homebrew, follow [Installation](#installation). To install from a local checkout:
 
-# Or from source
-cargo install --path .
+```bash
+cargo install --locked --path . --bin pi
 ```
 
 Source builds need the nightly pinned in `rust-toolchain.toml`. Homebrew's
@@ -310,10 +299,9 @@ install rustup and let it resolve the pin, or prefix explicitly:
 PATH="$HOME/.rustup/toolchains/nightly-2026-08-31-aarch64-apple-darwin/bin:$PATH" cargo install --path .
 ```
 
-The in-tree `install.sh`/`uninstall.sh` fetch release assets from the **upstream**
-repository and cannot resolve artifacts this fork publishes (it publishes none).
-If you already have the original TypeScript `pi` installed, decide yourself
-whether Rust Pi owns the `pi` command name and whether to keep `legacy-pi`.
+If you also use TypeScript Pi, check `type -a pi` before installing. Both
+programs use the same executable name. This fork does not migrate or rename
+your existing installation.
 
 ### 2. Configure API Key
 
@@ -680,7 +668,7 @@ capability-gated host connectors. The normal executable does not load them:
   - `.js/.ts/.mjs/.cjs/.tsx/.mts/.cts` run directly in embedded QuickJS (no descriptor conversion).
   - `*.native.json` loads the native-rust descriptor runtime.
   - One session currently uses one runtime family at a time (JS/TS or native descriptor).
-- Cold/warm extension load paths are instrumented; fresh `v0.3.0` measurements are pending
+- Instrumentation for cold and warm extension loads in the library runtime
 - Node API shims for `fs`, `path`, `os`, `crypto`, `child_process`, `url`, and more
 - Capability-based security: extensions call explicit connectors (`tool/exec/http/session/ui`) with audit logging
 - Command-level exec mediation: dangerous shell signatures are classified and blocked before spawn, with redacted denial alerts and mediation ledger entries
@@ -835,100 +823,25 @@ From:
 
 ### Homebrew (supported route for this fork)
 
-```bash
-brew install <your-tap>/pi
-brew upgrade pi
-```
-
-This fork publishes no GitHub releases, so `pi self-update` only reports how the
-binary is managed; upgrades come from the package manager that owns it.
+Use the fully qualified formula name from the owner’s external Homebrew tap
+with `brew install` and `brew upgrade`. The formula is not part of this checkout.
+This fork publishes no release feed. `pi self-update` only reports how the
+binary is managed.
 
 ### Build from source
 
 ```bash
 # Needs the nightly pinned in rust-toolchain.toml (rustup resolves it automatically).
-cargo install --path .
+cargo install --locked --path . --bin pi
 ```
 
-### The inherited curl installer (upstream artifacts only — not functional here)
+Check which executable your shell resolves with `type -a pi`, then run
+`pi --version` and `pi --help`.
 
-`install.sh` and `uninstall.sh` are inherited from the upstream repository and
-fetch release assets published there. Against this fork they cannot resolve any
-artifact, so they are documented below as the upstream contract — kept for the
-migration and completion behavior they implement — not as a route to install
-this fork.
-
-```bash
-# Upstream usage, recorded for reference
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/pi_agent_rust/main/install.sh?$(date +%s)" | bash
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/pi_agent_rust/main/install.sh?$(date +%s)" | bash -s -- --yes --easy-mode
-```
-
-The installer is idempotent and supports a migration path from TypeScript Pi:
-- Detect existing TS `pi` command
-- Prompt to install Rust Pi as canonical `pi`
-- Preserve old CLI behind `legacy-pi`
-- Record state for clean uninstall/restore
-
-Notable installer flags:
-- `--offline [TARBALL]`: enforce offline mode; optional local artifact path (`.tar.gz`, `.tar.xz`, `.zip`, or raw binary)
-- `--artifact-url`: force a specific release artifact URL
-- `--checksum` / `--checksum-url`: override checksum source for explicit artifacts
-- `--sigstore-bundle-url`: override the optional Sigstore bundle URL used by
-  `cosign verify-blob`; set both `COSIGN_IDENTITY_RE` and
-  `COSIGN_OIDC_ISSUER` to the trusted signer policy (there is deliberately no
-  GitHub Actions identity default)
-- `--completions auto|off|bash|zsh|fish`: force shell completion install target (`off` is equivalent to `--no-completions`)
-- `--no-completions`: disable completion installation
-- `--no-agent-skills`: skip automatic installation of the `pi-agent-rust` skill into `~/.claude/skills/` and `~/.codex/skills/`
-- `--no-verify`: skip checksum + signature verification (testing only)
-- `--artifact-url` without `--version` uses a synthetic tag for release mode only; if artifact download fails, install exits instead of attempting source fallback
-- Installer honors `HTTPS_PROXY` / `HTTP_PROXY` for all network fetches
-
-Historical upstream installers also bundled a `pi-agent-rust` skill for Claude Code
-and Codex CLI. This fork has retired those in-tree skill assets; their old RCH,
-per-agent cache, and installer-gate instructions are not supported development guidance.
-Use `AGENTS.md` and [Development](docs/development.md) for this fork's workflow.
-
-The retained `tests/installer_regression.sh` and `scripts/skill-smoke.sh` sources
-describe the inherited installer behavior. They are historical diagnostics, not
-lanes of `scripts/verify_local.sh` or acceptance criteria for Homebrew distribution.
-
-### Distribution Compatibility Contract (Packaging/Invocation Scope)
-
-Inherited from upstream and retained as the packaging contract its installer
-implements. It describes what an installer *would* ship; this fork ships nothing,
-so treat it as a specification, not a description of current distribution.
-
-For migration adoption, packaging and invocation compatibility follows this contract:
-
-- This section covers packaging and invocation behavior only. Historical
-  drop-in/parity artifacts do not define the current product or release gate.
-  Current compatibility statements must name the concrete behavior they cover.
-
-- Canonical executable name is `pi` across release assets and installer-managed installs.
-- Installer-managed installs also create an `rpi` compatibility launcher when no conflicting `rpi` command already exists on your PATH.
-- Existing TypeScript `pi` installs can be migrated in place; the prior command is preserved as `legacy-pi`.
-- If you keep TypeScript `pi` as canonical (`--keep-existing-pi`), Rust Pi is installed as `pi-rust`.
-- On Apple Silicon, the installer prefers the native arm64 artifact even when launched from a Rosetta-translated shell.
-- Version-pinned installs are supported via `install.sh --version vX.Y.Z` for deterministic rollouts.
-- Upstream releases ship each platform archive with a same-name `.sha256` sidecar
-  for integrity validation. The v0.3.0 release predates that contract and
-  ships an aggregate `SHA256SUMS` instead; the installer verifies the
-  per-asset sidecar first and falls back to `SHA256SUMS` only when the
-  sidecar is absent.
-
-Representative smoke checks:
-
-```bash
-# Canonical command should exist and execute
-command -v pi
-pi --version
-pi --help >/dev/null
-
-# If a TS migration was performed, legacy command remains available
-command -v legacy-pi && legacy-pi --version
-```
+The inherited `install.sh` and `uninstall.sh` target upstream installations.
+Do not use them for this fork. Their migration, alias and restore behavior
+does not apply to Homebrew or Cargo installs. The installer regression and
+skill smoke scripts are historical diagnostics, not local quality checks.
 
 ### Source builds
 
@@ -960,12 +873,10 @@ To shell out to `rg`/`fd` instead (debugging escape hatch), set
 
 ### Uninstall
 
-```bash
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/pi_agent_rust/main/uninstall.sh" | bash
-```
-
-By default, uninstall removes installer-managed Rust binaries/aliases and skill directories,
-then restores a migrated TypeScript `pi` if one was preserved.
+Use `brew uninstall` with the same formula name you installed. For a Cargo
+install, check `cargo install --list` for `pi_agent_rust` and run
+`cargo uninstall pi_agent_rust`. The package name differs from the `pi`
+executable. A local `cargo build` alone does not install a package.
 
 ---
 
@@ -2223,7 +2134,7 @@ CLI tools have different performance requirements than servers or GUI applicatio
 | Application runtime bootstrap | Required | Not required |
 | Application module loading | Commonly dynamic | Ahead-of-time linked Rust code |
 | JIT warmup | Runtime-dependent | Not used |
-| Current release timing | Not measured here | Fresh `v0.3.0` measurement pending |
+| Measured startup | [TypeScript baseline](docs/fork/headless-rpc-benchmark.md) | [Development build results](docs/fork/long-session-performance.md) |
 
 Current comparative timing numbers are intentionally omitted until a fresh,
 provenance-matched benchmark run is available.
@@ -2309,61 +2220,24 @@ the FrankenSQLite cutover). This fork publishes no release, so measure a local
 builds keep heavyweight extras opt-in; use `--features full` when you need the
 image, clipboard, wasm, jemalloc, and syntax-highlighting extras in one build.
 
-The `dist` profile is what a published binary would use: it inherits every
-setting above and sets `opt-level = 3`, so it is faster and larger than a
-`release` build. The `48.0 MiB` budget measures the `release` profile.
+The local `dist` profile inherits `release` settings but uses `opt-level = 3`.
+Name the profile when reporting a size or timing result.
 
 ### Benchmark Evidence vs Shipping Artifacts
 
-Pi separates performance evidence artifacts from distributable release artifacts:
+The [workflow measurements](docs/fork/long-session-performance.md) compare
+specific builds, inputs and machines. They do not measure live inference or
+establish a general speedup. For a new comparison, follow the
+[external Pi benchmark procedure](docs/fork/headless-rpc-benchmark.md).
 
-- **Benchmark evidence artifacts** (PERF-3X and certification inputs) are produced by
-  `scripts/perf/orchestrate.sh` and `scripts/bench_extension_workloads.sh`, and must carry
-  run provenance (`correlation_id`) plus profile labels (for example `build_profile=perf`).
-- **Shipping artifacts** (end-user binaries) are built with the Cargo `dist` profile
-  (`release` with `opt-level = 3`) and distributed via GitHub Releases + installer paths.
+The upstream budget and certification reports are historical. They do not
+describe a release of this fork.
 
-Policy implication: release/size artifacts alone are not valid evidence for global performance
-claims. Performance claims must cite benchmark evidence bundles with reproducible provenance.
-See `docs/testing-policy.md` and `docs/releasing.md` for normative policy details.
+### Historical evidence snapshots
 
-Current checked-in performance evidence state:
-- Run output: `tests/perf/reports/` (budget_summary.json, PERF_BUDGETS.md)
-- Current budget summary (generated 2026-09-21 from source `9c887d33`; no run
-  id, no correlation id, `strict_mode` false): `19` declared budgets, of which
-  `0` PASS, `0` FAIL and `19` NO_DATA. Header and per-budget `budget_results`
-  rows now agree, and they agree on this: the tree carries no performance
-  measurements at all. Claim readiness is `blocked`,
-  `performance_claims_authorized` is false, and the blocking reason codes are
-  `budget_data_missing`, `ci_budget_data_missing`, `correlation_id_missing`,
-  `data_contract_failure`, `run_id_missing` and `strict_mode_disabled`.
-  Counts are value-bound to the artifact:
-  *(from tests/perf/reports/budget_summary.json; no performance claim)*
-- Before spending time on a definitive refresh, run
-  `python3 scripts/perf/preflight_budget_inputs.py` to list missing budget
-  inputs, expected artifact paths, and RCH-only refresh commands.
-- Orchestrated perf runs also write
-  `results/perf_budget_preflight_before_refresh.json` before any
-  `budget_summary.json` refresh and `results/perf_artifact_staging_manifest.json`
-  after collection. The staging manifest records each required artifact's source
-  path, RCH remote-source prefix when supplied via `PERF_REMOTE_TARGET_DIR`,
-  retrieved local path, schema, size, mtime, checksum, and explicit blocker
-  status.
-- Perf evidence cache entries live under
-  `PERF_EVIDENCE_CACHE_DIR` (default:
-  `$CARGO_TARGET_DIR/perf/evidence_cache`) with schema
-  `pi.perf.evidence_cache.v1`. Preflight and staging may reuse cached evidence
-  only when the entry's schema, command, git commit, build profile, run
-  ID/correlation ID, host/toolchain provenance, checksum, and TTL validate; reused
-  artifacts are labeled `source_kind=cache`/`evidence_source=cache` in the JSON
-  outputs. Override the cache lifetime with
-  `PI_PERF_EVIDENCE_CACHE_TTL_HOURS`.
-- `env_fingerprint.json` records cgroup-aware host topology with schema
-  `pi.perf.host_topology_fingerprint.v1`: cgroup v2 CPU quota, cpuset size,
-  memory limits, NUMA node count, caveats, and a constrained `budget_profile`
-  for containerized hosts.
-- Regenerate the perf evidence bundle before adding release-facing speed,
-  throughput, memory, or startup numbers to this README.
+The [upstream budget report](#historical-upstream-budget-report) and the
+following results describe different source revisions. They are not tasks
+to rerun for this fork.
 
 - Full-suite gate at its latest regeneration (`2026-08-04`): `17/20` gates passed with `12/14` blocking gates. The `ext_must_pass` blocker is now substantive rather than staleness-only: the `2026-08-17` regeneration recorded `206/208` with two marckrenn-pi-sub family failures (tracked for remediation), alongside the practical-finish checkpoint *(from tests/full_suite_gate/full_suite_verdict.json; historical snapshot)*
 - Unified evidence bundle, as regenerated `2026-08-28`: `30` total sections, `18` present, `12` missing, `0` invalid (bundle verdict: `partial`) *(from tests/evidence_bundle/index.json; historical snapshot)*
@@ -2375,17 +2249,10 @@ Current checked-in performance evidence state:
 
 ### Quality and benchmark authority
 
-Use `scripts/verify_local.sh` for day-to-day validation, and regenerate these
-artifacts from the source revision you are reporting on:
-
-- `tests/perf/reports/phase1_matrix_validation.json`
-- `tests/full_suite_gate/full_suite_verdict.json`
-- `tests/full_suite_gate/certification_verdict.json`
-- `tests/full_suite_gate/extension_remediation_backlog.json`
-
-A run is evidence only when its artifact names the source commit it measured.
-Historical artifacts and retired-pipeline outputs are records, not proof of the
-current revision.
+Run `scripts/verify_local.sh` to validate this fork. A passing gate is not a
+performance measurement. For benchmark results, record the source commit,
+profile, workload and measurement method. Do not regenerate upstream
+certification artifacts to validate a local change.
 
 ### Extension Workload Hotspot Profiling
 
@@ -2696,12 +2563,10 @@ multi-agent runs, see [docs/swarm-operations-runbook.md](docs/swarm-operations-r
 
 ### Claim-Integrity Gates for Performance Reporting
 
-Pi's perf pipeline includes strict evidence checks so global speed claims cannot be based on partial or stale data.
-
-**v0.3.0 performance-claim status: NOT authorized.** Its checked-in
-`pi.perf.budget_summary.v2` artifact is an explicit blocked/NO_DATA result, so
-this release may ship only without quantitative or global performance claims.
-That blocked state is not a passing benchmark result.
+**Historical v0.3.0 program.** The upstream checks below explain how to read
+the archived reports. They are not the local gate or a release checklist for
+this fork. The checked-in `pi.perf.budget_summary.v2` result is blocked
+(`NO_DATA`); it does not authorize a performance claim.
 
 - `scripts/perf/orchestrate.sh` generates artifacts tied to a shared `correlation_id` for the same run.
 - `scripts/e2e/run_all.sh` validates required schemas, freshness, and `correlation_id` alignment before considering claims valid.
@@ -2743,9 +2608,9 @@ closed to the compiled allocator and includes a fallback reason in artifacts.
 
 ### Memory Usage
 
-Rust's ownership model avoids a garbage-collected application runtime. Current
-memory figures are intentionally withheld until the `v0.3.0` evidence inputs
-are regenerated with matching source and run provenance.
+The [saved workflow checkpoint](docs/fork/README.md#saved-workflow-checkpoint--2026-12-27)
+reports idle memory for one interactive session and combined physical footprint
+for 20 long sessions. These are different measurements, not interchangeable estimates.
 
 ### Streaming Architecture
 
@@ -2924,7 +2789,7 @@ environment with no ambient OS access:
 1. **No Node/Bun required**: QuickJS + Pi-provided shims for common Node APIs
 2. **Capability-based security**: each host connector call is policy-checked and logged
 3. **Conformance-tested**: status is tracked in `docs/ext-compat.md` and `tests/ext_conformance/reports/pipeline/`
-4. **Measured load paths**: cold and warm extension loads are instrumented; fresh release measurements are pending
+4. **Load instrumentation**: embedders can measure cold and warm extension loads.
 
 Within an explicitly instantiated library runtime, legacy entrypoint handling is automatic:
 - Existing `.js/.ts` extensions run directly (no manual conversion step).
@@ -2979,7 +2844,7 @@ A: By default, each session is a JSONL v3 file with message entries, parent refe
 A: Memory safety is non-negotiable for a tool that executes arbitrary commands. The project does not trade that policy for performance.
 
 **Q: How do I extend Pi?**
-A: Pi has a full extension system with two runtime families: JS/TS entrypoints run in embedded QuickJS, and `*.native.json` descriptors run in the native-rust descriptor runtime. Both are capability-gated and audited through the same policy system. One session uses one runtime family at a time. Extensions can register tools, slash commands, event hooks, flags, and custom providers. See [EXTENSIONS.md](docs/planning/EXTENSIONS.md) for details. For built-in tool changes, implement the `Tool` trait in `src/tools.rs`.
+A: Configure MCP servers, skills, prompt templates or themes. The CLI does not discover or run third-party Pi plugins. Rust embedders can opt into [extension APIs](#extensions-retained-library-apis-not-the-normal-cli) through the [SDK](docs/sdk.md).
 
 **Q: Why isn't X feature included?**
 A: Pi focuses on core coding assistance, and the default tool set reflects that. Browser automation, desktop control, image analysis/generation, and text-to-speech exist as settings-gated tools (`browser`, `computer`, `inspect_image`, `generate_image`, `tts`) so they cost nothing in the model's schema unless you turn them on. Anything beyond that is out of scope; use specialized tools.
@@ -2994,7 +2859,7 @@ A: Yes. Create a `models.json` file in `~/.pi/agent/` or `.pi/` with entries spe
 A: Pi maintains a SQLite session metadata index sidecar with WAL/lock handling and stale-index reindexing. When you run `pi -c`, it queries that index for the most recently modified session whose working directory matches your current project, including JSONL sessions and configured SQLite-backed sessions. This avoids scanning the filesystem on every resume.
 
 **Q: What happens if an extension tries to access something dangerous?**
-A: Every hostcall from an extension is checked against the active capability policy before execution. Dangerous capabilities (`exec`, `env`) are denied by default under `safe` and `balanced` unless explicitly opted in (for example via `PI_EXTENSION_ALLOW_DANGEROUS=1`), and are available under `permissive`. For `exec`, Pi then applies command mediation before spawn: it classifies command+arg signatures and blocks critical classes by default (for example recursive delete, disk/device write, reverse shell), with strict/safe policy able to block high-tier classes as well (for example shutdown, process-kill, credential-file modification). Denied calls return errors to the extension Promise path, and denial events are recorded in redacted security-alert and exec-mediation audit artifacts. Sensitive env keys (API keys/tokens/secrets) remain filtered. If behavior escalates, you can kill-switch that extension into quarantined `killed` state immediately or force compatibility-lane routing as a containment step while investigating.
+A: These controls belong to the retained library extension runtime, which a normal `pi` launch does not host (see [retained extension APIs](#extensions-retained-library-apis-not-the-normal-cli)). Within that runtime, every hostcall is checked against the active capability policy before execution. Dangerous capabilities (`exec`, `env`) are denied by default under `safe` and `balanced` unless explicitly opted in (for example via `PI_EXTENSION_ALLOW_DANGEROUS=1`), and are available under `permissive`. For `exec`, Pi then applies command mediation before spawn: it classifies command+arg signatures and blocks critical classes by default (for example recursive delete, disk/device write, reverse shell), with strict/safe policy able to block high-tier classes as well (for example shutdown, process-kill, credential-file modification). Denied calls return errors to the extension Promise path, and denial events are recorded in redacted security-alert and exec-mediation audit artifacts. Sensitive env keys (API keys/tokens/secrets) remain filtered. If behavior escalates, you can kill-switch that extension into quarantined `killed` state immediately or force compatibility-lane routing as a containment step while investigating.
 
 **Q: Does Pi work with self-hosted or proxied LLMs?**
 A: Yes. Point any provider at a custom base URL via `models.json`. Pi normalizes URL paths per API type and applies compatibility overrides for field-name and feature differences. This works with vLLM, Ollama, LiteLLM, and similar OpenAI-compatible servers.
@@ -3006,8 +2871,8 @@ A: Yes. Point any provider at a custom base URL via `models.json`. Pi normalizes
 | Feature | Pi | Claude Code | Aider | Cursor |
 |---------|-----|-------------|-------|--------|
 | **Language** | Rust | TypeScript | Python | Electron |
-| **Startup** | Fresh comparative measurement pending | Not measured here | Not measured here | Not measured here |
-| **Memory** | Fresh comparative measurement pending | Not measured here | Not measured here | Not measured here |
+| **Startup** | [Workflow results](docs/fork/long-session-performance.md) | Not measured here | Not measured here | Not measured here |
+| **Memory** | [Workflow results](docs/fork/long-session-performance.md) | Not measured here | Not measured here | Not measured here |
 | **Providers** | 11 native provider implementation modules + OpenAI-compatible presets | Anthropic | Many | Many |
 | **Tools** | 36 built-in (19 in the default `--tools` list) | Many | File-focused | IDE-integrated |
 | **Sessions** | JSONL tree | Proprietary | Git-based | Proprietary |
@@ -3237,18 +3102,24 @@ MIT License (with OpenAI/Anthropic Rider). See [LICENSE](LICENSE) for details.
 
 ## Current Evidence State
 
-> **STATUS: UNMEASURED.** `claim_readiness.status = "blocked"`,
+For measurements of this fork, see the [saved workflow checkpoint](docs/fork/README.md#saved-workflow-checkpoint--2026-12-27)
+and [long-session results](docs/fork/long-session-performance.md). Those experiments
+do not populate the older budget report below.
+
+### Historical upstream budget report
+
+> **Budget status: UNMEASURED.** `claim_readiness.status = "blocked"`,
 > `performance_claims_authorized = false`. The checked-in budget summary was
 > regenerated on 2026-09-21 from source `9c887d33` and contains no
 > measurements whatsoever: of `19` declared budgets, `0` PASS, `0` FAIL and
 > `19` NO_DATA.
-> *(from tests/perf/reports/budget_summary.json; no performance claim)*
+> *(from tests/perf/reports/budget_summary.json; historical snapshot)*
 
 Earlier revisions of this section reported four passing budgets — binary size,
 idle memory, complex extension cold-load, event dispatch — carried over from a
 v0.3.0 run. Those figures are not in the artifact this section cites, so they
-are not repeated here. Until a strict run lands, treat pi's performance as
-unmeasured rather than as good or bad.
+are not repeated here. `NO_DATA` describes the report, not the absence of
+independent fork measurements.
 
 | Budget | Status | Why |
 |---|---|---|
@@ -3272,7 +3143,7 @@ unmeasured rather than as good or bad.
 | `binary_size_release` | NO_DATA | also fails its data contract: no measurement control captured |
 | `protocol_parse_p99` | NO_DATA | benchmark lineage incomplete |
 
-Of the 19, 14 are CI-enforced and none of those has data. Blocking reason
+The upstream CI policy covered 14 of the 19 budgets. None had data. Blocking reason
 codes: `budget_data_missing`, `ci_budget_data_missing`,
 `correlation_id_missing`, `data_contract_failure`, `run_id_missing`,
 `strict_mode_disabled`.
@@ -3290,40 +3161,6 @@ budget are in [`tests/perf/reports/PERF_BUDGETS.md`](tests/perf/reports/PERF_BUD
 which *is* generated from the summary. The recipe and its hidden contracts are
 in [`docs/perf-budgets-recipe.md`](docs/perf-budgets-recipe.md).
 
-### Keeping this section honest
-
-This table is written by hand. It previously carried an "(auto-generated)"
-label with no generator behind it, which is how it spent a month advertising
-four passing budgets that the artifact did not contain. The label is gone, and
-`scripts/check_readme_evidence_freshness.py` now binds every row above to the
-artifact's status for that budget and fails on any disagreement. Run it after
-any refresh:
-
-```bash
-# 1. Check what measurement inputs are missing before spending a build on them
-python3 scripts/perf/preflight_budget_inputs.py
-
-# 2. Build the binary you will measure (the perf harness expects a release build)
-cargo build --release
-
-# 3. Generate the canonical measurement artifacts
-python3 scripts/perf/measure_idle_memory.py
-python3 scripts/perf/measure_binary_size.py --no-build
-python3 scripts/perf/run_ext_cold_load_complex.py
-python3 scripts/perf/run_event_dispatch_scenario.py
-
-# 4. Regenerate budget_summary.json and PERF_BUDGETS.md. This is the
-#    generator; scripts/perf/render_perf_budgets_md.py is a stale duplicate
-#    that overwrites the same path with a different, lossier format --
-#    do not run it (bd-o9qzt).
-PI_GENERATE_PERF_BUDGET_REPORT=1 \
-  cargo test --locked --test perf_budgets generate_budget_report -- --nocapture
-
-# 5. Rebuild the evidence bundle, restate the table above, and verify
-python3 scripts/perf/rebuild_evidence_bundle.py
-python3 scripts/check_readme_evidence_freshness.py
-```
-
-When `claim_readiness.status` flips from `blocked` to `ready` (or
-`ready_with_advisories`), restate the table above from the regenerated
-artifact; only then may the `Why Pi?` table numbers be promoted to current.
+The table is maintained by hand. Check its consistency with the archived
+report using `python3 scripts/check_readme_evidence_freshness.py`. That
+check is not a new benchmark or evidence of current performance.

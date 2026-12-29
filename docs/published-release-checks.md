@@ -1,14 +1,11 @@
 # Published release consumer checks
->
-> **Not applicable to this fork.** It verifies publicly shipped bytes, and this
-> fork publishes none — no release feed, no minisign keypair, no DSR lane. Kept
-> as a record of the upstream consumer-check procedure. See `docs/releasing.md`
-> for the fork's actual policy.
 
-This purpose is to verify selected publicly shipped bytes and their offline CLI
-surface independently of the source checkout. DSR remains the sole quality,
-build and release authority; this check does not qualify current source or a
-whole release platform matrix.
+> **Upstream only.** This fork has no release feed, minisign keypair or DSR
+> lane. Use `scripts/verify_local.sh` to check the current source.
+
+The upstream verifier checks selected published binaries and their offline
+CLI behavior independently of the source checkout. It does not validate
+the entire platform matrix.
 
 Requirements: Python 3, authenticated read-only `gh api`, and `minisign` on PATH.
 The verifier uses the repository's pinned epoch-2 public key, peels the requested

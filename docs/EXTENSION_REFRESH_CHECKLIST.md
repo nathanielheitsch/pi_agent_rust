@@ -1,8 +1,10 @@
 # Extension Corpus Refresh Checklist
 
 > **Historical procedure.** This fork does not refresh the third-party plugin
-> collection. Preserve the fixtures needed by maintained tests and use the
-> [latest external Pi release](fork/headless-rpc-benchmark.md#select-the-external-pi-release)
+> collection. The `legacy_pi_mono_code/pi-mono` checkout the discovery steps
+> below require was removed in `83683f25a`, so those steps are non-runnable
+> against this tree. Preserve the fixtures needed by maintained tests and use
+> the [latest external Pi release](fork/headless-rpc-benchmark.md#select-the-external-pi-release)
 > for workflow comparisons.
 
 ---

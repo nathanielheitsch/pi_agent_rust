@@ -1,8 +1,12 @@
 # Conformance Harness Operator Playbook
 
-This playbook covers how to run, debug, and interpret the extension
-conformance test suite. It is the primary reference for anyone operating the
-conformance harness locally or in CI.
+Use this guide to interpret Rust extension conformance results. The local
+quality gate is `scripts/verify_local.sh`. CI profiles, CI thresholds and
+DSR/RCH instructions below describe the retired upstream pipeline.
+
+The TypeScript oracle steps rely on `legacy_pi_mono_code/pi-mono`, removed
+in `83683f25a`. They no longer run as written. For new workflow comparisons,
+use the [external Pi release benchmark](fork/headless-rpc-benchmark.md).
 
 ## Quick Start
 

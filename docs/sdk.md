@@ -4,20 +4,23 @@ This guide is for teams embedding Pi as a Rust library. The Rust SDK provides
 idiomatic Rust APIs for Pi's core embedding workflows, using Rust-native
 patterns such as `Result` types and structured concurrency.
 
-**Note**: This SDK is an idiomatic Rust companion to the pi-mono TypeScript
-SDK, not a drop-in equivalent. Parity remains governed by the active
-certification contract and its provenance-matched verdict.
+The Rust SDK does not promise parity with the TypeScript SDK. The former
+certification contracts and verdicts are historical records.
+
+Embedders can opt into extension loading with `SessionOptions::extension_paths`
+(Recipe 5). The [Pi CLI](fork/README.md) neither discovers nor runs third-party
+Pi plugins.
 
 ## Install
 
+To embed this fork, point Cargo at a local checkout. A crates.io version
+selects the upstream package, not this fork.
+
 ```toml
 [dependencies]
-pi = { package = "pi_agent_rust", version = "0.2.0" }
+pi = { package = "pi_agent_rust", path = "/path/to/pi_agent_rust" }
 futures = "0.3"
 ```
-
-When developing against a local checkout, replace `version = "0.2.0"` with
-`path = "/path/to/pi_agent_rust"` while retaining `package = "pi_agent_rust"`.
 
 ### Raise your crate's `recursion_limit`
 
@@ -45,13 +48,10 @@ The supported library surface is the crate root aliases `pi::Error`,
 details for the CLI, examples, and in-repository tests; they are hidden from the
 published API documentation and may change without SemVer guarantees.
 
-The `semver` GitHub Actions workflow runs `cargo-semver-checks` on PRs and
-`main` pushes that touch the SDK/API surface. It compares the current public
-API to the PR target branch or previous push baseline. An incompatible change
-to a stable item requires a SemVer-incompatible bump (`0.y` to `0.(y+1)` before
-1.0, or a major-version bump after 1.0). Only semver-compatible additions
-remain compatible; adding public enum variants or required struct fields can
-be breaking for Rust consumers.
+An incompatible change to a stable item requires a SemVer-incompatible bump
+(`0.y` to `0.(y+1)` before 1.0, or a major-version bump after 1.0). Even adding
+public enum variants or required struct fields can break Rust consumers.
+The upstream automated SemVer check is not part of this fork’s local gate.
 
 ### Stability Annotations
 
