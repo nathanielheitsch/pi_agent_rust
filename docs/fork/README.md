@@ -346,8 +346,8 @@ The executable cutover (`bd-t0nur`, `bd-s9d4g`) was verified with the local gate
 and a separate native MCP probe. It did not remove QuickJS from the `eval` tool.
 
 **Structured queries in `read`.** Commit `fc1e1cb3a` retired embedded jq and
-SQLite query execution (`bd-9hsvm`, `bd-ryy6r`, `bd-50f9n`). The old worker
-sources remain on disk but are not compiled. Explicit query selectors return
+SQLite query execution (`bd-9hsvm`, `bd-ryy6r`, `bd-50f9n`). The unused worker
+sources were removed in `bd-986v9`. Explicit query selectors return
 `READ_QUERY_RETIRED`; ordinary file, document and hash-anchored reads still work.
 This change does not affect SQLite session persistence. See the
 [read documentation](../tools/read-documents.md).

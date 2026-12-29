@@ -614,11 +614,10 @@ execution, automatic SQLite query rendering, and the hidden internal JSON/SQLite
 dispatch. Explicit former query/selector inputs are rejected rather than silently returning
 a successful ordinary read.
 
-`src/tools/structured_json.rs`, `src/tools/structured_sqlite.rs`, and their old query-engine
-fixtures remain on disk as historical material; no file deletion was authorized. The modules
-are no longer declared or dispatched. Direct `jaq-*` dependencies and orphan-only lock entries
-are removed. `fsqlite` remains for SQLite sessions and other native consumers; the reviewed
-0.6.0 candidate pin is preserved, with resource/build-size impact still unmeasured.
+After dispatch and the `jaq-*` dependencies were retired, `bd-986v9` removed
+the two uncompiled workers (`src/tools/structured_json.rs` and
+`src/tools/structured_sqlite.rs`) and their inline fixtures. `fsqlite` remains
+in use for SQLite sessions and other native consumers.
 
 Plain files, JSON/JSONL as text, hash-anchored reads/edits and SSH reads remain supported.
 `tests/tools_conformance.rs` checks that query selectors return `READ_QUERY_RETIRED`

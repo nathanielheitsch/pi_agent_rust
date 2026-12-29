@@ -125,4 +125,4 @@ Embedded jq-compatible JSON/JSONL filters and SQLite query/table selectors in `r
 
 Explicit removed inputs such as `data.json?q=...`, `data.json?query=...`, `app.sqlite?q=...`, `app.sqlite:table`, and SQLite selector parameters are rejected with `READ_QUERY_RETIRED`. Read the source path without structured-query selectors for ordinary file content. HTTP(S) URL query strings remain URL inputs, not structured-read filters.
 
-The old implementation files `src/tools/structured_json.rs` and `src/tools/structured_sqlite.rs`, along with their historical query fixtures, are retained in the repository but are not compiled or dispatched. The live conformance suite covers refusal of removed inputs plus ordinary JSON, JSONL, plain-file, hashline, and workspace-scope reads.
+The retired workers and their inline fixtures were removed in `bd-986v9`. The regression tests in [`tests/tools_conformance.rs`](../../tests/tools_conformance.rs) check that rejected queries leave the source unchanged and that ordinary reads still respect workspace scope and return hashline anchors.
