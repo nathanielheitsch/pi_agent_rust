@@ -1,7 +1,5 @@
 # arcade
 
-[**▶️ Watch demo**](assets/demo.mp4)
-
 [Snake](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/examples/extensions/snake.ts) is cool, but have you tried:
 
 - **sPIce-invaders** (`/spice-invaders`) - type `clawd` for a special challenge that gets harder every level
@@ -9,17 +7,6 @@
 - **ping** (`/ping`) - in a similar vein to [patriceckhart's](https://github.com/patriceckhart/pi-ng-pong)
 - **tetris** (`/tetris`)
 - **mario-not** (`/mario-not`) - Mario-style platformer (experimental)
-
-<table>
-  <tr>
-    <td><img src="assets/spice-invaders.png" width="400"/></td>
-    <td><img src="assets/picman.png" width="400"/></td>
-  </tr>
-  <tr>
-    <td><img src="assets/ping.png" width="400"/></td>
-    <td><img src="assets/tetris.png" width="400"/></td>
-  </tr>
-</table>
 
 ## Install
 

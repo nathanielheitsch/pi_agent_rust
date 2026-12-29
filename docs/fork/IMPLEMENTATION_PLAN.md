@@ -105,18 +105,18 @@ refresh unrelated digests to obtain a pass. Preserve `hello`, `pirate` and
 `diff` for lifecycle tests and `base_fixtures`, `negative-denied-caps` and
 `doom-overlay` for shape, policy and module-loading coverage.
 
-**4. Review the other 2,610 files separately.** These are not a cache.
-The default `tests/e2e_auto_repair.rs` iterates the manifest even without
-`ext-conformance`. Directory checksums cover non-code files too.
+**4. Trim the retained fixtures.** After `45a8c7094` removed the five
+excluded collections, 2,610 files remained. Batch 1 (`bd-rhl0x`) removed
+ten npm previews outside the directory digests and 27 files under
+`agents-mikeastock/{skills,tests}` (9,046,557 bytes combined). The 2,573
+remaining files include the pinned `agents-mikeastock/extensions/` subtree.
 
-- Of 31 npm PNG/GIF/MP4/SVG assets, 21 (30,368,567 bytes) fall under
-  directory digests and 10 (8,838,644 bytes) do not. Check package references
-  and historical sums before proposing any deletion. Some images are icons.
-  `npm/agentsbox/dist/pi.js` is a tested entry, not disposable build output.
-- Review the 27 files in `agents-mikeastock/{skills,tests}` independently
-  of its pinned `extensions/` subtree. Keep community and third-party trees
-  intact until each retained behavior has a replacement and its provenance
-  and licensing have been reviewed.
+The default `tests/e2e_auto_repair.rs` iterates the manifest even without
+`ext-conformance`. All 21 remaining npm PNG/GIF/MP4/SVG assets are covered
+by directory digests. Distinguish previews from required icons and installer
+inputs before proposing further removals. `npm/agentsbox/dist/pi.js` is a
+tested entry, not disposable build output. Keep community and third-party
+trees intact until behavior, provenance and licensing have been reviewed.
 
 **5. Replace by behavior, not by package.** For each remaining consumer, name
 the failure it detects, add a minimal local fixture and demonstrate the same

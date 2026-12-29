@@ -18,7 +18,6 @@
     "headless-monitor.ts",
     "types.ts",
     "scripts/",
-    "banner.png",
     "README.md",
     "SKILL.md",
     "CHANGELOG.md"

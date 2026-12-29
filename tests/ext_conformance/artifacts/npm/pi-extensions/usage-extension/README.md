@@ -2,8 +2,6 @@
 
 A Pi extension that displays aggregated usage statistics across all sessions.
 
-![Usage Statistics Screenshot](screenshot.png)
-
 ## Compatibility
 
 - **Pi version:** 0.42.4+

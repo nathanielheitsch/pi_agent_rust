@@ -10,8 +10,6 @@ Adds little modifiable indicators to tab titles:
 
 The more tabs you have open, the better it is. **Currently tracks one active session per tab.**
 
-![tab-status](assets/tab-status.png)
-
 ## Install
 
 ### Pi package manager
