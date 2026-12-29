@@ -1,6 +1,6 @@
 {
   "schema": "pi.ext.provenance_verification.v1",
-  "generated_at": "2026-08-04T23:55:37.371972261+00:00",
+  "generated_at": "2026-12-29T02:37:00.112453+00:00",
   "summary": {
     "total_artifacts": 208,
     "verified_ok": 208,
@@ -2074,9 +2074,9 @@
         "directory_exists": true,
         "id_naming_valid": true,
         "directory_layout_valid": true,
-        "on_disk_checksum": "76957c026ee81629146b914d34dd32892ee2db62125d846af5470b516246cbf1",
-        "master_catalog_checksum": "76957c026ee81629146b914d34dd32892ee2db62125d846af5470b516246cbf1",
-        "provenance_checksum": "76957c026ee81629146b914d34dd32892ee2db62125d846af5470b516246cbf1",
+        "on_disk_checksum": "17604b2643e54c3c0939b071ee950fe35ae2c1141e356ea4426a86cacedae0a6",
+        "master_catalog_checksum": "17604b2643e54c3c0939b071ee950fe35ae2c1141e356ea4426a86cacedae0a6",
+        "provenance_checksum": "17604b2643e54c3c0939b071ee950fe35ae2c1141e356ea4426a86cacedae0a6",
         "checksums_consistent": true,
         "has_source_url": true,
         "has_license": true
@@ -2210,9 +2210,9 @@
         "directory_exists": true,
         "id_naming_valid": true,
         "directory_layout_valid": true,
-        "on_disk_checksum": "55eb623f2c2389218d0a6cd8c536df22fc2f54fb955fc0ce89dd70aca52be46c",
-        "master_catalog_checksum": "55eb623f2c2389218d0a6cd8c536df22fc2f54fb955fc0ce89dd70aca52be46c",
-        "provenance_checksum": "55eb623f2c2389218d0a6cd8c536df22fc2f54fb955fc0ce89dd70aca52be46c",
+        "on_disk_checksum": "240f31c3d8450e60c020d174bba8a932351cf274d23f3a435b067572b79b947b",
+        "master_catalog_checksum": "240f31c3d8450e60c020d174bba8a932351cf274d23f3a435b067572b79b947b",
+        "provenance_checksum": "240f31c3d8450e60c020d174bba8a932351cf274d23f3a435b067572b79b947b",
         "checksums_consistent": true,
         "has_source_url": true,
         "has_license": true
@@ -2380,9 +2380,9 @@
         "directory_exists": true,
         "id_naming_valid": true,
         "directory_layout_valid": true,
-        "on_disk_checksum": "62427a5f9452041963b260175572780d760599534dc0749ae66ed5154a71011b",
-        "master_catalog_checksum": "62427a5f9452041963b260175572780d760599534dc0749ae66ed5154a71011b",
-        "provenance_checksum": "62427a5f9452041963b260175572780d760599534dc0749ae66ed5154a71011b",
+        "on_disk_checksum": "31a6cc536ed838007bb507de36ec33e888a8c7a3b9fed061c30061136a5eb57c",
+        "master_catalog_checksum": "31a6cc536ed838007bb507de36ec33e888a8c7a3b9fed061c30061136a5eb57c",
+        "provenance_checksum": "31a6cc536ed838007bb507de36ec33e888a8c7a3b9fed061c30061136a5eb57c",
         "checksums_consistent": true,
         "has_source_url": true,
         "has_license": true

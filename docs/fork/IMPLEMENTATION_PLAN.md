@@ -108,11 +108,18 @@ refresh unrelated digests to obtain a pass. Preserve `hello`, `pirate` and
 **4. Trim the retained fixtures.** After `45a8c7094` removed the five
 excluded collections, 2,610 files remained. Batch 1 (`bd-rhl0x`) removed
 ten npm previews outside the directory digests and 27 files under
-`agents-mikeastock/{skills,tests}` (9,046,557 bytes combined). The 2,573
-remaining files include the pinned `agents-mikeastock/extensions/` subtree.
+`agents-mikeastock/{skills,tests}` (9,046,557 bytes combined), preserving
+the pinned `agents-mikeastock/extensions/` subtree.
+
+Batch 2 (`bd-xwzmi`) removed 17,924,400 bytes: the `pi-notify` GIF and MP4,
+the `pi-web-access` banner and MP4, and the `pi-shadow-git` test workspace
+log `output/run.log`. The two READMEs no longer embed missing images. The
+three updated directory checksums identify these local fixtures, not the
+original npm archives. No source versions or retrieval dates changed. The
+retained corpus has 2,568 files.
 
 The default `tests/e2e_auto_repair.rs` iterates the manifest even without
-`ext-conformance`. All 21 remaining npm PNG/GIF/MP4/SVG assets are covered
+`ext-conformance`. All 17 remaining npm PNG/GIF/MP4/SVG assets are covered
 by directory digests. Distinguish previews from required icons and installer
 inputs before proposing further removals. `npm/agentsbox/dist/pi.js` is a
 tested entry, not disposable build output. Keep community and third-party

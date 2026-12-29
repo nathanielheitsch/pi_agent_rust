@@ -72,7 +72,8 @@ The entry scan covers all tracked TypeScript fixtures, including files
 outside the manifest. After an approved removal, check tree completeness
 and regenerate that scan from the retained files before running the gate.
 
-Do not restore omitted previews or `agents-mikeastock/{skills,tests}` from
+Do not restore omitted previews, the `pi-shadow-git` test workspace log
+`output/run.log` or `agents-mikeastock/{skills,tests}` from
 an upstream archive. `artifacts/npm/SHA256SUMS.txt` records the historical
 import, not the retained file set. For the current checkout, verify tracked
 paths, directory provenance and `artifacts/VENDORED_SHA256SUMS.txt` instead.

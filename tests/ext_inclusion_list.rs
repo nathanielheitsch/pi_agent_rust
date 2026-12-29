@@ -20,7 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const EXPECTED_MANIFEST_HASH: &str =
-    "439f861e74be44447a3ef8cb2d6cd6bc3d22ad41f3940b18b8b40bbc53e9d870";
+    "f8f8be931fe79d11384492da2ae92e9f0d95c05fdf399acaf1d579fd879703c9";
 const MANIFEST_REPORT_DIR: &str = "tests/ext_conformance/reports/inclusion_manifest";
 
 // ── Input types ────────────────────────────────────────────────────────

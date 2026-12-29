@@ -1,7 +1,3 @@
-<p>
-  <img src="banner.png" alt="pi-web-access" width="1100">
-</p>
-
 # Pi Web Access
 
 **Web search, content extraction, and video understanding for Pi agent. Zero config with Chrome, or bring your own API keys.**

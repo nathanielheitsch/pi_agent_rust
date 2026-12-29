@@ -1893,7 +1893,7 @@
       "directory": "npm/pi-notify",
       "retrieved": "2026-02-05",
       "checksum": {
-        "sha256": "76957c026ee81629146b914d34dd32892ee2db62125d846af5470b516246cbf1"
+        "sha256": "17604b2643e54c3c0939b071ee950fe35ae2c1141e356ea4426a86cacedae0a6"
       },
       "name": "pi-notify",
       "version": "1.0.3",
@@ -2029,7 +2029,7 @@
       "directory": "npm/pi-shadow-git",
       "retrieved": "2026-02-05",
       "checksum": {
-        "sha256": "55eb623f2c2389218d0a6cd8c536df22fc2f54fb955fc0ce89dd70aca52be46c"
+        "sha256": "240f31c3d8450e60c020d174bba8a932351cf274d23f3a435b067572b79b947b"
       },
       "name": "pi-shadow-git",
       "version": "2.1.0",
@@ -2199,7 +2199,7 @@
       "directory": "npm/pi-web-access",
       "retrieved": "2026-02-05",
       "checksum": {
-        "sha256": "62427a5f9452041963b260175572780d760599534dc0749ae66ed5154a71011b"
+        "sha256": "31a6cc536ed838007bb507de36ec33e888a8c7a3b9fed061c30061136a5eb57c"
       },
       "name": "pi-web-access",
       "version": "0.7.2",
