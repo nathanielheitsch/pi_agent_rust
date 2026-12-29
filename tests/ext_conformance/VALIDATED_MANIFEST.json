@@ -2583,32 +2583,6 @@
       }
     },
     {
-      "id": "npm/agentsbox",
-      "entry_path": "npm/agentsbox/dist/pi.js",
-      "source_tier": "npm-registry",
-      "capabilities": {
-        "registers_tools": false,
-        "registers_commands": false,
-        "registers_flags": false,
-        "registers_providers": false,
-        "subscribes_events": [],
-        "uses_exec": false,
-        "uses_http": false,
-        "uses_ui": false,
-        "uses_session": false,
-        "is_multi_file": false,
-        "has_npm_deps": true
-      },
-      "conformance_tier": 3,
-      "mock_requirements": [],
-      "registrations": {
-        "tools": [],
-        "commands": [],
-        "flags": [],
-        "event_handlers": []
-      }
-    },
-    {
       "id": "npm/aliou-pi-extension-dev",
       "entry_path": "npm/aliou-pi-extension-dev/index.ts",
       "source_tier": "npm-registry",

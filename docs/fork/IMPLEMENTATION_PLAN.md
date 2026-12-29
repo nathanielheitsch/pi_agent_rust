@@ -124,17 +124,17 @@ by directory digests. Distinguish previews from required icons and installer
 inputs before proposing further removals. Keep community and third-party
 trees intact until behavior, provenance and licensing have been reviewed.
 
-Batch 3 (`bd-95ljc`) preparation: temporary packages in
+Batch 3 (`bd-95ljc`): temporary packages in
 `tests/ext_conformance_artifacts.rs` exercise nested `exports["./pi"].import`
 with competing entry points and a missing target. `tests/e2e_auto_repair.rs`
 distinguishes clean loads and skipped files from blocking errors for an
 undefined `module` and a missing `dist/package.json`. These tests preserve
 the failure cases, not the upstream bundle or its command registrations.
 
-Until removal is approved, retain `npm/agentsbox` and its loader exception.
-Retire them together with exactly one validated manifest entry, one vendor
-checksum and the matching conformance exception. The historical npm sums,
-208-directory provenance catalog and TypeScript scan should not change.
+Removed `npm/agentsbox` (14 files, 12,385,111 bytes) and its loader and
+conformance exceptions. The retained corpus contains 2,554 files, with
+226 validated entries and 429 pinned entry/import files. The historical npm
+sums, 208-directory provenance catalog and TypeScript scan are unchanged.
 
 **5. Replace by behavior, not by package.** For each remaining consumer, name
 the failure it detects, add a minimal local fixture and demonstrate the same

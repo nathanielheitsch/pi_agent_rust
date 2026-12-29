@@ -314,14 +314,6 @@ fn is_nonblocking_auto_repair_failure(result: &ExtResult) -> bool {
             || error.contains("host write denied")
             || error.contains("JS extension runtime load timed out")
             || is_known_package_compat_failure(result, error)
-            // `npm/agentsbox` is an npm-registry T3 package-interop case that is
-            // covered by separate contract evidence, not this smoke-style loader
-            // harness. Keep the exemption exact so other regressions still fail.
-            || (result.id == "npm/agentsbox"
-                && result.source_tier == "npm-registry"
-                && (error.contains("module is not defined")
-                    || (error.contains("ENOENT: no such file or directory")
-                        && error.contains("agentsbox/dist/package.json"))))
     })
 }
 

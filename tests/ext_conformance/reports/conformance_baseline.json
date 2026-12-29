@@ -425,17 +425,6 @@
         "tracking_issue": "bd-n4ov9.3"
       },
       {
-        "id": "npm/agentsbox",
-        "kind": "extension",
-        "status": "temporary",
-        "cause_code": "manifest_mismatch",
-        "rationale": "Command registration in manifest differs from runtime registrations (Extension 'npm/agentsbox': manifest commands capability=false, but runtime registered 3 commands: {\"agentsbox-help\", \"agentsbox-search\", \"agentsbox-status\"}).",
-        "mitigation": "Reconcile command declarations in manifest with extension runtime behavior.",
-        "owner": "ext-conformance",
-        "review_by": "2027-01-01",
-        "tracking_issue": "bd-n4ov9.3"
-      },
-      {
         "id": "npm/aliou-pi-extension-dev",
         "kind": "extension",
         "status": "temporary",
