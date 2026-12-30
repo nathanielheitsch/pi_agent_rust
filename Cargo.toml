@@ -15,7 +15,7 @@ categories = ["command-line-utilities", "development-tools"]
 autobins = false
 # Binary organization per bd-uuwgi.1/bd-uuwgi.2 classification:
 # - SHIPPING: src/main.rs (pi) - main CLI binary
-# - INTERNAL/OPT-IN: src/bin/pi_legacy_capture.rs (pending RULE 1 approval)
+# - INTERNAL/OPT-IN: src/bin/pi_trace_viewer.rs
 # - DEV-ONLY: moved to examples/ (23 files: ext_*, test_*, debug utilities)
 include = [
     "/docs/extension-artifact-provenance.json",
@@ -37,6 +37,7 @@ include = [
     "/CHANGELOG.md",
     "/build.rs",
     "/src/**",
+    "!/src/bin/pi_legacy_capture.rs",
 ]
 
 [lib]
@@ -53,16 +54,12 @@ path = "src/main.rs"
 # consumers that do not want the terminal stack.
 required-features = ["tui"]
 
-# RETIRABLE internal conformance utility (pending RULE 1 approval). Keeping it
-# behind a non-default feature prevents an ordinary `cargo install
-# pi_agent_rust` from installing this unsupported executable. Repository gates
-# that exercise it explicitly enable `internal-legacy-capture`; the matching
-# integration test is gated below so CARGO_BIN_EXE_pi_legacy_capture is defined
-# whenever that test is compiled.
+# Internal opt-in trace viewer. It stays out of ordinary installs; the
+# conformance test enables this feature so Cargo provides its binary path.
 [[bin]]
-name = "pi_legacy_capture"
-path = "src/bin/pi_legacy_capture.rs"
-required-features = ["internal-legacy-capture"]
+name = "pi_trace_viewer"
+path = "src/bin/pi_trace_viewer.rs"
+required-features = ["internal-trace-viewer"]
 
 # DEV-ONLY MCP fixture server (bd-cv653.6.1): speaks the MCP stdio handshake
 # with canned tools for the mcp e2e lanes. Never shipped to end users.
@@ -544,11 +541,8 @@ sqlite-sessions = []
 syntax-highlighting = ["rich_rust/syntax"]
 ext-conformance = []
 fuzzing = []
-# Internal-only legacy capture utility. This is deliberately non-default so
-# end-user `cargo install` installs only the supported `pi` executable. The
-# single integration test that executes it is gated at the test-function level
-# so the rest of that target remains in ordinary test runs.
-internal-legacy-capture = []
+# Internal-only trace viewer. Non-default so end-user installs only get `pi`.
+internal-trace-viewer = []
 # Enables deterministic persistence checkpoints used only by causal fault-injection
 # integration tests. Normal builds ignore the corresponding environment variable.
 internal-persistence-fault-injection = []

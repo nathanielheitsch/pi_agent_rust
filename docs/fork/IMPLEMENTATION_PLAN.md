@@ -54,9 +54,13 @@ The Rust build now reads only the licensed catalog in `vendor/pi-models/`
 - **Removed (`bd-tlx2j`):** the 626-file `legacy_pi_mono_code/` snapshot,
   139 malformed run artifacts under `tests/e2e_results/_legacy_malformed/`
   and the empty root file `bead`. The catalog and license match the originals
-  byte for byte. Historical opt-in capture, slash differential and extension
-  tests that expect the old checkout cannot run as-is. They are not sources
-  for new performance comparisons.
+  byte for byte. Historical extension tests that expect the old checkout
+  cannot run as-is and are not sources for new performance comparisons.
+- **Capture retirement (`bd-9ndde`):** Cargo no longer builds or packages the
+  TypeScript capture runner. The [offline trace viewer](../cargo-binary-classification.md)
+  reads existing logs. The `dropin_slash_differential` test target now checks
+  Rust command parsing, RPC mappings and normalization without launching a
+  second runtime. Neither is evidence of cross-runtime parity.
 - **Removed (`45a8c7094`):** the five collections excluded from the validated
   manifest. The entry scan was refreshed in the same commit. Steps 1–3 below
   record the original procedure, not pending work.

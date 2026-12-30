@@ -23,14 +23,14 @@ use serde_json::{Value, json};
 use similar::ChangeTag;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-#[cfg(feature = "internal-legacy-capture")]
+#[cfg(feature = "internal-trace-viewer")]
 use std::io::Write as _;
 use std::path::Path;
-#[cfg(feature = "internal-legacy-capture")]
+#[cfg(feature = "internal-trace-viewer")]
 use std::path::PathBuf;
-#[cfg(feature = "internal-legacy-capture")]
+#[cfg(feature = "internal-trace-viewer")]
 use std::process::Command;
-#[cfg(feature = "internal-legacy-capture")]
+#[cfg(feature = "internal-trace-viewer")]
 use tempfile::NamedTempFile;
 use tracing::trace;
 
@@ -243,6 +243,37 @@ fn normalize_string_rewrites_run_ids_ports_and_roots() {
 }
 
 #[test]
+fn normalization_masks_session_metadata_but_preserves_tool_call_ids() {
+    let ctx = NormalizationContext::from_cwd(Path::new("/tmp/pi_ext_conformance"));
+    let mut events = json!([
+        {
+            "type": "session",
+            "id": "6f48c50c-eb30-407c-a207-78beef805fc5",
+            "timestamp": "2026-02-03T09:34:26.827Z",
+            "cwd": ctx.pi_mono_root,
+        },
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "call_1|fc_1",
+            "timestamp": 1_770_111_266_912_u64,
+        },
+    ]);
+    normalization::normalize_value(&mut events, None, &ctx);
+    assert_eq!(
+        events,
+        json!([
+            {
+                "type": "session",
+                "id": normalization::PLACEHOLDER_UUID,
+                "timestamp": PLACEHOLDER_TIMESTAMP,
+                "cwd": PLACEHOLDER_PI_MONO_ROOT,
+            },
+            {"type": "tool_execution_start", "toolCallId": "call_1|fc_1", "timestamp": 0},
+        ])
+    );
+}
+
+#[test]
 fn diff_key_prefers_most_specific_correlation_id() {
     let value = json!({
         "event": "tool_call.start",
@@ -285,7 +316,7 @@ fn ui_method_aliases_normalize_identically_in_jsonl_diff() {
 }
 
 #[test]
-#[cfg(feature = "internal-legacy-capture")]
+#[cfg(feature = "internal-trace-viewer")]
 fn trace_viewer_renders_pretty_and_exports_jsonl() {
     let mut log_file = NamedTempFile::new().expect("temp log file");
 
@@ -297,7 +328,7 @@ fn trace_viewer_renders_pretty_and_exports_jsonl() {
     writeln!(log_file, "{line2}").expect("write log line2");
     writeln!(log_file, "{line3}").expect("write log line3");
 
-    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_pi_legacy_capture"));
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_pi_trace_viewer"));
 
     let pretty = Command::new(&binary_path)
         .args([
@@ -339,6 +370,82 @@ fn trace_viewer_renders_pretty_and_exports_jsonl() {
     let jsonl_stdout = String::from_utf8_lossy(&jsonl.stdout);
     let expected_jsonl = format!("{line1}\n{line2}\n{line3}\n");
     assert_eq!(jsonl_stdout.as_ref(), expected_jsonl);
+}
+
+#[test]
+#[cfg(feature = "internal-trace-viewer")]
+fn trace_viewer_filters_events_and_reads_stdin() -> std::io::Result<()> {
+    use std::process::Stdio;
+
+    let record = |extension, scenario, event, level| {
+        json!({
+            "schema": "pi.ext.log.v1", "ts": "2026-02-03T03:01:02.123Z",
+            "level": level, "event": event, "message": "example",
+            "correlation": {"extension_id": extension, "scenario_id": scenario},
+        })
+        .to_string()
+    };
+    let selected = record("ext.keep", "scn-a", "tool_call.start", "info");
+    let input = [
+        selected.clone(),
+        record("ext.drop", "scn-a", "tool_call.start", "info"),
+        record("ext.keep", "scn-b", "tool_call.start", "info"),
+        record("ext.keep", "scn-a", "hostcall.start", "info"),
+        record("ext.keep", "scn-a", "tool_call.start", "debug"),
+    ]
+    .join("\n");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi_trace_viewer"))
+        .args([
+            "--view-log",
+            "-",
+            "--view-mode",
+            "jsonl",
+            "--view-extension-id",
+            "ext.keep",
+            "--view-scenario-id",
+            "scn-a",
+            "--view-min-level",
+            "info",
+            "--view-event-prefix",
+            "tool_call",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing viewer stdin"))
+        .and_then(|mut pipe| pipe.write_all(input.as_bytes()));
+    let output = child.wait_with_output()?;
+    written?;
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{selected}\n")
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "internal-trace-viewer")]
+fn trace_viewer_requires_view_log_and_rejects_capture_options() -> std::io::Result<()> {
+    let missing = Command::new(env!("CARGO_BIN_EXE_pi_trace_viewer")).output()?;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--view-log"));
+
+    let capture = Command::new(env!("CARGO_BIN_EXE_pi_trace_viewer"))
+        .args(["--view-log", "-", "--manifest", "capture.json"])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    assert!(!capture.status.success());
+    assert!(String::from_utf8_lossy(&capture.stderr).contains("--manifest"));
+    Ok(())
 }
 
 // ─── Regression tests for dynamic-resources, git-checkpoint, status-line ──────

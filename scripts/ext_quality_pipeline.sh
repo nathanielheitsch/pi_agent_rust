@@ -229,10 +229,9 @@ run_compile_step "clippy-lib" clippy --locked --lib -- -D warnings
 run_compile_step "clippy-bin" clippy --locked --bin pi -- -D warnings
 
 # Stage 3: Cargo check (catches compilation errors in test files). The
-# ext_conformance target executes the internal legacy-capture binary, so the
-# repository-only feature must be explicit even though end-user installs leave
-# it disabled.
-run_compile_step "cargo-check-tests" check --locked --tests --features internal-legacy-capture
+# ext_conformance target executes the opt-in trace viewer, so enable its
+# repository-only feature explicitly.
+run_compile_step "cargo-check-tests" check --locked --tests --features internal-trace-viewer
 
 if [[ "$MODE" == "check" ]]; then
     for target in "${EXT_UNIT_TARGETS[@]}" "${EXT_INTEGRATION_TARGETS[@]}" "${EXT_CONFORMANCE_TARGETS[@]}"; do
@@ -257,7 +256,7 @@ else
         # Stage 6: Conformance tests
         for target in "${EXT_CONFORMANCE_TARGETS[@]}"; do
             if [[ "$target" == "ext_conformance" ]]; then
-                run_step "test:$target" timeout "$TIMEOUT" "${CARGO_RUNNER_ARGS[@]}" test --locked --test "$target" --features internal-legacy-capture -- --test-threads="$PARALLELISM"
+                run_step "test:$target" timeout "$TIMEOUT" "${CARGO_RUNNER_ARGS[@]}" test --locked --test "$target" --features internal-trace-viewer -- --test-threads="$PARALLELISM"
             else
                 run_step "test:$target" timeout "$TIMEOUT" "${CARGO_RUNNER_ARGS[@]}" test --locked --test "$target" -- --test-threads="$PARALLELISM"
             fi

@@ -79,12 +79,9 @@ untracked) and requires `HEAD` to equal the peeled local tag for the detected
 version. A shared multi-agent checkout satisfies neither, so validate planning
 from a clean clone checked out at the tag rather than from the working tree.
 
-The Cargo source package also retains the internal `pi_legacy_capture`
-conformance utility because integration tests execute it through
-`CARGO_BIN_EXE_pi_legacy_capture`. It is gated by the non-default
-`internal-legacy-capture` feature and is not a supported release artifact.
-Ordinary `cargo install pi_agent_rust --locked` therefore installs only `pi`;
-repository gates that cover the utility explicitly enable its internal feature.
+Upstream included an opt-in capture utility. This fork no longer ships that
+source in the Cargo package. The [offline viewer](cargo-binary-classification.md)
+is a separate internal target, not a release artifact.
 
 ## Versioning + tags (source of truth)
 **Source of truth:** `Cargo.toml` `[package].version`.
@@ -877,16 +874,8 @@ If the API omits `bypass_actors`, returns more than 100 tag-ruleset summaries,
 changes shape, or cannot be read with the operator credential, stop. Absence of
 proof is not proof of an empty bypass list.
 
-1. Run the locked repository gates, including the internal capture target:
-
-   ```bash
-   set -euo pipefail
-   verify_operator_tools
-   release_build_env cargo fmt --check
-   release_build_env cargo check --locked --all-targets --features internal-legacy-capture
-   release_build_env cargo clippy --locked --all-targets --features internal-legacy-capture -- -D warnings
-   release_build_env cargo test --locked --all-targets --features internal-legacy-capture
-   ```
+1. Upstream ran its locked repository checks with a capture feature that no
+   longer exists here. The fork’s local gate is `scripts/verify_local.sh`.
 
 2. Bind the already-clean release source before generating tracked evidence.
    Fail unless the exact HEAD subject carries the required `[skip actions]`

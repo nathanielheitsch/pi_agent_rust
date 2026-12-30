@@ -2,6 +2,10 @@
 
 This document summarizes the **frozen sample set** defined in `docs/extension-sample.json`. The JSON is the source of truth; this file is a human-readable overview.
 
+> **Historical sample, not a refresh procedure.** The TypeScript checkout and
+> capture target are retired. Keep existing fixtures for their Rust consumers.
+> To inspect a saved trace, use the [offline viewer](cargo-binary-classification.md).
+
 ## Snapshot
 
 - **Source**: `pi-mono` at commit `df5b0f76c026b35fdd7f0fb78cb0dbaaf939c1b5`
@@ -70,37 +74,7 @@ To make conformance reproducible offline, we vendor the extension sources for th
 | subagent | `packages/coding-agent/examples/extensions/subagent` | multi-file | tool_only, ui_integration | exec, read | large | cpu-heavy, os-heavy |
 | git-checkpoint | `packages/coding-agent/examples/extensions/git-checkpoint.ts` | legacy-js | event_hook | exec | medium | fs-heavy |
 
-## Adding a New Extension to the Sample (bd-1rm)
-
-This is the “new contributor path” for extending the frozen sample set.
-
-### 0) Before you start
-
-- Decide whether you are **adding** a new sample entry or **updating** an existing one.
-- Confirm provenance and redistribution: the current sample set vendors sources from `pi-mono` at a pinned commit (MIT licensed). If you want to pull in a gist/npm/community extension, **stop and validate license/redistribution policy first** (do not vendor artifacts you can’t redistribute).
-
-### 1) Pick a candidate (and justify it)
-
-1. Start from the raw inventory: `docs/EXTENSION_CANDIDATES.md`.
-2. Apply quotas and selection rationale: `docs/EXTENSION_SAMPLING_MATRIX.md`.
-3. Prefer candidates that add missing coverage (runtime tier, interaction tags, I/O patterns, capabilities).
-
-### 2) Update the manifest (`docs/extension-sample.json`)
-
-1. Add or modify the entry under `items[]`:
-   - `id`, `name`, `source` (repo + commit + path), plus tier/tag metadata.
-2. Add capture scenarios under `scenario_suite.items[]` for the new `extension_id`:
-   - Each scenario must have a stable `id` (`scn-<ext>-<nnn>`) and declare `kind` + the relevant selector (`tool_name`, `command_name`, or `event_name`).
-3. Keep the manifest’s rationale up to date if the sample set composition changes.
-
-### 3) Vendor the artifact (`tests/ext_conformance/artifacts/<id>/`)
-
-Vendor the extension source into a new directory under `tests/ext_conformance/artifacts/<id>/`.
-
-- For `pi-mono` examples, copy from the pinned checkout under `legacy_pi_mono_code/pi-mono/...`.
-- Preserve the original filenames (e.g. `todo.ts`, `package.json`, `index.ts`).
-
-### 4) Compute the artifact checksum and write it to the manifest
+## Checking an existing artifact checksum
 
 The checksum is the content-only tree digest described above (file path + bytes, sorted by POSIX path).
 
@@ -134,43 +108,12 @@ print(h.hexdigest())
 PY
 ```
 
-Write that value to `docs/extension-sample.json` at `items[].checksum.sha256`.
+Compare the result with `items[].checksum.sha256` in `docs/extension-sample.json`.
+Investigate mismatches rather than updating the manifest to match the local copy.
 
-### 5) Re-run legacy capture and regenerate fixtures
+## Legacy Capture Normalization (bd-1oz)
 
-1. Run the capture pipeline:
-   - Full suite: `cargo run --features internal-legacy-capture --bin pi_legacy_capture`
-   - One scenario: `cargo run --features internal-legacy-capture --bin pi_legacy_capture -- --scenario-id scn-<ext>-<nnn>`
-2. Confirm the fixture exists:
-   - `tests/ext_conformance/fixtures/<extension_id>.json`
-
-### 6) Verify (tests)
-
-Run these before committing:
-
-```bash
-cargo test ext_conformance_artifacts_match_manifest_checksums
-cargo test ext_conformance_pinned_sample_compat_ledger_snapshot
-```
-
-Then run the normal project quality gates:
-
-```bash
-cargo check --all-targets
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
-cargo test
-```
-
-## Next Steps
-
-1. Define per-extension capture scenarios (bd-2qd) in `docs/extension-sample.json` (`scenario_suite`).
-2. Implement the legacy capture pipeline to run scenarios and record outputs (bd-3on), then normalize paths/time/randomness (bd-1oz).
-3. Use this list + artifacts as the canonical sample for conformance and benchmark runs.
-
-### Legacy Capture Normalization (bd-1oz)
-
-`pi_legacy_capture` writes normalized artifacts alongside the raw capture outputs:
+The old runner wrote normalized artifacts alongside the raw capture outputs:
 - `stdout.normalized.jsonl`
 - `meta.normalized.json`
 - `capture.normalized.log.jsonl`
@@ -182,11 +125,7 @@ Normalization rules (remove non-determinism, preserve semantics):
 - Rewrite mock OpenAI base URLs to `http://127.0.0.1:<PORT>/v1`.
 - Rewrite `Total output lines: N` to `Total output lines: <N>`.
 
-## Regenerating Legacy Fixtures (bd-16n / bd-vbs)
-
-This section is the “new maintainer path” for reproducing the committed legacy fixtures.
-
-### What Gets Generated
+## Reading existing fixtures (bd-16n / bd-vbs)
 
 - **Raw capture artifacts** (one directory per scenario run): `target/legacy_capture/<scenario_id>/<run_id>/`
   - `stdout.jsonl`, `stderr.txt`, `meta.json`, `capture.log.jsonl`
@@ -195,71 +134,20 @@ This section is the “new maintainer path” for reproducing the committed lega
   - Schema: `pi.ext.legacy_fixtures.v1`
   - Captures provenance (legacy pi-mono HEAD, node/npm versions, manifest commit/checksum, etc.)
 
-### Prerequisites
-
-- Rust nightly toolchain (see `rust-toolchain.toml`)
-- Node + npm available on PATH
-- Legacy pi-mono workspace has its dependencies installed (we need `legacy_pi_mono_code/pi-mono/node_modules/tsx/...`)
-
-If you see `missing tsx runner`, run:
-
-```bash
-cd legacy_pi_mono_code/pi-mono
-npm install
-```
-
-### Verify Pins
+### Provenance
 
 The sample set pins the legacy reference source via:
 
 - `docs/extension-sample.json` → `source_commit` (pi-mono revision used to select the sample)
 - `docs/extension-sample.json` → `items[].source.commit` + `items[].checksum.sha256` (per-extension provenance)
 
-The capture tool records the actual legacy pi-mono checkout used in each scenario’s `meta.normalized.json` under:
+The recorded checkout information in each scenario’s `meta.normalized.json` includes:
 
 - `pi_mono.head`
 - `pi_mono.extension_path`
 - `pi_mono.manifest_commit`
 - `pi_mono.manifest_checksum_sha256`
 
-### Run the Full Capture
-
-From repo root:
-
-```bash
-cargo run --features internal-legacy-capture --bin pi_legacy_capture
-```
-
-Defaults (see `src/bin/pi_legacy_capture.rs`):
-
-- Manifest: `docs/extension-sample.json`
-- Legacy root: `legacy_pi_mono_code/pi-mono`
-- Raw out dir: `target/legacy_capture`
-- Fixtures dir: `tests/ext_conformance/fixtures`
-- Deterministic/offline: `--no-env` (default true)
-- Timeout per scenario: `--timeout-secs 20`
-
-### Run a Single Scenario (Debugging)
-
-```bash
-cargo run --features internal-legacy-capture --bin pi_legacy_capture -- --scenario-id scn-todo-003
-```
-
-This is useful when fixing one scenario without regenerating everything.
-
-### Determinism Notes
-
-`pi_legacy_capture` aims to make runs reproducible:
-
-- Sets `TZ=UTC`.
-- Runs legacy pi-mono against a local mock OpenAI server for predictable streaming + tool-call events.
-- Supports per-scenario mocking hooks from the manifest:
-  - `setup.mock_exec`: generates a `node_preload.cjs` to stub `child_process.spawn`.
-  - `setup.mock_http`: stubs `fetch()` for offline “image generation” fixtures.
-  - `setup.session_branch`: writes `seed_session.jsonl` to preload session history (e.g. toolResult details).
-
-### Troubleshooting
-
-- **Timeouts / hangs:** re-run with a higher timeout and inspect `stderr.txt` + `capture.log.jsonl` under the scenario directory in `target/legacy_capture/...`.
-- **Node preload not applied:** confirm the scenario wrote `node_preload.cjs` and that `meta.json` includes `node_preload`; legacy pi-mono should receive it via `NODE_OPTIONS=--require <abs path>`.
-- **Seed session failures:** inspect `seed_session.jsonl` for malformed messages; seeded `toolResult` entries must include `toolCallId`, `toolName`, `content` (array), `isError`, and numeric `timestamp`.
+The viewer reads `capture.log.jsonl` without running scenarios or rewriting fixtures.
+Use `scripts/verify_local.sh` for maintained checks. The [fork scope](fork/README.md)
+explains why these captures are not acceptance criteria.
