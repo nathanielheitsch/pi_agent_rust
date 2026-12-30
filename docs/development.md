@@ -245,6 +245,17 @@ Python `fcntl.flock` lease in the common `.git/` directory, outside `target/`, a
 through the whole gate, including test execution and owned process-group exit, even after the direct Cargo leader exits. Busy means fail closed.
 The lock file persists and is never unlinked; no stale-PID or force-unlock logic is used.
 
+**Checkout freshness.** A newer artifact can be stale when another worktree supplies
+older files at the same relative paths. Under the lease the gate hashes the canonical
+checkout path, tracked and nonignored Rust files, source and test trees, Cargo manifest
+and lockfile, and the catalog and other embedded assets. The resulting `gate_source_id`
+in `cache-identity.json` is a compile-time input to `build.rs`, not a new target directory.
+Changing those inputs can rebuild the local package; unchanged inputs keep cache hits.
+Clippy must report the matching build script output. Full runs also require the named
+library test to execute and match that identity. The final check rejects inputs that
+changed during validation. This covers the coordinated gate, not arbitrary direct
+Cargo invocations, previously built standalone executables or ignored local inputs.
+
 This is advisory coordination for the helper and cooperating maintenance commands, not a
 filesystem security boundary: direct Cargo builds and human filesystem operations can bypass
 it. The wrapper's parent-command inspection is a cooperative accidental-entry check, not

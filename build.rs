@@ -158,6 +158,14 @@ fn emit_benchmark_build_fingerprint() -> Result<(), Box<dyn std::error::Error>> 
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // option_env! makes Cargo track this value when compiling build.rs itself.
+    // A runtime rerun directive alone can re-execute another checkout's binary.
+    if let Some(source) = option_env!("PI_GATE_SOURCE_ID") {
+        if source.len() != 64 || !source.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("invalid local gate source identity".into());
+        }
+        println!("cargo:rustc-env=PI_COMPILED_GATE_SOURCE={source}");
+    }
     compress_embedded_text_assets()?;
     #[cfg(feature = "bpe-tokens")]
     pack_token_tables()?;

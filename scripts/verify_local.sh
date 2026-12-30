@@ -186,6 +186,9 @@ fi
 run_lane "module reachability" python3 scripts/check_module_reachability.py
 run_lane "fixture read patience" python3 scripts/check_fixture_read_patience.py
 run_lane "build-cache helper tests" python3 scripts/test_build_cache.py
+SOURCE_CHECK=(python3 scripts/build_cache.py check-source "$LOG_DIR")
+if [ "$FAST" -eq 1 ]; then SOURCE_CHECK+=(--fast); fi
+run_lane "compiled source identity" "${SOURCE_CHECK[@]}"
 
 if [ "$JSON" -eq 1 ]; then
   python3 - "$LOG_DIR" "$FAILURES" "$(git rev-parse HEAD 2>/dev/null)" "$(printf '%s\n' "${LANE_NAMES[@]}")" "$(printf '%s\n' "${LANE_EXITS[@]}")" "$(printf '%s\n' "${LANE_MS[@]}")" <<'PY'

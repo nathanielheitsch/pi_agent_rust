@@ -71,6 +71,58 @@ def fake_git_runner(main: Path, worktrees: list[Path], common: Path):
 
 
 class BuildCacheTests(unittest.TestCase):
+    def test_gate_identity_tracks_backdated_files_and_checkout_not_timestamps(self):
+        scratch = retained_scratch()
+        a, b = scratch / "a", scratch / "b"
+        for root in (a, b):
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "src").mkdir()
+            (root / "src/lib.rs").write_text("pub const VALUE: u8 = 1;")
+            subprocess.run(["git", "add", "src/lib.rs"], cwd=root, check=True)
+        original = cache.gate_source_id(a)
+        self.assertNotEqual(original, cache.gate_source_id(b))
+        lib = a / "src/lib.rs"
+        os.utime(lib, (1, 1))
+        self.assertEqual(original, cache.gate_source_id(a))
+        lib.write_text("pub const VALUE: u8 = 2;")
+        os.utime(lib, (1, 1))
+        previous = cache.gate_source_id(a)
+        self.assertNotEqual(original, previous)
+        for name in ("build.rs", "tests/new.rs", "vendor/pi-models/models.json"):
+            path = a / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("fixture")
+            os.utime(path, (1, 1))
+            current = cache.gate_source_id(a)
+            self.assertNotEqual(previous, current, name)
+            previous = current
+
+    def test_gate_rejects_missing_stale_and_zero_test_evidence(self):
+        root = retained_scratch()
+        expected = "a" * 64
+        event = {"reason": "build-script-executed",
+                 "package_id": "path+" + root.as_uri() + "#0.8.0"}
+        clippy = root / "clippy.jsonl"
+        tests = root / "cargo_test_--locked_--all-targets.log"
+        with mock.patch.object(cache, "gate_source_id", return_value=expected):
+            clippy.write_text("")
+            with self.assertRaisesRegex(cache.CacheError, "missing local"):
+                cache.verify_gate_source(root, root, expected, full=False)
+            for values in ([], [["PI_COMPILED_GATE_SOURCE", "b" * 64]]):
+                clippy.write_text(json.dumps(dict(event, env=values)))
+                with self.assertRaisesRegex(cache.CacheError, "did not attest"):
+                    cache.verify_gate_source(root, root, expected, full=False)
+            event["env"] = [["PI_COMPILED_GATE_SOURCE", expected]]
+            clippy.write_text(json.dumps(event))
+            cache.verify_gate_source(root, root, expected, full=False)
+            tests.write_text("test result: ok. 0 passed; 0 failed; 1 filtered out\n")
+            with self.assertRaisesRegex(cache.CacheError, "did not run"):
+                cache.verify_gate_source(root, root, expected, full=True)
+            tests.write_text("test embedded_assets::tests::gate_source_matches_compiled_package ... ok\n")
+            cache.verify_gate_source(root, root, expected, full=True)
+            with self.assertRaisesRegex(cache.CacheError, "changed"):
+                cache.verify_gate_source(root, root, "b" * 64, full=True)
+
     def test_pinned_toolchain_resolution_uses_channel_not_ambient_cargo(self):
         scratch = retained_scratch()
         main = scratch / "main"
@@ -556,6 +608,8 @@ class BuildCacheTests(unittest.TestCase):
             "    print(f'worktree {root}\\nHEAD stub\\n')\n"
             "elif len(args) == 5 and args[0] == '-C' and args[2:] == ['rev-parse', '--path-format=absolute', '--git-dir']:\n"
             "    print(root + '/.git')\n"
+            "elif args[0] == 'ls-files':\n"
+            "    print('Cargo.toml', end='\\0')\n"
             "else:\n"
             "    raise SystemExit('unexpected git command: ' + repr(args))\n"
             ,
@@ -873,6 +927,7 @@ class BuildCacheTests(unittest.TestCase):
             mock.patch.object(
                 cache, "configuration_identity", return_value={"fixture": True}
             ),
+            mock.patch.object(cache, "gate_source_id", return_value="f" * 64),
             mock.patch.object(cache, "measure_cache", side_effect=[before, after]),
             mock.patch.object(cache, "_new_run_dir", return_value=run_dir),
         ):

@@ -319,6 +319,17 @@ mod tests {
     const EMPTY: [u8; EMPTY_LEN] = super::lzss_compress::<EMPTY_LEN>(b"");
 
     #[test]
+    fn gate_source_matches_compiled_package() -> Result<(), &'static str> {
+        if let Some(expected) = std::env::var_os("PI_GATE_SOURCE_ID")
+            && option_env!("PI_COMPILED_GATE_SOURCE").map(std::ffi::OsStr::new)
+                != Some(expected.as_os_str())
+        {
+            return Err("test binary was built for different local gate inputs");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn compile_time_lzss_round_trips_and_compresses_repetition() {
         let decoded = super::lzss_decompress(&LZSS_FIXTURE_ENCODED, LZSS_FIXTURE.len())
             .expect("decode compile-time LZSS fixture");

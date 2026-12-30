@@ -757,6 +757,8 @@ def run_gate(
                 previous[signum] = signal.signal(signum, defer_signal)
         try:
             identity = configuration_identity(layout, environment, toolchain)
+            source_id = gate_source_id(layout.worktree_root)
+            identity["gate_source_id"] = source_id
             _write_json_new(run_dir / "cache-identity.json", identity)
             before = measure_cache(layout.target)
             _write_json_new(run_dir / "cache-before.json", before)
@@ -772,6 +774,7 @@ def run_gate(
 
             child_env = _clean_env(layout, environment, toolchain)
             child_env["PI_BUILD_CACHE_RUN_DIR"] = str(run_dir)
+            child_env["PI_GATE_SOURCE_ID"] = source_id
             command = [str(script), "--cache-coordinated", *gate_args]
             if received:
                 child_exit = 128 + received[-1]
@@ -966,6 +969,55 @@ def _print_report(layout: CacheLayout) -> int:
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0 if _snapshot_is_complete(payload["cache"]) else 74
 
+# A relative Cargo dep-info path can resolve in two different checkouts. Bind
+# the package to the actual bytes, not Git status (which misses dirty-to-dirty
+# changes), a success stamp, or the order in which worktrees ran.
+def gate_source_id(root: Path) -> str:
+    digest = hashlib.sha256(os.fsencode(root.resolve()) + b"\0")
+    inputs = _run_git([
+        "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+        "*.rs", "Cargo.toml", "Cargo.lock", "src", "tests", "benches", "examples",
+        "vendor/pi-models/models.json", "scripts/models.local.json", "CHANGELOG.md",
+        "README.md", "docs", ".cargo/config.toml", "rust-toolchain.toml",
+    ], root)
+    for name in sorted(set(inputs.split("\0")) - {""}):
+        try:
+            data = (root / name).read_bytes()
+        except FileNotFoundError:
+            # An unstaged deletion still appears in ls-files --cached.
+            continue
+        digest.update(os.fsencode(name) + b"\0")
+        digest.update(hashlib.sha256(data).digest())
+    return digest.hexdigest()
+
+
+def verify_gate_source(root: Path, logs: Path, expected: str, *, full: bool) -> None:
+    """Reject pre-contract build scripts, stale/absent test binaries and source drift."""
+    if not expected or gate_source_id(root) != expected:
+        raise CacheError("local gate source identity missing or changed during validation")
+    witnessed = False
+    with (logs / "clippy.jsonl").open(encoding="utf-8") as stream:
+        for line in stream:
+            if '"build-script-executed"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError as exc:
+                raise CacheError("malformed build-script evidence") from exc
+            if (event.get("reason") == "build-script-executed"
+                    and event.get("package_id", "").split("#")[0] == "path+" + root.as_uri()):
+                if ["PI_COMPILED_GATE_SOURCE", expected] not in event.get("env", []):
+                    raise CacheError("build script did not attest the current checkout")
+                witnessed = True
+    if not witnessed:
+        raise CacheError("missing local build-script evidence from Clippy")
+    if full:
+        marker = "test embedded_assets::tests::gate_source_matches_compiled_package ... ok"
+        with (logs / "cargo_test_--locked_--all-targets.log").open(errors="replace") as stream:
+            if not any(line.rstrip() == marker for line in stream):
+                raise CacheError("compiled source witness test did not run and pass")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -976,6 +1028,10 @@ def _parser() -> argparse.ArgumentParser:
 
     parent_entry = subparsers.add_parser("check-parent-entry", help=argparse.SUPPRESS)
     parent_entry.add_argument("parent_pid")
+
+    source = subparsers.add_parser("check-source", help=argparse.SUPPRESS)
+    source.add_argument("logs", type=Path)
+    source.add_argument("--fast", action="store_true")
 
     subparsers.add_parser(
         "report", help="measure the shared cache and configuration under the lease"
@@ -1010,6 +1066,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if arguments.command == "check-parent-entry":
             check_cooperative_parent_entry(arguments.parent_pid)
+            return 0
+        if arguments.command == "check-source":
+            verify_gate_source(Path.cwd(), arguments.logs, os.environ.get("PI_GATE_SOURCE_ID", ""),
+                               full=not arguments.fast)
             return 0
         if arguments.command == "gate":
             gate_args = list(arguments.gate_args)
