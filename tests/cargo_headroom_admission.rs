@@ -508,3 +508,80 @@ fn insufficient_target_headroom_emits_backoff_decision() {
     assert_eq!(decision["reason"], "insufficient_headroom");
     assert_eq!(decision["command_class"], "blocked");
 }
+
+fn check_inode_probe(case: &str, inode_row: &str, exit: i32, free: u8) {
+    let bin = tempfile::tempdir().expect("mock df directory");
+    let path = bin.path().join("df");
+    let mock = format!(
+        r#"#!/bin/sh
+case "$1" in
+    -Pk) printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' '/dev/disk 1000000 980000 20000 98% /' ;;
+    -Pi) printf '%s\n' {}; exit {exit} ;;
+    *) exit 1 ;;
+esac
+"#,
+        shell_single_quote(inode_row)
+    );
+    std::fs::write(&path, mock).expect("write mock df");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod mock df");
+    let output = run_admission(
+        case,
+        &format!("{}:/usr/bin:/bin", bin.path().display()),
+        &[
+            "--runner",
+            "local",
+            "--min-inode-free-pct",
+            "5",
+            "fmt",
+            "--check",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (status, decision, reason) = if free >= 5 {
+        (0, "allow", "explicit_local_runner")
+    } else {
+        (2, "backoff", "insufficient_headroom")
+    };
+    assert_eq!(
+        output.status.code(),
+        Some(status),
+        "{case}: {stdout} {stderr}"
+    );
+    assert!(
+        stdout.contains(&format!("inode_free={free}%")),
+        "{case}: {stdout}"
+    );
+    let actual = decision_from_stdout(&output);
+    assert_eq!(actual["decision"], decision, "{case}");
+    assert_eq!(actual["reason"], reason, "{case}");
+}
+
+#[test]
+fn macos_inode_layout_does_not_read_block_capacity_as_inode_usage() {
+    let row = "Filesystem 512-blocks Used Available Capacity iused ifree %iused Mounted on\n\
+               /dev/disk 1000000 980000 20000 98% 30 970 3% /";
+    check_inode_probe("macos-inodes", row, 0, 97);
+}
+
+fn gnu_inode_row(used: &str) -> String {
+    format!("Filesystem Inodes IUsed IFree IUse% Mounted on\n/dev/disk 1000 30 970 {used} /")
+}
+
+#[test]
+fn gnu_inode_usage_respects_threshold_and_decimal_notation() {
+    for (used, free) in [("3%", 97), ("08%", 92), ("95%", 5), ("96%", 4)] {
+        check_inode_probe(&format!("gnu-inodes-{free}"), &gnu_inode_row(used), 0, free);
+    }
+}
+
+#[test]
+fn missing_malformed_or_failed_inode_probes_fail_closed() {
+    let blocks =
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk 100 3 97 3% /";
+    check_inode_probe("inode-no-header", blocks, 0, 0);
+    check_inode_probe("inode-failed", &gnu_inode_row("3%"), 1, 0);
+    for bad in ["abc", "1%2%", "3", "101%", "99999999999999999999%"] {
+        check_inode_probe(&format!("inode-invalid-{bad}"), &gnu_inode_row(bad), 0, 0);
+    }
+}

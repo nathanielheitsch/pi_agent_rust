@@ -28,6 +28,11 @@ Optional source-bound individual reviews use the index-only schema documented
 at REVIEW_PATH below. Missing records authorize nothing; reviews never waive
 incomplete required scanner evidence or establish global export completeness.
 
+UBS 5.5.26 counts staged Cargo.toml and Cargo.lock as Rust sources and runs
+Cargo against an incomplete shadow workspace when it sees the manifest.
+Exclude those two names on mixed stages, not any .rs files. The full local
+gate validates the Cargo workspace; native Rust coverage must still be exact.
+
 Native location columns follow one explicit contract in both validation sites
 (decode_native_scan and load_individual_reviews): every `col`/`column` value is
 a positive 1-based Unicode character (scalar/code-point) position -- not a byte
@@ -1585,6 +1590,26 @@ def staged_rust_files(root: Path) -> list[str]:
         root,
     )
     return [item for item in proc.stdout.split("\0") if item]
+
+
+MANIFEST_BASENAMES = ("Cargo.toml", "Cargo.lock")
+MANIFEST_EXCLUDE = "--exclude=" + ",".join(MANIFEST_BASENAMES)
+
+
+def staged_cargo_manifests(root: Path) -> list[str]:
+    """Only files present in the staged snapshot can enter the UBS shadow."""
+    proc = run(["git", "diff", "--cached", "--name-only", "-z", "--no-ext-diff",
+                "--diff-filter=ACMRT"], root)
+    return [path for path in proc.stdout.split("\0")
+            if path and Path(path).name in MANIFEST_BASENAMES]
+
+
+def ubs_scan_command(ubs: str, manifests: list[str]) -> list[str]:
+    """The exact native invocation; the manifest exclusion only when staged."""
+    command = [ubs, "--staged", "--only=rust", "--format=jsonl", "--all-occurrences", "--ci"]
+    if manifests:
+        command.append(MANIFEST_EXCLUDE)
+    return command + ["."]
 
 
 def staged_added_lines(root: Path) -> set[tuple[str, int]]:
@@ -3206,6 +3231,23 @@ def run_scan_result_self_test() -> None:
         body = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn example() {\n        risky();\n    }\n}\n"
         source_path.write_bytes(body.encode())
         git("add", "--", "src/fixture.rs")
+        # Exercise the native evidence controls below on a mixed index. Only
+        # staged manifests trigger exclusion, and they cannot mask a lost .rs.
+        base = ["ubs", "--staged", "--only=rust", "--format=jsonl", "--all-occurrences", "--ci"]
+        (root / "Cargo.toml").write_text('[package]\nname = "fixture"\n', encoding="utf-8")
+        check("unstaged manifest preserves native invocation",
+              ubs_scan_command("ubs", staged_cargo_manifests(root)) == base + ["."])
+        (root / "Cargo.lock").write_text("version = 3\n", encoding="utf-8")
+        git("add", "--", "Cargo.lock")
+        check("lockfile alone counts as Cargo input", staged_cargo_manifests(root) == ["Cargo.lock"])
+        (root / "src/Cargo.toml").write_bytes(b"[workspace]\n")
+        (root / "src/Cargo.toml.bak").write_bytes(b"not a manifest\n")
+        git("add", "--", "Cargo.toml", "src/Cargo.toml", "src/Cargo.toml.bak")
+        manifests = staged_cargo_manifests(root)
+        check("only staged root and nested Cargo inputs",
+              sorted(manifests) == ["Cargo.lock", "Cargo.toml", "src/Cargo.toml"])
+        check("mixed index excludes only Cargo metadata",
+              ubs_scan_command("ubs", manifests) == base + ["--exclude=Cargo.toml,Cargo.lock", "."])
         snapshot = capture_scan_snapshot(root)
         finding = Finding("warning", "src/fixture.rs", 5, "synthetic diagnostic", 9,
                           "rust.synthetic.rule", "0" * 16, "sha256:" + "1" * 64)
@@ -3297,6 +3339,7 @@ def run_scan_result_self_test() -> None:
             ("failed module", "totals", "failed_modules", ["rust"]),
             ("unknown language", "scanner", "language", "other"),
             ("source count mismatch", "scanner", "files", 99),
+            ("source under-coverage", "scanner", "files", 0),
             ("conflicting totals", "totals", "warning", 2),
             ("unknown finding schema", "finding", "schema", "other"),
             ("unknown severity", "finding", "severity", "unknown"),
@@ -3511,7 +3554,7 @@ def main() -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run waiver, parser, scan, hook and synthetic indexed individual-review checks.",
+        help="Run waiver, parser, manifest-staging, scan, hook and synthetic indexed individual-review checks.",
     )
     parser.add_argument(
         "--fail-on-info",
@@ -3555,6 +3598,7 @@ def main() -> int:
         # Snapshot every scanned source before scanning, including no-record mode.
         args.scan_snapshot = capture_scan_snapshot(root)
         args.individual_reviews = load_individual_reviews(root)
+        manifests = staged_cargo_manifests(root)
         verify_scan_snapshot(root, args.scan_snapshot)
     except (ReviewError, OSError, UnicodeError, json.JSONDecodeError) as error:
         print(f"UBS native scan inputs rejected: {error}.", file=sys.stderr)
@@ -3569,11 +3613,15 @@ def main() -> int:
     if ubs is None:
         print("UBS staged delta: 'ubs' command not found.", file=sys.stderr)
         return 127
+    if manifests:
+        print("UBS staged delta: staged Cargo manifest(s) excluded from the Rust "
+              f"source scan ({', '.join(manifests)}); manifest validation remains in "
+              "scripts/verify_local.sh and every staged Rust file is still scanned.")
     env = os.environ.copy()
     env["UBS_OUTPUT_FORMAT"] = "jsonl"
     try:
         proc = subprocess.run(
-            [ubs, "--staged", "--only=rust", "--format=jsonl", "--all-occurrences", "--ci", "."],
+            ubs_scan_command(ubs, manifests),
             cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="strict", env=env,
         )

@@ -829,20 +829,42 @@ LOCAL_PROCESS_STATUS="$(json_field "$LOCAL_PROCESS_PRESSURE_JSON" status)"
 HEADROOM_OK=1
 HEADROOM_FAILURES=()
 
+# macOS df -Pi still has block Capacity in column 5; GNU puts IUse% there.
+# Treat failed or unrecognized probes as fully used, even on partial output.
+df_inode_used_percent() {
+    local output value
+    if ! output="$(LC_ALL=C df -Pi "$1")"; then
+        printf '%s' 100
+        return
+    fi
+    value="$(printf '%s\n' "$output" | awk '
+        NR == 1 {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "%iused" || $i == "IUse%") column = i
+            }
+        }
+        NR == 2 && column && $column ~ /^[0-9]+%$/ {
+            # Normalize decimal here so Bash never interprets 08 as octal.
+            used = substr($column, 1, length($column) - 1) + 0
+            if (used <= 100) print used
+        }
+    ')"
+    printf '%s' "${value:-100}"
+}
+
 probe_headroom() {
     local label="$1"
     local path="$2"
     local disk_row avail_kb mount_point avail_mb inode_used_pct inode_free_pct
 
-    disk_row="$(df -Pk "$path" | awk 'NR==2 {print $4 "|" $6}')"
+    disk_row="$(LC_ALL=C df -Pk "$path" | awk 'NR==2 {print $4 "|" $6}')"
     [[ -n "$disk_row" ]] || die "unable to read disk stats for $label path '$path'"
 
     avail_kb="${disk_row%%|*}"
     mount_point="${disk_row#*|}"
     avail_mb=$((avail_kb / 1024))
 
-    inode_used_pct="$(df -Pi "$path" | awk 'NR==2 {gsub(/%/, "", $5); print $5}')"
-    [[ -n "$inode_used_pct" ]] || inode_used_pct=100
+    inode_used_pct="$(df_inode_used_percent "$path")"
     inode_free_pct=$((100 - inode_used_pct))
 
     echo "[cargo-headroom] $label mount=$mount_point free=${avail_mb}MB inode_free=${inode_free_pct}% path=$path"
