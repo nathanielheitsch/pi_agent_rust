@@ -37,7 +37,6 @@ include = [
     "/CHANGELOG.md",
     "/build.rs",
     "/src/**",
-    "!/src/bin/pi_legacy_capture.rs",
 ]
 
 [lib]

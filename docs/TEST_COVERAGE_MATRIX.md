@@ -59,7 +59,6 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/autocomplete.rs` | Prompt autocomplete | Unit; interactive coverage via `tests/tui_state.rs`. |
 | `src/bash_mediation.rs` | Bash mediation | `tests/bash_mediation.rs`. |
 | `src/bash_mediation/dcg.rs` | Bash deterministic command generator grammar and constraints | Unit; `tests/bash_mediation.rs`. |
-| `src/bin/pi_legacy_capture.rs` | Retired capture source | Not a Cargo target or package input (`bd-9ndde`). |
 | `src/bin/pi_mcp_fixture.rs` | MCP test fixture binary | Waived glue; test-support binary driven by `tests/mcp.rs`. |
 | `src/bin/pi_trace_viewer.rs` | Offline trace viewer | `tests/ext_conformance.rs` with `internal-trace-viewer` (opt-in). |
 | `src/bpe.rs` | Vendored tiktoken BPE core (bd-w8q6u): rank tables loaded from gzip assets for token counting | Unit (2 tests); exercised through `src/token_count.rs` and its tests. |
