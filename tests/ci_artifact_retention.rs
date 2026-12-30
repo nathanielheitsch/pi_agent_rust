@@ -2,41 +2,10 @@
 #![allow(clippy::too_many_lines)]
 #![allow(clippy::cast_precision_loss)]
 
-//! CI Artifact Retention + Log Triage Workflow (bd-3uqg.8.11).
-//!
-//! Validates:
-//! 1. CI workflow captures provider test artifacts with explicit retention policy.
-//! 2. E2E runner generates structured failure diagnostics and triage output.
-//! 3. Failure digests include replay commands and root cause classification.
-//! 4. Artifact retention policy is documented and enforced.
-//!
-//! Run:
-//! ```bash
-//! cargo test --test ci_artifact_retention -- --nocapture
-//! ```
-//!
-//! Regenerate the tracked summary explicitly with:
-//! ```bash
-//! PI_GENERATE_ARTIFACT_RETENTION_REPORT=1 \
-//!   cargo test --test ci_artifact_retention artifact_retention_summary_report -- --exact --nocapture
-//! ```
+//! Local provider failure diagnostics, replay artifacts and triage runbooks.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-
-const GENERATE_ARTIFACT_RETENTION_REPORT_ENV: &str = "PI_GENERATE_ARTIFACT_RETENTION_REPORT";
-
-fn artifact_retention_report_generation_enabled(raw: Option<&str>) -> bool {
-    raw == Some("1")
-}
-
-fn artifact_retention_report_generation_requested() -> bool {
-    artifact_retention_report_generation_enabled(
-        std::env::var(GENERATE_ARTIFACT_RETENTION_REPORT_ENV)
-            .ok()
-            .as_deref(),
-    )
-}
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -49,72 +18,6 @@ fn load_text(path: &Path) -> Option<String> {
 fn load_json(path: &Path) -> Option<Value> {
     let text = load_text(path)?;
     serde_json::from_str(&text).ok()
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// CI workflow artifact retention validation
-// ═══════════════════════════════════════════════════════════════════════
-
-#[test]
-fn ci_workflow_has_explicit_retention_policy() {
-    let root = repo_root();
-    let ci_path = root.join(".github/workflows/ci.yml");
-    let content = load_text(&ci_path).expect("CI workflow must exist");
-
-    // Verify conformance reports have retention-days
-    assert!(
-        content.contains("name: conformance-reports"),
-        "CI must upload conformance-reports artifact"
-    );
-
-    // Verify provider test artifacts are captured
-    assert!(
-        content.contains("name: provider-test-artifacts"),
-        "CI must upload provider-test-artifacts"
-    );
-
-    // Verify shard artifacts have retention-days
-    assert!(
-        content.contains("retention-days: 30"),
-        "CI must specify retention-days for artifacts"
-    );
-
-    // Verify full_suite_gate artifacts are captured
-    assert!(
-        content.contains("full_suite_gate") || content.contains("full-suite-gate"),
-        "CI must upload full-suite-gate artifacts"
-    );
-
-    // Verify e2e_results are captured
-    assert!(
-        content.contains("e2e_results"),
-        "CI must upload e2e_results artifacts"
-    );
-
-    eprintln!("[OK] CI workflow has explicit retention policy");
-}
-
-#[test]
-fn ci_workflow_captures_provider_failure_artifacts() {
-    let root = repo_root();
-    let ci_path = root.join(".github/workflows/ci.yml");
-    let content = load_text(&ci_path).expect("CI workflow must exist");
-
-    // Provider test failure artifacts
-    let required_patterns = [
-        "tests/e2e_results/**/*.json",
-        "tests/e2e_results/**/*.jsonl",
-        "tests/e2e_results/**/*.log",
-    ];
-
-    for pattern in &required_patterns {
-        assert!(
-            content.contains(pattern),
-            "CI must capture {pattern} for provider failure triage"
-        );
-    }
-
-    eprintln!("[OK] CI workflow captures provider failure artifacts");
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -346,37 +249,6 @@ fn triage_workflow_covers_provider_failure_patterns() {
     eprintln!("[OK] Triage workflow covers provider failure patterns");
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-// Artifact retention policy document
-// ═══════════════════════════════════════════════════════════════════════
-
-#[test]
-fn artifact_retention_policy_consistent() {
-    let root = repo_root();
-    let ci_path = root.join(".github/workflows/ci.yml");
-    let content = load_text(&ci_path).expect("CI workflow must exist");
-
-    // Count retention-days occurrences — should be consistent
-    let retention_count = content.matches("retention-days: 30").count();
-    assert!(
-        retention_count >= 2,
-        "CI must have at least 2 explicit retention-days: 30 (shards + conformance), got {retention_count}"
-    );
-
-    // Verify if-no-files-found is set for all upload steps
-    let upload_count = content.matches("actions/upload-artifact").count();
-    let if_no_files_count = content.matches("if-no-files-found:").count();
-    // Most uploads should have if-no-files-found
-    assert!(
-        if_no_files_count >= upload_count.saturating_sub(2),
-        "Most artifact uploads should specify if-no-files-found policy"
-    );
-
-    eprintln!(
-        "[OK] Artifact retention policy consistent ({retention_count} explicit retention-days)"
-    );
-}
-
 #[test]
 fn provider_test_infrastructure_produces_structured_output() {
     let root = repo_root();
@@ -412,106 +284,4 @@ fn provider_test_infrastructure_produces_structured_output() {
     );
 
     eprintln!("[OK] Provider test infrastructure produces structured output");
-}
-
-#[test]
-fn artifact_retention_report_generation_requires_exact_one() {
-    assert!(!artifact_retention_report_generation_enabled(None));
-    assert!(!artifact_retention_report_generation_enabled(Some("")));
-    assert!(!artifact_retention_report_generation_enabled(Some("0")));
-    assert!(!artifact_retention_report_generation_enabled(Some("true")));
-    assert!(!artifact_retention_report_generation_enabled(Some(" 1")));
-    assert!(!artifact_retention_report_generation_enabled(Some("1 ")));
-    assert!(artifact_retention_report_generation_enabled(Some("1")));
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// Summary: Comprehensive artifact retention report
-// ═══════════════════════════════════════════════════════════════════════
-
-#[test]
-fn artifact_retention_summary_report() {
-    let root = repo_root();
-    let report_dir = root.join("tests/full_suite_gate");
-
-    let ci_path = root.join(".github/workflows/ci.yml");
-    let ci_content = load_text(&ci_path).unwrap_or_default();
-
-    let upload_count = ci_content.matches("actions/upload-artifact").count();
-    let retention_30d = ci_content.matches("retention-days: 30").count();
-    let total_paths = ci_content.matches("pi_agent_rust/tests/").count();
-
-    let report = serde_json::json!({
-        "schema": "pi.ci.artifact_retention_report.v1",
-        "bead": "bd-3uqg.8.11",
-        "generated_at": chrono::Utc::now().to_rfc3339(),
-        "ci_workflow": {
-            "artifact_upload_steps": upload_count,
-            "explicit_retention_30d": retention_30d,
-            "test_path_references": total_paths,
-        },
-        "artifact_categories": [
-            {
-                "name": "conformance-reports",
-                "retention_days": 30,
-                "includes": ["ext_conformance/**", "e2e_results/**", "quarantine_*"],
-            },
-            {
-                "name": "provider-test-artifacts",
-                "retention_days": 30,
-                "includes": ["full_suite_gate/**", "cross_platform_reports/**"],
-            },
-            {
-                "name": "ci-shard-*",
-                "retention_days": 30,
-                "includes": ["e2e_results/ci-shards/<shard>/"],
-            },
-            {
-                "name": "coverage",
-                "retention_days": 90,
-                "includes": ["llvm-cov-summary.txt", "lcov.info", "llvm-cov/html"],
-            },
-        ],
-        "triage_artifacts": {
-            "failure_digest": "tests/e2e_results/<ts>/<suite>/failure_digest.json",
-            "failure_timeline": "tests/e2e_results/<ts>/<suite>/failure_timeline.jsonl",
-            "replay_bundle": "tests/full_suite_gate/replay_bundle.json",
-            "evidence_contract": "tests/e2e_results/<ts>/evidence_contract.json",
-        },
-        "documentation": {
-            "qa_runbook": "docs/qa-runbook.md",
-            "ci_operator_runbook": "docs/ci-operator-runbook.md",
-            "auth_troubleshooting": "docs/provider-auth-troubleshooting.md",
-            "testing_policy": "docs/testing-policy.md",
-        },
-    });
-
-    let report_path = report_dir.join("artifact_retention_report.json");
-    let report_json =
-        serde_json::to_string_pretty(&report).expect("serialize artifact retention report");
-    let generate = artifact_retention_report_generation_requested();
-    if generate {
-        std::fs::create_dir_all(&report_dir).expect("create artifact retention report directory");
-        std::fs::write(&report_path, report_json).expect("write artifact retention report");
-    } else {
-        eprintln!(
-            "  Report not written; set {GENERATE_ARTIFACT_RETENTION_REPORT_ENV}=1 to regenerate the tracked artifact"
-        );
-    }
-
-    eprintln!("\n=== Artifact Retention Report ===");
-    eprintln!("  Upload steps: {upload_count}");
-    eprintln!("  Explicit 30d retention: {retention_30d}");
-    eprintln!("  Test path references: {total_paths}");
-    eprintln!(
-        "  Report: {} ({})",
-        report_path.display(),
-        if generate { "generated" } else { "not written" }
-    );
-    eprintln!();
-
-    assert!(
-        upload_count >= 3,
-        "CI must have at least 3 artifact upload steps, got {upload_count}"
-    );
 }

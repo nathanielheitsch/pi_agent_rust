@@ -758,46 +758,7 @@ fn evidence_contract_referenced_in_runner() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Section 9: CI workflow enforces artifact schemas
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[test]
-fn ci_workflow_captures_jsonl_artifacts() {
-    let ci_path = repo_root().join(".github/workflows/ci.yml");
-    let content = load_text(&ci_path).expect("CI workflow must exist");
-
-    assert!(
-        content.contains("**/*.jsonl"),
-        "CI must capture JSONL artifacts (test-log.jsonl, artifact-index.jsonl)"
-    );
-    assert!(
-        content.contains("**/*.json"),
-        "CI must capture JSON artifacts (result.json, evidence_contract.json)"
-    );
-}
-
-#[test]
-fn ci_workflow_has_correlation_id_support() {
-    let ci_path = repo_root().join(".github/workflows/ci.yml");
-    let content = load_text(&ci_path).expect("CI workflow must exist");
-    assert!(
-        content.contains("CORRELATION_ID") || content.contains("correlation_id"),
-        "CI workflow must support correlation IDs for cross-shard tracing"
-    );
-}
-
-#[test]
-fn ci_workflow_artifact_upload_covers_provider_tests() {
-    let ci_path = repo_root().join(".github/workflows/ci.yml");
-    let content = load_text(&ci_path).expect("CI workflow must exist");
-    assert!(
-        content.contains("provider-test-artifacts") || content.contains("provider_test_artifacts"),
-        "CI must upload provider test artifacts"
-    );
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Section 10: Provider-specific artifact validation
+// Section 9: Provider-specific artifact validation
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -834,7 +795,7 @@ fn artifact_contract_provider_variants_have_credential_source() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Section 11: Cross-reference validation (tests exist that enforce schemas)
+// Section 10: Cross-reference validation (tests exist that enforce schemas)
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -900,7 +861,7 @@ fn provider_e2e_test_files_use_test_harness() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Section 12: Comprehensive validation report
+// Section 11: Comprehensive validation report
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -947,16 +908,7 @@ fn comprehensive_artifact_schema_validation_report() {
         "status": if matrix_ok { "pass" } else { "fail" },
     }));
 
-    // Check 5: CI captures JSONL artifacts
-    let ci_path = repo_root().join(".github/workflows/ci.yml");
-    let ci = load_text(&ci_path).unwrap_or_default();
-    let ci_captures = ci.contains("**/*.jsonl") && ci.contains("**/*.json");
-    checks.push(serde_json::json!({
-        "check": "ci_captures_structured_artifacts",
-        "status": if ci_captures { "pass" } else { "fail" },
-    }));
-
-    // Check 6: Replay bundle exists with valid schema
+    // Check 5: Replay bundle exists with valid schema
     let replay_ok = load_json(&repo_root().join("tests/full_suite_gate/replay_bundle.json"))
         .is_some_and(|b| b["schema"].as_str() == Some("pi.e2e.replay_bundle.v1"));
     checks.push(serde_json::json!({
@@ -964,20 +916,24 @@ fn comprehensive_artifact_schema_validation_report() {
         "status": if replay_ok { "pass" } else { "skip" },
     }));
 
-    // Check 7: Harness produces valid JSONL
+    // Check 6: Validate real output, not upload globs in a workflow file.
     let h = TestHarness::new("inner_validation");
     h.info("test");
-    let valid_jsonl = validate_jsonl(&h.dump_logs()).is_empty();
+    let logs = h.dump_logs();
+    let valid_jsonl = !logs.trim().is_empty() && validate_jsonl(&logs).is_empty();
     checks.push(serde_json::json!({
         "check": "harness_produces_valid_jsonl",
         "status": if valid_jsonl { "pass" } else { "fail" },
     }));
 
-    // Check 8: Correlation IDs in CI
-    let ci_corr = ci.contains("CORRELATION_ID") || ci.contains("correlation_id");
+    let path = h.temp_path("test-log.jsonl");
+    std::fs::write(&path, logs).expect("write harness log");
+    h.record_artifact("test-log.jsonl", &path);
+    let index = h.dump_artifact_index();
+    let valid_index = !index.trim().is_empty() && validate_jsonl(&index).is_empty();
     checks.push(serde_json::json!({
-        "check": "ci_correlation_id_support",
-        "status": if ci_corr { "pass" } else { "fail" },
+        "check": "harness_produces_valid_artifact_index",
+        "status": if valid_index { "pass" } else { "fail" },
     }));
 
     let passed = checks.iter().filter(|c| c["status"] == "pass").count();
@@ -1005,15 +961,11 @@ fn comprehensive_artifact_schema_validation_report() {
     eprintln!("  Failed: {}", total - passed - skipped);
     eprintln!("  Report: {}", report_path.display());
 
-    assert!(
-        passed >= total - skipped - 1,
-        "At least {}/{total} checks must pass (excluding skips), got {passed}",
-        total - skipped - 1
-    );
+    assert_eq!(passed + skipped, total, "Failed schema checks: {report}");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Section 13: Formal evidence contract schema (pi.qa.evidence_contract.v1)
+// Section 12: Formal evidence contract schema (pi.qa.evidence_contract.v1)
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]

@@ -22,9 +22,6 @@ rustc-ice-*.txt
 # local Pi agent config (may contain API keys)
 .pi/
 
-# Local legacy pi-mono dependency provisioning symlink (machine-specific).
-/legacy_pi_mono_code/pi-mono/node_modules
-
 # Model-catalog generator (scripts/gen-model-catalog.mjs, gh #117)
 /scripts/node_modules
 /scripts/models.generated.candidate.ts
@@ -64,11 +61,8 @@ storage.sqlite3
 .codex_space_probe
 .space_probe_bytes
 # Per-agent ambient-context hook state (`ee capture`, writes .ee/hook-state/).
-# Left untracked it shows up in every session's `git status` and, worse, trips
-# the strict release contract's "clean tree, tracked AND untracked" check, so
-# `dsr build --dry-run` cannot reach per-target planning from a working
-# checkout.
 .ee/
+# Local performance evidence staging used by scripts/perf/orchestrate.sh.
 .rch-tmp/
 .tmp-*/
 .tmp-*
@@ -232,9 +226,7 @@ src/bin/test_time.rs
 /fix_tools_write.rs
 
 # ACFS ephemeral patterns (auto-generated agent artifacts)
-# NOTE: a bare `core` pattern here used to swallow the vendored
-# legacy_pi_mono_code/.../src/core/ directory (the slash-differential
-# suite's pi-mono runner), so the pattern is anchored to the repo root.
+# Anchor core dumps at the root to avoid hiding source directories named core.
 /core
 /core.*
 core.[0-9]*
