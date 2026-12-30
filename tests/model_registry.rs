@@ -20,6 +20,31 @@ use pi::models::{ModelRegistry, default_models_path, model_requires_configured_c
 // ============================================================================
 
 #[test]
+fn bundled_catalog_preserves_keys_and_local_model_overrides() {
+    let catalog: serde_json::Value =
+        serde_json::from_str(include_str!("../vendor/pi-models/models.json")).unwrap();
+    for (provider, rows) in catalog.as_object().unwrap() {
+        for (id, row) in rows.as_object().unwrap() {
+            assert_eq!(row["provider"].as_str(), Some(provider.as_str()));
+            assert_eq!(row["id"].as_str(), Some(id.as_str()));
+        }
+    }
+
+    let overlay: serde_json::Value =
+        serde_json::from_str(include_str!("../scripts/models.local.json")).unwrap();
+    let providers = overlay["providers"].as_object().unwrap();
+    assert!(!providers.is_empty());
+    for (provider, rows) in providers {
+        for (id, row) in rows.as_object().unwrap() {
+            assert_eq!(
+                &catalog[provider][id], row,
+                "local override {provider}/{id}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_built_in_models_without_api_keys() {
     let harness = TestHarness::new("test_built_in_models_without_api_keys");
     harness.section("Setup");

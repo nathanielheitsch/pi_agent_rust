@@ -14,7 +14,7 @@
     "    1M context, and the z.ai coding endpoint.",
     "",
     "To add a pi-local model or pin a curated value, add/edit it under providers below.",
-    "Run: node scripts/gen-model-catalog.mjs   (writes scripts/models.generated.candidate.ts)."
+    "Optional: node scripts/gen-model-catalog.mjs emits a JSON upgrade candidate on stdout."
   ],
   "providers": {
     "google-antigravity": {

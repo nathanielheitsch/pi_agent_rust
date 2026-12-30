@@ -12,11 +12,10 @@ struct EmbeddedTextAsset {
 
 const EMBEDDED_TEXT_ASSETS: [EmbeddedTextAsset; 4] = [
     EmbeddedTextAsset {
-        // Generated catalog data only; no TypeScript checkout or runtime is required.
-        source: "vendor/pi-models/models.generated.ts",
-        output_name: "legacy-models-generated.ts.gz",
-        metadata_prefix: "LEGACY_MODELS_GENERATED_TS",
-        checksum_prefix: Some("LEGACY_MODELS_GENERATED_TS"),
+        source: "vendor/pi-models/models.json",
+        output_name: "model-catalog.json.gz",
+        metadata_prefix: "MODEL_CATALOG_JSON",
+        checksum_prefix: Some("MODEL_CATALOG_JSON"),
     },
     EmbeddedTextAsset {
         source: "docs/provider-upstream-model-ids-snapshot.json",
