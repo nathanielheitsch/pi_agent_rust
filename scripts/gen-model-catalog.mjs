@@ -1,15 +1,9 @@
 #!/usr/bin/env node
 
-// Model-catalog generator for pi_agent_rust (gh #117 — optional "source the
-// catalog from the upstream generated @earendil-works/pi-ai artifact" path).
-//
-// WHAT
-//   Reads the upstream generated catalog (the baked `MODELS` export shipped in
-//   @earendil-works/pi-ai's dist/models.generated.js) and re-emits it as the
-//   exact `export const MODELS = {...} as const;` TypeScript that
-//   src/models.rs::parse_legacy_generated_models() already accepts. Each model
-//   keeps its `} satisfies Model<"<api>">,` clause (the Rust parser's
-//   SATISFIES_RE strips those at parse time). The Rust parser is NOT changed.
+// Optional upgrade candidate only. The Rust build and runtime consume the
+// checked-in vendor/pi-models/models.json without running this tool.
+// The pinned upstream MODELS artifact is newer than the vendored snapshot;
+// expect drift. Review all changes separately from format migrations.
 //
 // LOCAL OVERLAY (never regress pi-local entries)
 //   pi-local-only entries and pi-curated overrides of upstream entries live in
@@ -23,21 +17,9 @@
 //       providers, which upstream does not carry at all.
 //
 // USAGE
-//   npm --prefix scripts ci                         # install the pinned deps
-//   node scripts/gen-model-catalog.mjs              # -> scripts/models.generated.candidate.ts (SAFE default)
-//   node scripts/gen-model-catalog.mjs --out FILE   # write the TS to FILE
-//   node scripts/gen-model-catalog.mjs --check FILE # exit 1 if FILE != generated output (drift detection)
-//
-// The default output is a CANDIDATE file and does NOT touch the vendored
-// catalog. See the "_README" block in scripts/models.local.json for why the
-// vendored catalog is not (yet) regenerated from this upstream: the only
-// published @earendil-works/pi-ai line (0.74.0+) is ~23-30 minor versions ahead
-// of the vendored 0.51-era catalog (999 vs 687 models, +15 providers, and it
-// omits the pi-local google-* providers), so an in-place overwrite would be a
-// large, separately-warranted catalog upgrade rather than a safe drop-in.
-//
-// No runtime network access and not invoked from build.rs — this is a
-// manual / CI generator only.
+//   node scripts/gen-model-catalog.mjs              # JSON candidate on stdout
+//   node scripts/gen-model-catalog.mjs --out FILE   # create a new candidate file
+//   node scripts/gen-model-catalog.mjs --check FILE # compare catalog data, ignoring key order
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -49,24 +31,6 @@ const require = createRequire(import.meta.url);
 
 const UPSTREAM_PKG = "@earendil-works/pi-ai";
 const LOCAL_OVERLAY = resolvePath(HERE, "models.local.json");
-const DEFAULT_OUT = resolvePath(HERE, "models.generated.candidate.ts");
-
-// Field order matches the vendored catalog's per-model object layout exactly.
-const MODEL_FIELD_ORDER = [
-  "id",
-  "name",
-  "api",
-  "provider",
-  "baseUrl",
-  "compat",
-  "reasoning",
-  "input",
-  "cost",
-  "contextWindow",
-  "maxTokens",
-  "headers",
-];
-const COST_FIELD_ORDER = ["input", "output", "cacheRead", "cacheWrite"];
 
 function parseArgs(argv) {
   const args = { out: null, check: null };
@@ -126,13 +90,7 @@ async function loadUpstreamCatalog() {
 }
 
 function loadLocalOverlay() {
-  let raw;
-  try {
-    raw = readFileSync(LOCAL_OVERLAY, "utf8");
-  } catch {
-    return {};
-  }
-  const parsed = JSON.parse(raw);
+  const parsed = JSON.parse(readFileSync(LOCAL_OVERLAY, "utf8"));
   // Accept either { providers: {...} } or a bare { provider: {...} } map.
   const providers = parsed.providers ?? parsed;
   const out = {};
@@ -154,87 +112,12 @@ function mergeCatalogs(upstream, local) {
   return out;
 }
 
-function fmtNum(n) {
-  if (typeof n !== "number" || !Number.isFinite(n)) return "0";
-  // Avoid scientific notation for the small magnitudes used by costs.
-  if (Number.isInteger(n)) return String(n);
-  return n.toFixed(12).replace(/0+$/, "").replace(/\.$/, "");
-}
-
-function emitModel(model, tab) {
-  const t = tab;
-  const lines = [];
-  for (const field of MODEL_FIELD_ORDER) {
-    if (!(field in model)) continue;
-    const v = model[field];
-    switch (field) {
-      case "id":
-      case "name":
-      case "api":
-      case "provider":
-      case "baseUrl":
-        lines.push(`${t}\t${field}: ${JSON.stringify(String(v))},`);
-        break;
-      case "reasoning":
-        lines.push(`${t}\t${field}: ${v ? "true" : "false"},`);
-        break;
-      case "input":
-        lines.push(`${t}\tinput: [${(v ?? []).map((x) => JSON.stringify(String(x))).join(", ")}],`);
-        break;
-      case "contextWindow":
-      case "maxTokens":
-        lines.push(`${t}\t${field}: ${fmtNum(v)},`);
-        break;
-      case "cost": {
-        const c = v ?? {};
-        lines.push(`${t}\tcost: {`);
-        for (const ck of COST_FIELD_ORDER) lines.push(`${t}\t\t${ck}: ${fmtNum(c[ck] ?? 0)},`);
-        lines.push(`${t}\t},`);
-        break;
-      }
-      case "compat":
-      case "headers":
-        if (v && (typeof v !== "object" || Object.keys(v).length > 0)) {
-          lines.push(`${t}\t${field}: ${JSON.stringify(v)},`);
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  return lines;
-}
-
-function emitCatalog(merged, version) {
-  const out = [];
-  out.push("// This file is auto-generated by scripts/gen-model-catalog.mjs");
-  out.push(
-    `// Source: ${UPSTREAM_PKG}@${version} (upstream MODELS artifact) + scripts/models.local.json overlay`,
-  );
-  out.push(
-    "// Do not edit manually - run 'node scripts/gen-model-catalog.mjs --out <this file>' to update",
-  );
-  out.push("");
-  out.push('import type { Model } from "./types.js";');
-  out.push("");
-  out.push("export const MODELS = {");
-
-  const providers = Object.keys(merged).sort((a, b) => a.localeCompare(b));
-  for (const provider of providers) {
-    out.push(`\t${JSON.stringify(provider)}: {`);
-    const ids = Object.keys(merged[provider]).sort((a, b) => a.localeCompare(b));
-    for (const id of ids) {
-      const model = merged[provider][id];
-      out.push(`\t\t${JSON.stringify(id)}: {`);
-      out.push(...emitModel(model, "\t\t"));
-      const api = String(model.api ?? "");
-      out.push(`\t\t} satisfies Model<${JSON.stringify(api)}>,`);
-    }
-    out.push("\t},");
-  }
-  out.push("} as const;");
-  out.push("");
-  return out.join("\n");
+// Keep all metadata, including fields the Rust registry does not yet read.
+function emitCatalog(merged) {
+  return JSON.stringify(merged, (_, value) => {
+    if (!isPlainObject(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]));
+  }, 2) + "\n";
 }
 
 async function main() {
@@ -260,7 +143,7 @@ async function main() {
   const mergedProviders = Object.keys(merged).length;
   const mergedModels = Object.values(merged).reduce((n, m) => n + Object.keys(m).length, 0);
 
-  const ts = emitCatalog(merged, version);
+  const json = emitCatalog(merged);
 
   process.stderr.write(
     `[gen-model-catalog] upstream ${UPSTREAM_PKG}@${version}: ${upstreamProviders} providers / ${upstreamModels} models\n` +
@@ -276,7 +159,7 @@ async function main() {
       process.stderr.write(`[gen-model-catalog] --check target not found: ${args.check}\n`);
       process.exit(1);
     }
-    if (current === ts) {
+    if (emitCatalog(JSON.parse(current)) === json) {
       process.stderr.write(`[gen-model-catalog] in sync: ${args.check}\n`);
       process.exit(0);
     }
@@ -286,9 +169,12 @@ async function main() {
     process.exit(1);
   }
 
-  const outPath = args.out ? resolvePath(process.cwd(), args.out) : DEFAULT_OUT;
-  writeFileSync(outPath, ts);
-  process.stderr.write(`[gen-model-catalog] wrote ${outPath}\n`);
+  if (args.out) {
+    writeFileSync(args.out, json, { flag: "wx" });
+    process.stderr.write(`[gen-model-catalog] wrote ${args.out}\n`);
+  } else {
+    process.stdout.write(json);
+  }
 }
 
 main().catch((err) => {

@@ -303,7 +303,32 @@ options (<https://doc.rust-lang.org/cargo/commands/cargo-clean.html>).
 - `src/`: Core Rust source
 - `tests/`: Integration and conformance tests
 - `docs/`: User and developer documentation
-- `vendor/pi-models/`: Licensed model data embedded by `build.rs`, read as text
-  rather than executed. Preserved from the fork's pi-mono snapshot at Rust
-  commit `8707d95a3`, including local model overrides. Refreshing this data is
-  independent of choosing the TypeScript benchmark version.
+- `vendor/pi-models/models.json`: Licensed built-in catalog, compressed by
+  `build.rs` and decoded by `src/models.rs`. The build and runtime need no
+  Node, npm, upstream checkout or network to load it. This snapshot preserves
+  the fork's pi-mono data at Rust commit `8707d95a3`, including local overrides.
+  Refreshing it is independent of choosing the TypeScript benchmark version.
+
+### Updating the built-in catalog
+
+The JSON maps provider IDs to model IDs to full model records. Keep both keys
+identical to the record's `provider` and `id`, preserve metadata (including
+headers, compatibility flags and exact rates), and retain the adjacent MIT
+license. Sort object keys recursively without reordering arrays. This asset is
+separate from a user's `models.json`, the upstream ID snapshot and fetched
+membership. Its CRC invalidates parsed and downstream caches on change.
+
+The offline Rust migration used the snapshot at `4513d372e` (source SHA-256
+`38db5110023a054fbb18265914767c9a7b69a5ac7bf960304d3efa10592a6a90`).
+It compared the complete untyped object tree before and after export, then
+compared every typed record in provider/ID/API order and after a cache round
+trip: 22 providers, 687 models, 16 local entries. The regression test
+`bundled_catalog_matches_original_source_and_ordered_cache_records` pins
+both the JSON bytes (LF) and the original ordered records (compact JSON
+with recursively sorted keys). Neither test nor build needs the old source.
+
+Review updates against `scripts/models.local.json`. The optional upstream
+candidate generator (`scripts/gen-model-catalog.mjs`) uses a newer source and
+applies those overrides. Its output is **not** a reproduction of this snapshot.
+Review any additions, removals and metadata changes before updating the catalog
+and its regression fingerprints. Run `scripts/verify_local.sh`.

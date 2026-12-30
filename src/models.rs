@@ -6,7 +6,6 @@ use crate::provider::{Api, InputType, Model, ModelCost};
 use crate::provider_metadata::{
     ProviderRoutingDefaults, canonical_provider_id, provider_routing_defaults,
 };
-use regex::Regex;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1074,7 +1073,7 @@ pub struct ModelAutocompleteCandidate {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LegacyGeneratedModel {
+struct BundledModel {
     id: String,
     name: String,
     api: String,
@@ -1104,11 +1103,10 @@ const CODEX_RESPONSES_API_URL: &str = "https://chatgpt.com/backend-api/codex/res
 const GOOGLE_GEMINI_CLI_API_URL: &str = "https://cloudcode-pa.googleapis.com";
 const GOOGLE_ANTIGRAVITY_API_URL: &str = "https://daily-cloudcode-pa.sandbox.googleapis.com";
 
-static LEGACY_GENERATED_MODELS_CACHE: OnceLock<Vec<LegacyGeneratedModel>> = OnceLock::new();
+static BUNDLED_MODELS_CACHE: OnceLock<Vec<BundledModel>> = OnceLock::new();
 static UPSTREAM_PROVIDER_MODEL_IDS_CACHE: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
 static MODEL_AUTOCOMPLETE_CACHE: OnceLock<Vec<ModelAutocompleteCandidate>> = OnceLock::new();
 static MODEL_CATALOG_CACHE_FINGERPRINT: OnceLock<u64> = OnceLock::new();
-static SATISFIES_RE: OnceLock<Regex> = OnceLock::new();
 const INPUT_TEXT_ONLY: [InputType; 1] = [InputType::Text];
 const INPUT_TEXT_AND_IMAGE: [InputType; 2] = [InputType::Text, InputType::Image];
 
@@ -1203,8 +1201,8 @@ fn augment_gemini_media_inputs(api: &str, model_id: &str, input: &mut Vec<InputT
     }
 }
 
-fn legacy_generated_models_cache_path() -> Option<PathBuf> {
-    let checksum = crate::embedded_assets::legacy_models_generated_ts_crc32c();
+fn bundled_models_cache_path() -> Option<PathBuf> {
+    let checksum = crate::embedded_assets::model_catalog_json_crc32c();
     dirs::cache_dir().map(|dir| {
         dir.join("pi")
             .join("models-cache")
@@ -1212,14 +1210,14 @@ fn legacy_generated_models_cache_path() -> Option<PathBuf> {
     })
 }
 
-fn load_legacy_generated_models_cache() -> Option<Vec<LegacyGeneratedModel>> {
-    let path = legacy_generated_models_cache_path()?;
+fn load_bundled_models_cache() -> Option<Vec<BundledModel>> {
+    let path = bundled_models_cache_path()?;
     let cache = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<Vec<LegacyGeneratedModel>>(&cache).ok()
+    serde_json::from_str(&cache).ok()
 }
 
-fn persist_legacy_generated_models_cache(models: &[LegacyGeneratedModel]) {
-    let Some(path) = legacy_generated_models_cache_path() else {
+fn persist_bundled_models_cache(models: &[BundledModel]) {
+    let Some(path) = bundled_models_cache_path() else {
         return;
     };
     if path.exists() {
@@ -1248,62 +1246,32 @@ fn persist_legacy_generated_models_cache(models: &[LegacyGeneratedModel]) {
     }
 }
 
-fn parse_legacy_generated_models() -> Vec<LegacyGeneratedModel> {
-    if let Some(cached) = load_legacy_generated_models_cache() {
-        return cached;
-    }
-
-    let source = crate::embedded_assets::legacy_models_generated_ts();
-    let Some(models_decl_start) = source.find("export const MODELS =") else {
-        tracing::warn!("Legacy model catalog missing MODELS declaration");
-        return Vec::new();
-    };
-    let Some(object_start_rel) = source[models_decl_start..].find('{') else {
-        tracing::warn!("Legacy model catalog missing object start after MODELS declaration");
-        return Vec::new();
-    };
-    let object_start = models_decl_start + object_start_rel;
-    let Some(end_marker_rel) = source[object_start..].rfind("} as const;") else {
-        tracing::warn!("Legacy model catalog missing end marker");
-        return Vec::new();
-    };
-    let end_marker = object_start + end_marker_rel;
-
-    let mut object_source = source[object_start..=end_marker]
-        .trim_end_matches(" as const;")
-        .to_string();
-    let satisfies_re = SATISFIES_RE.get_or_init(|| {
-        Regex::new(r#"\s+satisfies\s+Model<"[^"]+">"#).expect("valid satisfies regex")
-    });
-    object_source = satisfies_re.replace_all(&object_source, "").into_owned();
-
-    let parsed: HashMap<String, HashMap<String, LegacyGeneratedModel>> =
-        match json5::from_str(&object_source) {
-            Ok(value) => value,
-            Err(err) => {
-                tracing::warn!(error = %err, "Failed to parse legacy model catalog");
-                return Vec::new();
-            }
-        };
-
-    let mut models = parsed
+fn decode_bundled_models(source: &str) -> serde_json::Result<Vec<BundledModel>> {
+    // Each (provider, id) identifies one API. Ordered keys reproduce the
+    // registry's provider/id/api order independently of JSON field order.
+    let catalog: BTreeMap<String, BTreeMap<String, BundledModel>> = serde_json::from_str(source)?;
+    Ok(catalog
         .into_values()
-        .flat_map(HashMap::into_values)
-        .collect::<Vec<_>>();
-    models.sort_by(|a, b| {
-        a.provider
-            .cmp(&b.provider)
-            .then_with(|| a.id.cmp(&b.id))
-            .then_with(|| a.api.cmp(&b.api))
-    });
-    persist_legacy_generated_models_cache(&models);
-    models
+        .flat_map(BTreeMap::into_values)
+        .collect())
 }
 
-fn legacy_generated_models() -> &'static [LegacyGeneratedModel] {
-    LEGACY_GENERATED_MODELS_CACHE
-        .get_or_init(parse_legacy_generated_models)
-        .as_slice()
+fn bundled_models() -> &'static [BundledModel] {
+    BUNDLED_MODELS_CACHE.get_or_init(|| {
+        if let Some(cached) = load_bundled_models_cache() {
+            return cached;
+        }
+        match decode_bundled_models(&crate::embedded_assets::model_catalog_json()) {
+            Ok(models) => {
+                persist_bundled_models_cache(&models);
+                models
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to parse bundled model catalog");
+                Vec::new()
+            }
+        }
+    })
 }
 
 fn parse_upstream_provider_model_ids() -> HashMap<String, Vec<String>> {
@@ -1443,7 +1411,7 @@ fn upstream_provider_model_ids() -> &'static HashMap<String, Vec<String>> {
 pub fn model_autocomplete_candidates() -> &'static [ModelAutocompleteCandidate] {
     MODEL_AUTOCOMPLETE_CACHE
         .get_or_init(|| {
-            let mut candidates = legacy_generated_models()
+            let mut candidates = bundled_models()
                 .iter()
                 .map(|entry| ModelAutocompleteCandidate {
                     slug: format!("{}/{}", entry.provider, entry.id),
@@ -1536,13 +1504,13 @@ pub fn model_autocomplete_candidates() -> &'static [ModelAutocompleteCandidate] 
 
 pub fn model_catalog_cache_fingerprint() -> u64 {
     *MODEL_CATALOG_CACHE_FINGERPRINT.get_or_init(|| {
-        let legacy = u64::from(crate::embedded_assets::legacy_models_generated_ts_crc32c());
+        let bundled = u64::from(crate::embedded_assets::model_catalog_json_crc32c());
         let upstream = u64::from(crate::embedded_assets::provider_upstream_model_ids_json_crc32c());
         let user_override = u64::from(user_model_overrides_fingerprint());
         // Mix the override CRC into both halves so any change forces cache
         // invalidation regardless of whether the snapshot or the override
         // moved.
-        (legacy ^ user_override) << 32 | (upstream ^ user_override)
+        (bundled ^ user_override) << 32 | (upstream ^ user_override)
     })
 }
 
@@ -2447,7 +2415,7 @@ fn resolved_provider_transport(
 }
 
 fn legacy_provider_ids() -> HashSet<String> {
-    legacy_generated_models()
+    bundled_models()
         .iter()
         .map(|model| {
             let provider = model.provider.trim();
@@ -2597,12 +2565,12 @@ fn built_in_models(
     auth: &impl ModelCredentialResolver,
     mode: ModelRegistryLoadMode,
 ) -> Vec<ModelEntry> {
-    let mut models = Vec::with_capacity(legacy_generated_models().len() + 8);
+    let mut models = Vec::with_capacity(bundled_models().len() + 8);
     let mut seen = HashSet::new();
     let mut canonical_api_key_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut provider_api_key_cache: HashMap<String, Option<String>> = HashMap::new();
 
-    for legacy in legacy_generated_models() {
+    for legacy in bundled_models() {
         let provider = legacy.provider.trim();
         if provider.is_empty() {
             continue;
@@ -5457,21 +5425,28 @@ mod tests {
     }
 
     #[test]
-    fn parse_legacy_generated_models_extracts_known_legacy_only_providers() {
-        let parsed = parse_legacy_generated_models();
-        if crate::embedded_assets::legacy_models_generated_ts()
-            .contains("export const MODELS = {} as const;")
-        {
-            assert!(
-                parsed.is_empty(),
-                "published stub catalog should not parse into legacy entries"
-            );
-            return;
-        }
-        assert!(
-            !parsed.is_empty(),
-            "legacy generated model catalog should parse into entries"
+    fn bundled_catalog_matches_original_source_and_ordered_cache_records() {
+        // The migration compared the complete source tree and the old typed
+        // decoder independently. Pin both, not just the fields Rust reads.
+        let source = crate::embedded_assets::model_catalog_json();
+        assert_eq!(
+            crate::package_manager::hex_encode(&Sha256::digest(source.replace("\r\n", "\n"))),
+            "08f8db3d11a71afac1e1aea6b0269f412958b8f6551d31372742b86d9224c4f9"
         );
+
+        // Always exercise cold decoding, even when a disk cache already exists.
+        let parsed = decode_bundled_models(&source).unwrap();
+        let mut typed = serde_json::to_value(&parsed).unwrap();
+        typed.sort_all_objects();
+        let encoded = serde_json::to_vec(&typed).unwrap();
+        assert_eq!(
+            crate::package_manager::hex_encode(&Sha256::digest(encoded)),
+            "490640be7d2af7cd2e3bf907896578265fe47bbdf315d4437b2fe2b0247eaf31"
+        );
+        let cached: Vec<BundledModel> =
+            serde_json::from_slice(&serde_json::to_vec(&parsed).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(cached).unwrap(), typed);
+        assert_eq!(serde_json::to_value(bundled_models()).unwrap(), typed);
 
         assert!(
             parsed
@@ -5498,7 +5473,7 @@ mod tests {
             .collect();
 
         let mut missing = Vec::new();
-        for legacy in legacy_generated_models() {
+        for legacy in bundled_models() {
             let normalized_id = canonicalize_model_id_for_provider(&legacy.provider, &legacy.id);
             if normalized_id.is_empty() {
                 continue;
@@ -5538,7 +5513,7 @@ mod tests {
             .collect();
 
         let mut mismatches = Vec::new();
-        for legacy in legacy_generated_models() {
+        for legacy in bundled_models() {
             let normalized_id = canonicalize_model_id_for_provider(&legacy.provider, &legacy.id);
             if normalized_id.is_empty() {
                 continue;
