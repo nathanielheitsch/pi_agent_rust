@@ -1185,12 +1185,9 @@ check_disk_headroom() {
         cat >&2 <<EOF
 [preflight] Verification aborted: insufficient filesystem headroom.
 [preflight] Free space on the workspace filesystem is too low for cargo build/test artifacts.
-[preflight] Fix by freeing disk space, or moving temp/build/artifact paths to roomier mounts:
-[preflight]   TMPDIR=/data/tmp CARGO_TARGET_DIR=/data/tmp/pi_verify_target ./verify --profile quick
-[preflight]   CARGO_HOME=/data/tmp/pi_cargo ./verify --profile quick
-[preflight]   E2E_ARTIFACT_DIR=/data/tmp/pi_e2e_results/$TIMESTAMP ./verify --profile quick
-[preflight] You can also tune thresholds:
-[preflight]   VERIFY_MIN_FREE_MB=1024 VERIFY_MIN_TMP_FREE_MB=2048 ./verify --profile quick
+[preflight] Check the shared build cache with: python3 scripts/build_cache.py report
+[preflight] Free disk space before retrying. Do not create a separate Cargo target.
+[preflight] For this fork's local quality gate, run scripts/verify_local.sh.
 EOF
         return 1
     fi

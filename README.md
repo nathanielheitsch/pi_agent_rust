@@ -25,10 +25,9 @@
   <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen" alt="No Unsafe Code">
 </p>
 
-> **Installing this fork?** Use the owner's Homebrew formula or build from
-> source. The upstream installer does not install this fork. `pi self-update`
-> reports the package manager; it does not replace the binary. See
-> [Installation](#installation).
+> **Installing this fork?** Use the owner's Homebrew formula or [build from
+> source](#installation). `pi self-update` reports the package manager; it
+> does not replace the binary.
 
 ---
 
@@ -823,10 +822,9 @@ From:
 
 ### Homebrew (supported route for this fork)
 
-Use the fully qualified formula name from the owner’s external Homebrew tap
-with `brew install` and `brew upgrade`. The formula is not part of this checkout.
-This fork publishes no release feed. `pi self-update` only reports how the
-binary is managed.
+Use the fully qualified formula name from the owner’s external tap with
+`brew install`, `brew upgrade`, or `brew uninstall`. The formula lives outside
+this checkout. This fork has no shell installer or release feed.
 
 ### Build from source
 
@@ -838,12 +836,10 @@ cargo install --locked --path . --bin pi
 Check which executable your shell resolves with `type -a pi`, then run
 `pi --version` and `pi --help`.
 
-The inherited `install.sh` and `uninstall.sh` target upstream installations.
-Do not use them for this fork. Their migration, alias and restore behavior
-does not apply to Homebrew or Cargo installs. The installer regression and
-skill smoke scripts are historical diagnostics, not local quality checks.
+To remove a Cargo installation, use `cargo uninstall pi_agent_rust` with the
+same Cargo installation root. The package is `pi_agent_rust`; its binary is `pi`.
 
-### Source builds
+### Validate a source checkout
 
 Repository builds are tested with the exact toolchain pinned in
 `rust-toolchain.toml` (`nightly-2026-08-31`). The locked dependency graph
@@ -2956,10 +2952,10 @@ feature flags across docs.
 scripts/verify_local.sh
 ```
 
-The gate owns unit, integration, conformance, E2E, installer, formatting, lint,
-reachability, and evidence-integrity lanes. If a required focused lane is
-missing, add it to `scripts/verify_local.sh` rather than hand-picking a subset of
-Cargo commands and reporting that as the authoritative result.
+The local gate checks formatting, compilation, Clippy, the maintained
+all-target test suite, module reachability, fixture read patience, build-cache
+helpers, and compiled source identity. `--fast` skips the full test suite;
+use the default command for pre-landing validation.
 
 Important validation components include:
 

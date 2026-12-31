@@ -1,7 +1,8 @@
 # Extension Platform Program Governance
 
-This document defines ownership, decision authority, quality gates, and
-maintenance cadence for the Pi extension platform.
+> **Historical upstream policy.** The extension program, installer checks, and
+> emergency release process below do not govern this fork. See the [fork
+> scope](fork/README.md) and [local validation instructions](development.md#building).
 
 ---
 

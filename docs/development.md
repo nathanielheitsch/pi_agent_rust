@@ -29,12 +29,13 @@ export PATH="$(dirname "$(rustup which --toolchain "$CH" cargo)"):$PATH"
 cargo --version   # must report the pinned nightly
 ```
 
-The authoritative pre-landing entry point is the local gate; it owns formatting,
-compiler checks, Clippy, the maintained all-target test suite, and repository
-invariants. Each invocation retains complete lane logs in a unique directory and
-prints its path. Distribution is Homebrew outside this repository, so the in-tree
-installer regression shell script is not part of the product gate (the shell
-sources remain at their original paths). Seven Rust targets are archived under
+Run `scripts/verify_local.sh` from the repository root before landing changes.
+It checks formatting, compilation, Clippy, the maintained all-target test suite,
+module reachability, fixture read patience, build-cache helpers, and compiled
+source identity. Each run prints the directory containing its complete lane logs.
+
+For installation and removal, see [Installation](../README.md#installation).
+The upstream shell installer and its tests are gone. Seven Rust targets are archived under
 `tests/historical/`: DSR recipe preflight, RCH artifact sync preflight, CI strict
 gate-policy validation, QA docs policy validation, QA certification dossier,
 non-mock compliance certification, and traceability-staleness governance. The

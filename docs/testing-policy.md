@@ -455,7 +455,10 @@ The CI step includes inline assertions that verify mode semantics every run:
 
 ### Perf-vs-Size Artifact Policy and Shipping Strategy (bd-3ar8v.5.5)
 
-Pi uses two distinct artifact classes with different policy roles:
+> **Historical upstream policy.** The installer and release workflow below are
+> not distribution paths for this fork. See [Installation](../README.md#installation).
+
+Upstream distinguished two artifact classes:
 
 | Artifact class | Primary producers | Required Cargo profile label | Allowed decision scope |
 |----------------|-------------------|------------------------------|------------------------|

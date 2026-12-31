@@ -141,17 +141,14 @@ refuses with exit 103 (`bd-rch-dsr-remote-refusal-hcjgg`). No artifact or
 manifest has ever been produced by it here, and no signing keypair is
 configured. Its remaining rules are therefore not evidence of anything.
 
-- **The quality authority is `scripts/verify_local.sh`.** It runs the same
-  commands the upstream recipe registered, minus the RCH transport, so the
-  evidence is equivalent and executes locally.
+- **The quality authority is `scripts/verify_local.sh`.** It runs the maintained
+  checks locally, independently of the historical upstream release recipe.
 - **No release pipeline exists yet, by decision.** This fork ships no
   cross-platform artifacts, no minisign signatures, and no published release
   until the owner is satisfied with a beta. Do not build, tag, or publish a
   release, and do not create or repair release infrastructure, without an
   explicit request. A tag or a local binary is not a release.
-- **Distribution is Homebrew, not the in-tree installer.** Do not add or fix a
-  self-update path, installer upload, or asset pipeline on the assumption that
-  a release feed exists. See `## Distribution` below.
+- **Distribution is Homebrew.** See [Distribution](#distribution) below.
 - Cargo is the toolchain and the gate runner. Run `scripts/verify_local.sh`
   rather than hand-picking a subset of lanes as the authoritative result.
 
@@ -168,16 +165,16 @@ scripts/verify_local.sh --fast     # partial diagnostic: skips the full test sui
 scripts/verify_local.sh --json     # machine-readable per-lane result
 ```
 
-The script owns formatting, compiler checks, Clippy, the maintained all-target
-unit/integration suite, and repository invariants (`check_module_reachability.py`,
-`check_fixture_read_patience.py`). It preserves complete per-lane logs in a unique
-run directory and prints that path. The upstream installer regression and DSR/RCH
-preflight test targets are unsupported/historical, not product acceptance criteria;
-the seven retired governance test sources remain archived under `tests/historical/`; installer shell sources stay at their original paths. `scripts/check_traceability_matrix.py` is a historical diagnostic, not a product acceptance gate. It pins the toolchain named in
-`rust-toolchain.toml`, scrubs inherited `PI_*` session variables, and sets
-`RUST_MIN_STACK` and `PI_PROVIDER_REPLAY_GIT_COMMIT` the way the upstream recipe
-did. Do not report a hand-picked subset of Cargo commands as the authoritative
-quality result.
+The gate runs formatting, compiler checks, Clippy, the maintained all-target
+test suite, module reachability, fixture read patience, build-cache helper tests,
+and compiled source identity checks. It prints the directory containing complete
+per-lane logs. It pins the toolchain from `rust-toolchain.toml`, scrubs inherited
+`PI_*` session variables, and sets `RUST_MIN_STACK` and `PI_PROVIDER_REPLAY_GIT_COMMIT`.
+Do not report a hand-picked subset of Cargo commands as the authoritative result.
+
+The upstream installer and its shell tests have been removed. The seven retired
+governance test sources in `tests/historical/` and `scripts/check_traceability_matrix.py`
+are historical records, not product acceptance gates.
 
 Static review is not a compile, test, or quality claim. If the gate cannot run,
 record the exact hold and leave the relevant Bead open.
@@ -370,18 +367,16 @@ This port uses two key libraries from sibling projects:
 - Provider layer has 11 native provider implementation modules in `src/providers/`: Anthropic, OpenAI Chat, OpenAI Responses/Codex Responses, Gemini, Cohere, Azure OpenAI, Bedrock, Vertex AI, GitHub Copilot, GitLab Duo, and Cursor
 - Extension runtime, capability policy, and conformance harness are integrated
 
-# Distribution: Homebrew, Not the In-Tree Installer
+## Distribution
 
 This fork is distributed through a Homebrew formula maintained by the owner,
 outside this repository. Nothing in the tree publishes a release feed.
 
 Consequences for agents:
 
-- `pi self-update`, `install.sh`, and `uninstall.sh` target the **upstream**
-  repository (`src/self_update.rs:27-29`, `install.sh` `OWNER`/`REPO` defaults) and
-  cannot resolve artifacts this fork does not publish. Treat them as inherited,
-  non-functional surfaces. Do not fix, extend, or "repair" them to point at a
-  feed that does not exist, and do not add new upgrade paths.
+- `pi self-update` reports the package manager; it does not install a binary.
+  Do not reintroduce the upstream shell installer, wire up the inherited
+  `SelfUpdater`, or add new upgrade paths.
 - Do not add GitHub release uploads, asset naming schemes, `.sha256` sidecars,
   or minisign wiring on the assumption a release exists.
 - When install or upgrade behavior is genuinely in scope, the correct change is
