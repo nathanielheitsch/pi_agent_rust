@@ -6,15 +6,15 @@
 //! Supervised children bound nontermination; deadlines are not performance
 //! thresholds. The wire peer gates batches, not an unbounded producer flood.
 //!
-//! Lanes: the direct-model case runs in the default lane. The two wire cases
-//! are opt-in (`--ignored`): each drives 4,096 mixed-width deltas through the
-//! real Program/ANSI pipeline, and a debug-build Full-quality frame re-layout
-//! of the growing thinking block makes each case ~90s of wall time (measured;
-//! ~98% of sampled frames are `PiFtuiModel::view` -> body wrap). They already
-//! run concurrently as supervised children, so concurrency buys nothing more;
+//! Lanes: all three top-level cases run in the default lane. The two wire cases
+//! are the slowest in the file (~90s each; they already run concurrently as
+//! supervised children). Each drives 4,096 mixed-width deltas through the real
+//! Program/ANSI pipeline, and a debug-build Full-quality frame re-layout of the
+//! growing thinking block is the floor (~98% of sampled frames are
+//! `PiFtuiModel::view` -> body wrap). They are debug-build ANSI-pipeline bound;
 //! shrinking the 4,096-delta workload or degrading frame quality would weaken
-//! the regression they exist for. Run them explicitly with:
-//! `cargo test --locked --test ftui_reasoning_liveness -- --ignored --exact <case test name>`.
+//! the regression they exist for. No opt-in invocation is needed: the gate's
+//! parallel test lane runs this binary underneath the lib unittests floor.
 
 #![cfg(feature = "ftui")]
 #![forbid(unsafe_code)]
@@ -55,13 +55,11 @@ fn gh255_reasoning_stream_and_persisted_resume_remain_live() {
 }
 
 #[test]
-#[ignore = "GH255 wire lane: ~90s of real debug-build ANSI-pipeline wall time per case; run with --ignored --exact (see file header)"]
 fn gh255_wire_reasoning_stays_visible_and_cold_resume_completes() {
     supervise("wire_complete_resume");
 }
 
 #[test]
-#[ignore = "GH255 wire lane: ~90s of real debug-build ANSI-pipeline wall time per case; run with --ignored --exact (see file header)"]
 fn gh255_wire_escape_cancels_open_stream_and_same_session_recovers() {
     supervise("wire_abort_recovery");
 }
