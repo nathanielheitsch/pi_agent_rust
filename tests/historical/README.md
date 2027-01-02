@@ -27,12 +27,12 @@ Rules for this directory:
 | `qa_docs_policy_validation.rs` | Docs-policy validation tied to the certification program's dossier requirements. | Same. |
 | `traceability_staleness.rs` | Traceability-matrix staleness guard. | AGENTS.md: `scripts/check_traceability_matrix.py` "is a historical diagnostic, not a product acceptance gate". |
 | `dsr_recipe_preflight_test.rs` | Asserts shape/structure/validation of `scripts/perf/preflight_dsr_recipe.sh`. Doodlestein Self-Releaser is retired as an authority in this fork; its four `rch exec` lanes refuse with exit 103 on this host, so the recipe it preflights cannot run here. | AGENTS.md "Doodlestein Self-Releaser (`dsr`) is retired as an authority here"; the script was retired on 2027-01-02 under owner approval (bd-xh0cq) and remains in Git history. |
-| `rch_artifact_sync_preflight.rs` | Asserts behavior of `scripts/check_rch_artifact_sync.py`, an inherited artifact of the retired RCH remote-compilation transport. | AGENTS.md "RCH — Retired Transport (Historical)": that script and any `--require-rch` flags "are inherited artifacts of that retired program, not gates". No daemon, registered worker, or canonical project root exists on this host. The script remains on disk. |
+| `rch_artifact_sync_preflight.rs` | Asserts behavior of `scripts/check_rch_artifact_sync.py`, an inherited artifact of the retired RCH remote-compilation transport. | AGENTS.md "RCH — Retired Transport (Historical)": that script and any `--require-rch` flags "are inherited artifacts of that retired program, not gates". No daemon, registered worker, or canonical project root exists on this host. The script was retired on 2027-01-02 under owner approval and remains in Git history. |
 | `ci_full_suite_gate.rs`, `e2e_replay_bundles.rs`, `release_evidence_gate.rs`, `sec_traceability_matrix.rs` | Archived earlier under the same program (pre-existing in this directory). | Same disposition rules apply. |
 
-The scripts these tests exercised stayed at their original paths until the owner retired
-two of them: `scripts/perf/preflight_dsr_recipe.sh` and `scripts/release_gate.sh` were removed
-on 2027-01-02 under explicit owner approval (bd-xh0cq) and remain in Git history;
-`scripts/check_rch_artifact_sync.py` still remains on disk. What is retired is their status as
+The scripts these tests exercised stayed at their original paths until the owner retired them:
+`scripts/perf/preflight_dsr_recipe.sh`, `scripts/release_gate.sh`, and `scripts/check_rch_artifact_sync.py`
+were removed on 2027-01-02 under explicit owner approval (bd-xh0cq) and remain in Git history.
+What is retired is their status as
 evidence. No product behavior test lives in this directory — every archived target checks
 a gate script, a policy document, or a certification artifact, not runtime product code.

@@ -649,9 +649,9 @@ no registered worker, and no canonical project root on this host. `scripts/
 agent_verify.sh` is an inherited RCH wrapper pointing at another machine's
 checkout and must not be used — use `scripts/verify_local.sh` instead.
 
-`scripts/check_rch_artifact_sync.py` and the retired `scripts/release_gate.sh`
-(removed 2027-01-02 under owner approval; its `--require-rch` flags went with
-it) are inherited artifacts of that retired program, not
+`scripts/check_rch_artifact_sync.py` and `scripts/release_gate.sh` were both
+removed on 2027-01-02 under owner approval (release_gate.sh's `--require-rch`
+flags went with it); they are inherited artifacts of that retired program, not
 gates. Do not cite an RCH result as evidence for a Bead, integration, or
 release.
 

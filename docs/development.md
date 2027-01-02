@@ -113,10 +113,7 @@ checkout. Cargo's own build lock serializes compilation inside that cache only: 
 does not serialize test processes, fixture-writing lanes, or a second full gate
 started by another agent. Do not start a gate while another agent is editing or
 testing, and do not create a per-agent `CARGO_TARGET_DIR` to work around the
-conflict. `./scripts/smoke.sh --require-rch`,
-`./scripts/ext_quality_pipeline.sh --require-rch`, `scripts/agent_verify.sh`,
-`scripts/check_rch_artifact_sync.py`, and `scripts/cargo_headroom.sh` belong to the
-retired RCH transport: they are not admission checks or local authority here.
+conflict. `./scripts/smoke.sh --require-rch`, `./scripts/ext_quality_pipeline.sh --require-rch`, `scripts/agent_verify.sh`, and `scripts/cargo_headroom.sh` belong to the retired RCH transport: they are not admission checks or local authority here (`scripts/check_rch_artifact_sync.py` was removed on 2027-01-02).
 
 Before a swarm or a heavyweight gate, confirm the host has room for the plan (CPU,
 memory, scratch headroom) with your orchestration layer. `pi doctor --only swarm
