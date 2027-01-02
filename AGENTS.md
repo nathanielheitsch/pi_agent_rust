@@ -645,9 +645,10 @@ That failure happened at epic scale on 2026-08-24 (bd-33df9): five modules lande
 RCH was the remote compilation transport the upstream DSR recipe used to
 offload `cargo check`/`clippy`/`test` to a worker fleet. Neither DSR nor that
 fleet exists in this fork, so RCH is not used here: there is no daemon socket,
-no registered worker, and no canonical project root on this host. `scripts/
-agent_verify.sh` is an inherited RCH wrapper pointing at another machine's
-checkout and must not be used — use `scripts/verify_local.sh` instead.
+no registered worker, and no canonical project root on this host. The
+inherited RCH wrapper `scripts/agent_verify.sh` (a scratch runner pointing at
+another machine's checkout) was removed on 2027-01-02 under owner approval;
+use `scripts/verify_local.sh` instead.
 
 `scripts/check_rch_artifact_sync.py` and `scripts/release_gate.sh` were both
 removed on 2027-01-02 under owner approval (release_gate.sh's `--require-rch`
