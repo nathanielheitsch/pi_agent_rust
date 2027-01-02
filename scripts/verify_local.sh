@@ -322,7 +322,11 @@ PY
   # Execute phase: run the selected binaries in parallel groups, stream each
   # one's output into its own log plus the aggregated lane log, and fail the
   # lane if any binary exits non-zero or exceeds its timeout.
+  # The shell ENV array hands PI_PROVIDER_REPLAY_GIT_COMMIT to cargo as an
+  # `env` argument prefix; that never reaches os.environ, so forward the same
+  # computed COMMIT explicitly (empty on git failure, matching the ENV array).
   PI_TEST_CARGO_BIN="$(cat "$pi_exe_file" 2>/dev/null || true)" \
+  PI_TEST_REPLAY_COMMIT="${COMMIT:-}" \
   python3 - "$binaries" "$lane_log" "$TEST_PARALLELISM" "$TEST_TIMEOUT" <<'PY'
 import concurrent.futures
 import os
@@ -338,8 +342,11 @@ parallelism = int(sys.argv[3])
 timeout = float(sys.argv[4])
 log_dir = os.path.dirname(os.path.abspath(lane_log_path))
 
-# Same scrubbing the shell lanes apply via `env -u`; the gate's own
-# PI_GATE_SOURCE_ID / PI_PROVIDER_REPLAY_GIT_COMMIT pass through untouched.
+# Same scrubbing the shell lanes apply via `env -u`. PI_GATE_SOURCE_ID is
+# exported by the cache coordinator and passes through untouched;
+# PI_PROVIDER_REPLAY_GIT_COMMIT is NOT in os.environ (the shell ENV array hands
+# it to cargo as an `env` argument prefix), so it is forwarded explicitly below
+# via PI_TEST_REPLAY_COMMIT.
 scrubbed = {
     "PI_MODEL", "PI_PROVIDER", "PI_CODING_AGENT", "PI_SESSION_FILE",
     "PI_SESSION_ID", "PI_MANAGED_INSTALL_ROOT", "PI_REASONING_LEVEL",
@@ -350,6 +357,13 @@ child_env["CARGO_INCREMENTAL"] = "0"
 cargo_bin = os.environ.get("PI_TEST_CARGO_BIN", "")
 if cargo_bin:
     child_env["CARGO_BIN_EXE_pi"] = cargo_bin
+# The shell ENV array passes the replay commit to cargo as an `env` argument
+# prefix, which never lands in os.environ; the gate forwards it via
+# PI_TEST_REPLAY_COMMIT so these binaries resolve the same authoritative commit
+# (bd-0ngnq). Empty (git failure) is skipped, matching the ENV array's behavior.
+replay_commit = os.environ.get("PI_TEST_REPLAY_COMMIT", "")
+if replay_commit:
+    child_env["PI_PROVIDER_REPLAY_GIT_COMMIT"] = replay_commit
 
 lane_lock = threading.Lock()
 lane_stream = open(lane_log_path, "a", encoding="utf-8", errors="replace")
