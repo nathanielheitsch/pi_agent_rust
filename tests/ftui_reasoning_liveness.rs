@@ -5,6 +5,16 @@
 //! presentation paths with keyboard checkpoints during the reasoning stream.
 //! Supervised children bound nontermination; deadlines are not performance
 //! thresholds. The wire peer gates batches, not an unbounded producer flood.
+//!
+//! Lanes: all three top-level cases run in the default lane. The two wire cases
+//! are the slowest in the file (~90s each; they already run concurrently as
+//! supervised children). Each drives 4,096 mixed-width deltas through the real
+//! Program/ANSI pipeline, and a debug-build Full-quality frame re-layout of the
+//! growing thinking block is the floor (~98% of sampled frames are
+//! `PiFtuiModel::view` -> body wrap). They are debug-build ANSI-pipeline bound;
+//! shrinking the 4,096-delta workload or degrading frame quality would weaken
+//! the regression they exist for. No opt-in invocation is needed: the gate's
+//! parallel test lane runs this binary underneath the lib unittests floor.
 
 #![cfg(feature = "ftui")]
 #![forbid(unsafe_code)]

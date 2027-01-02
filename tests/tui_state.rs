@@ -3968,7 +3968,15 @@ fn tui_state_slash_share_queued_while_processing() {
 #[test]
 fn tui_state_slash_resume_without_sessions_sets_status() {
     let harness = TestHarness::new("tui_state_slash_resume_without_sessions_sets_status");
-    let mut app = build_app(&harness, Vec::new());
+    // Pin the resume discovery root inside the harness temp dir. Without a
+    // `session_dir` override, `/resume` falls back to the operator's real
+    // session tree, and a project with no indexed sessions triggers a full
+    // reindex of that tree (measured ~110s against a 9 GB, 230-project root),
+    // mutating the shared index from a test. An empty hermetic root yields the
+    // same "No sessions found" status in milliseconds.
+    let mut session = Session::in_memory();
+    session.session_dir = Some(harness.temp_path("empty-sessions"));
+    let mut app = build_app_with_session(&harness, Vec::new(), session);
     log_initial_state(&harness, &app);
 
     type_text(&harness, &mut app, "/resume");
