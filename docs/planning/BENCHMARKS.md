@@ -35,9 +35,10 @@ cargo bench -- --baseline main
 > release purposes. Release-facing budgets are governed by
 > `tests/perf_budgets.rs` / `tests/perf_regression.rs` thresholds (for example
 > `binary_size_release` at 48 MiB), validated against provenance-matched
-> artifacts in `tests/perf/reports/budget_summary.json`, and enforced by
-> `scripts/release_gate.sh`. Where the tables below disagree with those
-> sources, those sources win.
+> artifacts in `tests/perf/reports/budget_summary.json`, and formerly enforced
+> at release time by `scripts/release_gate.sh` (retired 2027-01-02; this fork
+> has no release pipeline — see AGENTS.md). Where the tables below disagree
+> with those sources, those sources win.
 
 ### Historical Core Metrics (Hard Budgets; 2026-02 era)
 

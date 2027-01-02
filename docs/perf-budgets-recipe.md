@@ -5,6 +5,10 @@
 > removed in `83683f25a`. Use `scripts/verify_local.sh` for quality checks and
 > the [external Pi release benchmark](fork/headless-rpc-benchmark.md) for
 > current workflow comparisons.
+>
+> The DSR preflight script itself (`scripts/perf/preflight_dsr_recipe.sh`) was
+> retired on 2027-01-02 under owner approval (bd-xh0cq) and remains in Git
+> history.
 
 This document is the operator-facing reference for every hidden contract
 of the DSR perf recipe that produces

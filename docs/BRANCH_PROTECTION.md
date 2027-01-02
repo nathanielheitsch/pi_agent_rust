@@ -112,6 +112,11 @@ the required PR evidence sections. Migrate those branches before merge:
 
 ## Release Workflow Integration
 
+> **Historical record.** GitHub Actions is permanently disabled in this fork
+> and `scripts/release_gate.sh` was retired on 2027-01-02 (bd-xh0cq); this
+> fork has no release pipeline. See AGENTS.md for the current local-only
+> quality and release policy.
+
 The release workflow (`release.yml`) triggers on version tags (`v*`).
 Because releases are created from `main`, the branch protection rules
 ensure that only code that passed all CI gates can be released.
