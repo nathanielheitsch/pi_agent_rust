@@ -68,9 +68,8 @@ the upstream author's private release infrastructure, live outside this
 repository, point at the upstream GitHub repo, and offload builds to a remote
 worker fleet that does not exist on this host. No release, artifact, or signing
 key exists here yet, and none is being built — that work waits for a beta the
-owner is happy with. [docs/releasing.md](docs/releasing.md) and
-[docs/published-release-checks.md](docs/published-release-checks.md) are
-retained as records of the upstream program, not as instructions.
+owner is happy with. The upstream process is retained under
+[docs/historical/releasing/upstream-release-process.md](docs/historical/releasing/upstream-release-process.md).
 
 Rather than a direct line-by-line translation, this port builds on two purpose-built Rust libraries:
 - **[asupersync](https://github.com/Dicklesworthstone/asupersync)**: A structured concurrency async runtime with built-in HTTP, TLS, and SQLite
@@ -155,7 +154,7 @@ Two additional machine-recognized citation forms exist:
   because such claims never satisfy current release-facing requirements.
 
 `scripts/check_readme_evidence_freshness.py` (a pre-release check listed in
-[docs/releasing.md](docs/releasing.md), not part of the code quality recipe)
+[historical upstream release process](docs/historical/releasing/upstream-release-process.md), not part of the code quality recipe)
 checks file freshness and artifact content so stale, no-data, or
 correlation-mismatched evidence cannot back user-facing performance claims;
 for release-facing citations of `budget_summary.json` it validates the full
@@ -2982,7 +2981,7 @@ create or "repair" release machinery without an explicit request.
 - GitHub Actions is never used here. Files under `.github/workflows/` are
   disabled historical references and are not build, test, publication, or
   evidence authorities.
-- [docs/releasing.md](docs/releasing.md) describes the upstream DSR program and
+- The [upstream release process](docs/historical/releasing/upstream-release-process.md)
   is retained as a record. A tag or a source build is not a release.
 
 ### Coverage
@@ -3066,7 +3065,7 @@ broader inventory.
 
 | Area | Primary docs |
 |---|---|
-| Getting started and operations | [development](docs/development.md), [terminal setup](docs/terminal-setup.md), [settings](docs/settings.md), [models](docs/models.md), [keybindings](docs/keybindings.md), [packages](docs/packages.md), [troubleshooting](docs/troubleshooting.md), [releasing](docs/releasing.md) |
+| Getting started and operations | [development](docs/development.md), [terminal setup](docs/terminal-setup.md), [settings](docs/settings.md), [models](docs/models.md), [keybindings](docs/keybindings.md), [packages](docs/packages.md), [troubleshooting](docs/troubleshooting.md) |
 | Swarm operations and replay | [operations runbook](docs/swarm-operations-runbook.md), [replay operator workflow](docs/swarm-replay-operator-workflow.md), [activity ledger](docs/swarm-activity-ledger.md), [flight recorder](docs/swarm-flight-recorder.md) |
 | Core runtime surfaces | [session](docs/session.md), [tree](docs/tree.md), [TUI](docs/tui.md), [RPC](docs/rpc.md), [SDK](docs/sdk.md), [skills](docs/skills.md), [prompt templates](docs/prompt-templates.md), [streaming hostcalls](docs/streaming-hostcalls.md), [context intelligence](docs/context-intelligence.md) |
 | Historical legacy-Pi comparison and migration records | [retired certification contract](docs/contracts/dropin-certification-contract.json), [historical verdict](docs/evidence/dropin-certification-verdict.json), [historical parity gap ledger](docs/evidence/dropin-parity-gap-ledger.json), [historical differential suite](docs/evidence/dropin-differential-evidence-suite.json), [historical feature inventory](docs/evidence/dropin-feature-inventory-matrix.json), [migration playbook](docs/integrator-migration-playbook.md), [historical parity snapshot](docs/parity-certification.json) |

@@ -2,7 +2,7 @@
 //! quality gate.
 //!
 //! The checker is the only thing that binds README performance/evidence
-//! claims to artifacts (docs/releasing.md pre-release checklist). Its
+//! claims to artifacts (the archived upstream release-process checklist). Its
 //! fixture-based `--self-test` exercises the citation parser, the artifact
 //! binding rules, and the v2 performance-budget contract, but until
 //! 2026-09-02 nothing ran it: it had been failing since 2026-08-24 without

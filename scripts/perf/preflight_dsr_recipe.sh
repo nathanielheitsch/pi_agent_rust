@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # scripts/perf/preflight_dsr_recipe.sh
-# Historical upstream diagnostic only. The installer regression it requires was
-# removed from this fork. Use scripts/verify_local.sh for current validation.
+# Historical upstream diagnostic only. It checks the old DSR/RCH and installer
+# inputs, which are no longer part of this fork. It does not validate current
+# product changes. Use scripts/verify_local.sh for current validation.
 #
 # Preflight check for the DSR perf recipe (bd-ri-phase1-recipe-audit).
 # Verifies every hidden contract documented in docs/perf-budgets-recipe.md

@@ -74,7 +74,7 @@ See [BENCHMARKS.md](../BENCHMARKS.md) for full budget definitions.
 
 ### Release Gates (1.0 Criteria)
 
-Per [releasing.md](releasing.md):
+Historical upstream criteria, retained in the [archived upstream release record](historical/releasing/upstream-release-process.md):
 - DSR quality and native builds green on Linux/macOS/Windows
 - Core CLI modes stable (print + interactive + RPC)
 - Extension runtime surface and security policy stable
@@ -117,7 +117,7 @@ DSR is the enforcement authority; GitHub Actions must not be used.
 - Post-1.0: breaking changes require major version bump and deprecation window.
 - Sibling crates versioned independently.
 
-See [releasing.md](releasing.md) for the full release process.
+The full upstream release process is retained as a historical record at [upstream-release-process.md](historical/releasing/upstream-release-process.md).
 
 ---
 
@@ -313,13 +313,18 @@ normal governance.
 
 ### Emergency Release Process
 
+> Historical procedure from the retired DSR program, retained as a record.
+> This fork has no release pipeline: releases require an explicit owner
+> request, and day-to-day quality is the local gate (`scripts/verify_local.sh`)
+> per [AGENTS.md](../AGENTS.md).
+
 1. Rebase on latest `main` and keep the patch scoped to the emergency.
 2. Run the mandatory DSR gate from [AGENTS.md](../AGENTS.md):
    `dsr quality --tool pi_agent_rust`. The retired strict drop-in ledger is not
    an emergency-release gate.
 3. Cut a pre-release tag first when time allows: `vX.Y.Z-rc.N`.
 4. Complete the DSR build/release/verify sequence in
-   [releasing.md](releasing.md), including installer regression and exact
+   [upstream-release-process.md](historical/releasing/upstream-release-process.md), including installer regression and exact
    per-asset checksum sidecars. Never invoke a GitHub Actions workflow.
 5. Promote to the final SemVer tag only after the release artifact path and
    installer path both pass smoke tests.
@@ -421,7 +426,7 @@ no unresolved Critical/High operations gap remains untracked.
 
 | Document | Path | Purpose |
 |----------|------|---------|
-| Release process | [docs/releasing.md](releasing.md) | Versioning, tagging, publishing |
+| Upstream release process (historical) | [docs/historical/releasing/upstream-release-process.md](historical/releasing/upstream-release-process.md) | Versioning, tagging, publishing (retired upstream program) |
 | Testing policy | [docs/testing-policy.md](testing-policy.md) | Suite classification, enforcement |
 | Compatibility matrix | [docs/ext-compat.md](ext-compat.md) | Node/Bun API support |
 | Operator playbook | [docs/conformance-operator-playbook.md](conformance-operator-playbook.md) | Running conformance tests |

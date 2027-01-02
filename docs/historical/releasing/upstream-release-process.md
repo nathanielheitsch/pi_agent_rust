@@ -7,6 +7,12 @@
 > repository. Quality work runs through `scripts/verify_local.sh`. Retained as a
 > record of the upstream contract; not instructions.
 
+This is an unchanged upstream record. It mentions installers, signing keys,
+and release scripts that were subsequently removed from this fork; those
+references do not establish an installation or release path for this fork.
+The current installation instructions are in [README](../../README.md#installation),
+and current validation uses [scripts/verify_local.sh](../../scripts/verify_local.sh).
+
 The upstream distribution included:
 - A crates.io package: `pi_agent_rust` (Cargo `[package].name`)
 - A library crate: `pi` (Cargo `[lib].name`)

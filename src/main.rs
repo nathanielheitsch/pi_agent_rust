@@ -5010,9 +5010,11 @@ enum InstallManager {
 
 fn detect_install_manager(exe: &Path) -> Option<InstallManager> {
     let path = exe.to_string_lossy();
-    if path.contains("/Cellar/")
-        || path.contains("/opt/homebrew/")
+    // Match only known Homebrew prefixes; a bare `/Cellar/` component anywhere
+    // in the path (e.g. `/tmp/Cellar/...`) is not a Homebrew-managed binary.
+    if path.contains("/opt/homebrew/")
         || path.contains("/usr/local/Cellar/")
+        || path.contains("/.linuxbrew/")
     {
         Some(InstallManager::Homebrew)
     } else if path.contains("/.cargo/bin/") {
@@ -5037,6 +5039,14 @@ mod install_manager_detection_tests {
             ),
             (
                 "/usr/local/Cellar/pi/1.0/bin/pi",
+                Some(InstallManager::Homebrew),
+            ),
+            (
+                "/home/linuxbrew/.linuxbrew/Cellar/pi/1.0/bin/pi",
+                Some(InstallManager::Homebrew),
+            ),
+            (
+                "/home/user/.linuxbrew/Cellar/pi/1.0/bin/pi",
                 Some(InstallManager::Homebrew),
             ),
             ("/home/user/.cargo/bin/pi", Some(InstallManager::Cargo)),

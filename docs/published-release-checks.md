@@ -11,4 +11,5 @@ not changed during the download. Its optional offline smoke test covered only
 the binary version, static provider list, and extension policy. It did not
 test installation, upgrades, interactive use, or live provider requests.
 
-The [upstream release process](releasing.md) is retained as historical context.
+The [upstream release process](historical/releasing/upstream-release-process.md)
+is retained as historical context.
