@@ -4973,25 +4973,81 @@ fn handle_commit(
 ///
 /// Upstream Pi Rust published GitHub-release assets and upgraded the binary in
 /// place against them. This fork publishes nothing: distribution is a Homebrew
-/// formula maintained outside the repository, so `SelfUpdater` would probe
-/// `Dicklesworthstone/pi_agent_rust` releases that are not ours and cannot exist.
+/// formula maintained outside the repository. An updater would probe the
+/// upstream author's releases instead of this fork's package manager.
 /// The command therefore reports how to upgrade through the package manager that
 /// actually owns the binary and refuses to touch it otherwise.
 fn handle_self_update(_version: Option<&str>, _check: bool) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let manager = pi::self_update::PackageManager::detect(&exe);
+    let manager = detect_install_manager(&exe);
     println!("This Pi Rust build has no published release feed, so in-place");
     println!("self-update is disabled in this fork.");
-    if let Some(cmd) = manager.upgrade_command() {
-        println!("Upgrades are managed externally. Run `{cmd}`.");
-    } else {
-        println!(
-            "The running binary ({}) is not managed by a package manager; reinstall ",
-            exe.display()
-        );
-        println!("from source with `cargo install --path .`, or use a Homebrew formula.");
+    match manager {
+        Some(InstallManager::Homebrew) => {
+            println!("Upgrades are managed externally. Run `brew upgrade pi`.")
+        }
+        Some(InstallManager::Cargo) => println!(
+            "Upgrades are managed externally. Run `cargo install --locked --path . --bin pi` from this checkout."
+        ),
+        Some(InstallManager::Apt) => println!(
+            "The binary is in a system package directory; use that distribution's package manager to update it."
+        ),
+        Some(InstallManager::Unknown) | None => println!(
+            "The running binary ({}) has no recognized package manager; reinstall from source with `cargo install --locked --path . --bin pi`, or use a Homebrew formula.",
+            exe.display(),
+        ),
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallManager {
+    Homebrew,
+    Apt,
+    Cargo,
+    Unknown,
+}
+
+fn detect_install_manager(exe: &Path) -> Option<InstallManager> {
+    let path = exe.to_string_lossy();
+    if path.contains("/Cellar/")
+        || path.contains("/opt/homebrew/")
+        || path.contains("/usr/local/Cellar/")
+    {
+        Some(InstallManager::Homebrew)
+    } else if path.contains("/.cargo/bin/") {
+        Some(InstallManager::Cargo)
+    } else if path.starts_with("/usr/bin/") || path.starts_with("/bin/") {
+        Some(InstallManager::Apt)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod install_manager_detection_tests {
+    use super::*;
+
+    #[test]
+    fn install_manager_detection_distinguishes_supported_roots() {
+        for (path, expected) in [
+            (
+                "/opt/homebrew/Cellar/pi/1.0/bin/pi",
+                Some(InstallManager::Homebrew),
+            ),
+            (
+                "/usr/local/Cellar/pi/1.0/bin/pi",
+                Some(InstallManager::Homebrew),
+            ),
+            ("/home/user/.cargo/bin/pi", Some(InstallManager::Cargo)),
+            ("/usr/bin/pi", Some(InstallManager::Apt)),
+            ("/bin/pi", Some(InstallManager::Apt)),
+            ("/tmp/pi", None),
+            ("/tmp/Cellar/not-a-manager/pi", None),
+        ] {
+            assert_eq!(detect_install_manager(Path::new(path)), expected);
+        }
+    }
 }
 
 /// `pi review [TARGET]` (bd-cv653.3.11): prioritized code review with ship verdict.
